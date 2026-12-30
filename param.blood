@@ -60,6 +60,8 @@ pub struct Params {
     max_leaves: u64 = 0
     max_bin: u64 = 256
     min_child_weight: f32 = 1.0
+    /// The fewest rows in a leaf, whatever their hessians; 0 does not count them.
+    min_child_rows: u64 = 0
     lambda: f32 = 1.0
     alpha: f32 = 0.0
     max_delta_step: f32 = 0.0
@@ -333,6 +335,7 @@ priv fn Params.assign(mut p: Params, key: str, value: str) fails { orge.Error } 
             p.symmetric_max_bin = .Some(p.max_bin)
         }
         "min_child_weight" => p.min_child_weight = float(key, value, 0.0, inf)?
+        "min_child_rows" => p.min_child_rows = whole(key, value, 0, 4294967295)?
         "lambda" | "reg_lambda" | "l2_leaf_reg" => {
             p.lambda = float(key, value, 0.0, inf)?
             p.linear_lambda = p.lambda

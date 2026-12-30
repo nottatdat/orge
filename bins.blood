@@ -607,6 +607,20 @@ pub fn Packed.unpack(p: Packed, hist: [f64], stride: u64, mut out: [f64]) {
     }
 }
 
+/// The same for the numbers of rows, one per slot, in a node with `rows` rows that count.
+pub fn Packed.unpack_counts(p: Packed, counts: [f64], rows: f64, stride: u64, mut out: [f64]) {
+    for k in 0..p.members.len() {
+        let m = p.members[k]
+        let from = m.column.to_u64() * p.stride + m.first.to_u64()
+        let to = k * stride
+        for i in 0..stride { out[to + i] = counts[from + i] }
+        if m.usual == ALONE { continue }
+        let rest = rows
+        for i in 0..stride { if i != m.usual.to_u64() { rest -= counts[from + i] } }
+        out[to + m.usual.to_u64()] = rest
+    }
+}
+
 // The number, among the bins of all features, of the one that value `v` of feature `f` is in.
 @inline
 priv fn Cuts.global_bin(c: Cuts, f: u64, v: f32, cat: bool) -> u32 {

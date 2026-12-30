@@ -89,6 +89,7 @@ External memory: the bins lie in one file that is mapped read-only. Every functi
   With labels, the model keeps only the labels that count, and their codes are 0, 1, 2 and so on.
 - **In a file the limit is the attribute `orge_max_categories`**, such as `255;0:3:1,5,7`: the limit, then feature, number of codes and codes for each feature
   without labels. A file whose attribute does not fit its trees is refused. Without the attribute the file is an ordinary model on the same codes.
+- **`min_child_rows` keeps a third number per bin, apart from the pairs of gradient and hessian** (`grow.Column`, `single.Counted`). The default path has its own loops without it, so it costs nothing when it is off.
 - **Symmetric trees have their own trainer** (`symmetric`), with column-major bins of one byte. Each candidate keeps its histogram from level to
   level and only the smaller side is added up again. The finished tree is an ordinary `Tree`, so everything after training is shared.
 - **The other growers** get the statistics as ready columns, from one random order, before the first round.

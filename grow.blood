@@ -13,7 +13,7 @@ pub struct Grown { tree: orge.tree.Tree, leaves: Vec<Leaf> }
 
 /// What a node knows about its gradients: sums, bounds, gain, leaf weights and the best split found so far.
 pub trait NodeState {
-    /// The state of a root whose gradients add up to `sums`, one per target.
+    /// The state of a root whose gradients add up to `sums`, one per target. If rows are counted, one more has their number as `g`.
     fn root(sums: Vec<orge.split.Stat>, reg: orge.split.Reg) -> Self
     /// Tries all splits on one feature and keeps the best one.
     fn search(mut s: Self, rules: Rules, c: Column)
@@ -32,6 +32,7 @@ pub trait NodeState {
 }
 
 /// One feature's part of a node's histogram. The bins of the first target start at `at`, those of the next one `apart` later.
+/// If rows are counted, there is one target, and the counts of its bins start at `apart + at / 2`.
 pub struct Column { feature: u32, cuts: [f32], missing: bool, hist: [f64], at: u64, apart: u64 }
 
 /// A node that may still be split.
@@ -41,7 +42,8 @@ priv struct Node<S> {
     state: S
     segments: Vec<Segment> = []
     count: u64 = 0
-    // One buffer per strip, with the strip's bins for the first target, then for the second, and so on. Empty when the node is never evaluated.
+    // One buffer per strip, with the strip's bins for the first target, then for the second, and so on, or the numbers of rows after the
+    // only target's bins. Empty when the node is never evaluated.
     hist: Vec<Vec<f64>> = []
     // Which features the node may use; empty means all.
     mask: Vec<bool> = []
@@ -92,6 +94,9 @@ pub struct Input {
     /// The fewest rows that become a task of their own, [[MIN_PART]] or [[SMALL_PART]].
     part: u64
 }
+
+// Whether histograms also have the number of rows in every bin.
+priv fn Input.counts(x: Input) -> bool { x.p.min_child_rows > 0 }
 
 priv fn Input.targets(x: Input) -> u64 { x.gpair.len() / (2 * x.b.rows) }
 
@@ -234,16 +239,110 @@ priv fn add_sparse<R: orge.bins.Reader>(row_ptrs: [u64], entries: R, rows: [u32]
     }
 }
 
+// Rows that sampling or a weight of 0 took out have no gradient and no hessian. They do not count.
+@inline(always)
+priv fn weighs(gpair: [f32], r: u64) -> f64 { if gpair[2 * r] == 0.0f32 && gpair[2 * r + 1] == 0.0f32 { 0.0 } else { 1.0 } }
+
+// Adds up how many of `rows` are in each bin of the given columns, or of all if there are none given.
+@overflow(wrap)
+priv fn add_counts<R: orge.bins.Reader>(by_row: R, width: u64, stride: u64, columns: [u32], rows: [u32], gpair: [f32], mut out: [f64]) {
+    for i in 0..rows.len() {
+        let r = rows[i].to_u64()
+        let one = weighs(gpair, r)
+        let row = by_row.part(r * width, r * width + width)
+        if columns.len() == 0 {
+            let base: u64 = 0
+            for f in 0..width {
+                out[base + row.bin(f)] += one
+                base += stride
+            }
+        } else { for c in columns { out[c.to_u64() * stride + row.bin(c.to_u64())] += one } }
+    }
+}
+
+@overflow(wrap)
+priv fn add_sparse_counts<R: orge.bins.Reader>(row_ptrs: [u64], entries: R, rows: [u32], gpair: [f32], mut out: [f64]) {
+    for i in 0..rows.len() {
+        let r = rows[i].to_u64()
+        let one = weighs(gpair, r)
+        let (lo, hi) = (row_ptrs[r], row_ptrs[r + 1])
+        let row = entries.part(lo, hi)
+        for e in 0..hi - lo { out[row.bin(e)] += one }
+    }
+}
+
+// Rows are counted in pieces of this size right after their gradients are added, while their bins are still in the cache.
+const COUNTED: u64 = 256
+
+// The size of a histogram with `n` values, two per bin, if rows are counted as well.
+priv fn with_counts(n: u64, counts: bool) -> u64 { if counts { n + n / 2 } else { n } }
+
 /// One block's histogram for one target over the segments `lo..hi` of a node.
 pub struct Build { pair: u64, target: u64, block: u64, lo: u64, hi: u64, out: Vec<f64>, touched: u64 = 0 }
+
+// The numbers of rows in the block's bins, which follow the bins themselves in `out`.
+priv fn Build.count(mut t: Build, b: orge.bins.Bins, file: [u8], used: Used, rows: [u32], gpair: [f32]) {
+    let from = b.hist_len(t.block)
+    if b.is_sparse() {
+        if b.entries_in_file { add_sparse_counts(b.row_ptrs, orge.bins.Filed { file, size: 4, at: 0 }, rows, gpair, mut t.out[from..]) } else { add_sparse_counts(b.row_ptrs, orge.bins.Held<u32> { bins: b.entries }, rows, gpair, mut t.out[from..]) }
+        return
+    }
+    let x = b.blocks[t.block]
+    let w = x.features.len()
+    let some: Vec<u32> = if used.all { [] } else { used.columns.clone() }
+    match x.store {
+        .Narrow(bins, _) => add_counts(orge.bins.Held<u8> { bins }, w, x.stride, some, rows, gpair, mut t.out[from..])
+        .Medium(bins, _) => add_counts(orge.bins.Held<u16> { bins }, w, x.stride, some, rows, gpair, mut t.out[from..])
+        .Wide(bins, _) => add_counts(orge.bins.Held<u32> { bins }, w, x.stride, some, rows, gpair, mut t.out[from..])
+        .InFile(size, at, _) => add_counts(orge.bins.Filed { file, size, at }, w, x.stride, some, rows, gpair, mut t.out[from..])
+    }
+}
+
+// [[Build.run]], and the numbers of rows as well.
+pub fn Build.run_counted(mut t: Build, b: orge.bins.Bins, file: [u8], used: Used, segments: Vec<Segment>, gpair: [f32]) {
+    if !b.is_sparse() { if b.blocks[t.block].packed is .Some(p) {
+        t.run(b, file, used, segments, gpair)
+        let counts = Vec.filled<f64>(p.width * p.stride, 0.0)
+        let all: f64 = 0.0
+        for s in segments[t.lo..t.hi] {
+            add_counts(orge.bins.Held<u8> { bins: p.by_row }, p.width, p.stride, [], s.rows[0..s.len], gpair, mut counts)
+            for r in s.rows[0..s.len] { all += weighs(gpair, r.to_u64()) }
+        }
+        p.unpack_counts(counts, all, b.blocks[t.block].stride, mut t.out[b.hist_len(t.block)..])
+        return
+    } }
+    std.slice.fill(mut t.out, 0.0)
+    for s in segments[t.lo..t.hi] {
+        let at: u64 = 0
+        while at < s.len {
+            let end = if s.len - at < COUNTED { s.len } else { at + COUNTED }
+            t.add(b, file, used, s.rows[at..end], gpair)
+            t.count(b, file, used, s.rows[at..end], gpair)
+            at = end
+        }
+    }
+}
+
+// Adds the gradient pairs of `rows` to the bins of a block that is not packed.
+priv fn Build.add(mut t: Build, b: orge.bins.Bins, file: [u8], used: Used, rows: [u32], gpair: [f32]) {
+    if b.is_sparse() {
+        if b.entries_in_file { add_sparse(b.row_ptrs, orge.bins.Filed { file, size: 4, at: 0 }, rows, gpair, mut t.out) } else { add_sparse(b.row_ptrs, orge.bins.Held<u32> { bins: b.entries }, rows, gpair, mut t.out) }
+        return
+    }
+    let x = b.blocks[t.block]
+    let w = x.features.len()
+    t.touched ^= match x.store {
+        .Narrow(bins, _) => add_held<u8>(bins, w, x.stride, used, rows, gpair, mut t.out)
+        .Medium(bins, _) => add_held<u16>(bins, w, x.stride, used, rows, gpair, mut t.out)
+        .Wide(bins, _) => add_held<u32>(bins, w, x.stride, used, rows, gpair, mut t.out)
+        .InFile(size, at, _) => add_some(orge.bins.Filed { file, size, at }, w, x.stride, used.columns, rows, gpair, mut t.out)
+    }
+}
 
 pub fn Build.run(mut t: Build, b: orge.bins.Bins, file: [u8], used: Used, segments: Vec<Segment>, gpair: [f32]) {
     if b.is_sparse() {
         std.slice.fill(mut t.out, 0.0)
-        for s in segments[t.lo..t.hi] {
-            let rows = s.rows[0..s.len]
-            if b.entries_in_file { add_sparse(b.row_ptrs, orge.bins.Filed { file, size: 4, at: 0 }, rows, gpair, mut t.out) } else { add_sparse(b.row_ptrs, orge.bins.Held<u32> { bins: b.entries }, rows, gpair, mut t.out) }
-        }
+        for s in segments[t.lo..t.hi] { t.add(b, file, used, s.rows[0..s.len], gpair) }
         return
     }
     let x = b.blocks[t.block]
@@ -254,16 +353,7 @@ pub fn Build.run(mut t: Build, b: orge.bins.Bins, file: [u8], used: Used, segmen
         return
     }
     std.slice.fill(mut t.out, 0.0)
-    let w = x.features.len()
-    for s in segments[t.lo..t.hi] {
-        let rows = s.rows[0..s.len]
-        t.touched ^= match x.store {
-            .Narrow(bins, _) => add_held<u8>(bins, w, x.stride, used, rows, gpair, mut t.out)
-            .Medium(bins, _) => add_held<u16>(bins, w, x.stride, used, rows, gpair, mut t.out)
-            .Wide(bins, _) => add_held<u32>(bins, w, x.stride, used, rows, gpair, mut t.out)
-            .InFile(size, at, _) => add_some(orge.bins.Filed { file, size, at }, w, x.stride, used.columns, rows, gpair, mut t.out)
-        }
-    }
+    for s in segments[t.lo..t.hi] { t.add(b, file, used, s.rows[0..s.len], gpair) }
 }
 
 // Two siblings: rows are read for `small`; `big` comes from the parent's histogram by subtraction. The root is alone, as `small`.
@@ -301,11 +391,11 @@ pub fn subtract(mut a: [f64], b: [f64]) {
 }
 
 /// What the search needs to know about the features.
-pub struct Rules { reg: orge.split.Reg, monotone: Vec<i32>, is_cat: Vec<bool>, groups: Vec<Vec<u32>> }
+pub struct Rules { reg: orge.split.Reg, min_rows: f64, monotone: Vec<i32>, is_cat: Vec<bool>, groups: Vec<Vec<u32>> }
 
 pub fn Rules.of(p: orge.param.Params, meta: orge.data.Meta, cols: u64) -> Rules {
     Rules {
-        reg: orge.split.Reg.of(p), monotone: p.monotone_constraints.clone(), is_cat: [meta.is_cat(f) for f in 0..cols],
+        reg: orge.split.Reg.of(p), min_rows: p.min_child_rows.to_f64(), monotone: p.monotone_constraints.clone(), is_cat: [meta.is_cat(f) for f in 0..cols],
         groups: p.interaction_constraints.clone(),
     }
 }
@@ -332,6 +422,12 @@ priv fn Eval.run<S: NodeState>(mut t: Eval<S>, b: orge.bins.Bins, rules: Rules, 
         let own = builds[k * parts..(k + 1) * parts]
         let _ = std.slice.copy_from(mut t.small[k * len..(k + 1) * len], own[0].out[strip.lo..strip.hi])
         for i in 1..parts { add_into(mut t.small[k * len..(k + 1) * len], own[i].out[strip.lo..strip.hi]) }
+    }
+    if rules.min_rows > 0.0 {
+        let from = b.hist_len(strip.block)
+        let (lo, hi) = (from + strip.lo / 2, from + strip.hi / 2)
+        let _ = std.slice.copy_from(mut t.small[len..len + len / 2], builds[0].out[lo..hi])
+        for i in 1..parts { add_into(mut t.small[len..len + len / 2], builds[i].out[lo..hi]) }
     }
     search_strip(b, rules, strip, t.small, pair.small.mask, mut t.small_state)
     if t.big.len() != 0 {
@@ -425,8 +521,11 @@ impl<S> std.Ord for Queued<S> {
     fn unordered(_v: Queued<S>) -> bool { false }
 }
 
-priv fn Grower.take_strip(mut g: Grower, s: u64, targets: u64) -> Vec<f64> {
-    g.spare_strips[s].try_pop() ?? Vec.filled<f64>((g.strips[s].hi - g.strips[s].lo) * targets, 0.0)
+priv fn Grower.take_strip(mut g: Grower, s: u64, targets: u64, counts: bool) -> Vec<f64> {
+    let n = with_counts((g.strips[s].hi - g.strips[s].lo) * targets, counts)
+    // Buffers from before the parameters changed do not fit.
+    while g.spare_strips[s].try_pop() is .Some(v) { if v.len() == n { return v } }
+    Vec.filled<f64>(n, 0.0)
 }
 
 // Keeps a node's histograms for other nodes. Strips that the tree does not use have none.
@@ -434,8 +533,10 @@ priv fn Grower.reuse(mut g: Grower, mut hist: Vec<Vec<f64>>) {
     for s in 0..hist.len() { if hist[s].len() > 0 { g.spare_strips[s].push(std.mem.take(mut hist[s])) } }
 }
 
-priv fn Grower.take_block(mut g: Grower, b: orge.bins.Bins, i: u64) -> Vec<f64> {
-    g.spare_blocks[i].try_pop() ?? Vec.filled<f64>(b.hist_len(i), 0.0)
+priv fn Grower.take_block(mut g: Grower, b: orge.bins.Bins, i: u64, counts: bool) -> Vec<f64> {
+    let n = with_counts(b.hist_len(i), counts)
+    while g.spare_blocks[i].try_pop() is .Some(v) { if v.len() == n { return v } }
+    Vec.filled<f64>(n, 0.0)
 }
 
 priv fn Grower.retire<S>(mut g: Grower, move n: Node<S>, mut leaves: Vec<Leaf>) {
@@ -471,7 +572,7 @@ priv fn cut_parts(segments: Vec<Segment>, count: u64, blocks: u64, part: u64) ->
 
 // Builds the histograms of every pair's small node and finds the best splits of all nodes in `pairs`. Returns the root's cover if `root` is set.
 priv fn Grower.evaluate<S: NodeState + std.Clone + std.Storable>(mut g: Grower, x: Input, rules: Rules, root: bool, mut pairs: Vec<Pair<S>>) -> f32 needs { std.tasks.Tasks } {
-    let (b, targets) = (x.b, x.targets())
+    let (b, targets, counts) = (x.b, x.targets(), x.counts())
     let blocks: Vec<u64> = []
     // The position of each block among those that the tree uses.
     let rank: Vec<u64> = []
@@ -490,13 +591,14 @@ priv fn Grower.evaluate<S: NodeState + std.Clone + std.Storable>(mut g: Grower, 
         let cuts = cut_parts(pairs[p].small.segments, pairs[p].small.count, blocks.len() * targets, g.part)
         first.push(builds.len())
         parts.push(cuts.len())
-        for i in blocks { for t in 0..targets { for c in cuts { builds.push(Build { pair: p, target: t, block: i, lo: c.0, hi: c.1, out: g.take_block(b, i) }) } } }
+        for i in blocks { for t in 0..targets { for c in cuts { builds.push(Build { pair: p, target: t, block: i, lo: c.0, hi: c.1, out: g.take_block(b, i, counts) }) } } }
     }
     if rows * b.cols * targets < 20000 {
-        for t in mut builds { t.run(b, x.file, g.used[t.block], pairs[t.pair].small.segments, x.pairs_of(t.target)) }
+        for t in mut builds { if counts { t.run_counted(b, x.file, g.used[t.block], pairs[t.pair].small.segments, x.pairs_of(t.target)) } else { t.run(b, x.file, g.used[t.block], pairs[t.pair].small.segments, x.pairs_of(t.target)) } }
     } else {
         std.tasks.par_for_chunks_mut(mut builds, 1) { _i, mut chunk =>
-            chunk[0].run(b, x.file, g.used[chunk[0].block], pairs[chunk[0].pair].small.segments, x.pairs_of(chunk[0].target))
+            let (block, pair, target) = (chunk[0].block, chunk[0].pair, chunk[0].target)
+            if counts { chunk[0].run_counted(b, x.file, g.used[block], pairs[pair].small.segments, x.pairs_of(target)) } else { chunk[0].run(b, x.file, g.used[block], pairs[pair].small.segments, x.pairs_of(target)) }
         }
     }
     if root { pairs[0].small.state = NodeState.root(root_sums(x, builds, mut cover), rules.reg) }
@@ -506,7 +608,7 @@ priv fn Grower.evaluate<S: NodeState + std.Clone + std.Storable>(mut g: Grower, 
         for s in 0..g.strips.len() {
             if !g.live[s] { continue }
             let big: Vec<f64> = if root { [] } else { std.mem.take(mut pairs[p].big.hist[s]) }
-            evals.push(Eval { pair: p, strip: s, small: g.take_strip(s, targets), big, small_state: pairs[p].small.state.clone(), big_state: pairs[p].big.state.clone() })
+            evals.push(Eval { pair: p, strip: s, small: g.take_strip(s, targets, counts), big, small_state: pairs[p].small.state.clone(), big_state: pairs[p].big.state.clone() })
         }
     }
     std.tasks.par_for_chunks_mut(mut evals, 1) { _i, mut chunk =>
@@ -553,6 +655,12 @@ priv fn root_sums(x: Input, builds: Vec<Build>, mut cover: f32) -> Vec<orge.spli
         }
         cover += sum.h.to_f32()
         sums.push(sum)
+    }
+    if x.counts() {
+        let grads = x.pairs_of(0)
+        let rows: f64 = 0.0
+        for r in 0..b.rows { rows += weighs(grads, r) }
+        sums.push(orge.split.Stat { g: rows, h: 0.0 })
     }
     sums
 }
@@ -633,7 +741,7 @@ priv fn Grower.make_children<S: NodeState + std.Clone + std.Storable>(mut g: Gro
         let (ls, rs) = std.mem.replace(mut sides[k], ([], []))
         let (left, right) = split_node(mut batch[k], rules, move ls, move rs, g.part)
         let (lh, rh) = (NodeState.hessian(left.state), NodeState.hessian(right.state))
-        let useful = open && !(p.max_depth > 0 && left.depth >= p.max_depth) && (lh >= min_hess || rh >= min_hess)
+        let useful = open && !(p.max_depth > 0 && left.depth >= p.max_depth) && (lh >= min_hess || rh >= min_hess) && (left.count >= 2 * p.min_child_rows || right.count >= 2 * p.min_child_rows)
         let hist = std.mem.take(mut batch[k].hist)
         if !useful {
             g.reuse(mut hist)

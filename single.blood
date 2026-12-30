@@ -34,10 +34,168 @@ impl orge.grow.NodeState for One {
     fn write(s: One, node: u64, mut weights: Vec<f32>) { weights[node] = s.weight }
 }
 
+// ---- Counted rows ----
+
+// The same with the number of rows, for `min_child_rows`. `left` is how many of them go left at the best split.
+priv struct Counted { one: One, rows: f64, left: f64 = 0.0 }
+
+impl orge.grow.NodeState for Counted {
+    fn root(sums: Vec<orge.split.Stat>, reg: orge.split.Reg) -> Counted { Counted { one: orge.grow.NodeState.root(sums, reg), rows: if sums.len() > 1 { sums[1].g } else { 0.0 } } }
+
+    fn search(mut s: Counted, rules: orge.grow.Rules, c: orge.grow.Column) {
+        let f = c.feature.to_u64()
+        let n = c.cuts.len()
+        let from = c.apart + c.at / 2
+        let x = Search { node: orge.split.Search { sum: s.one.sum, gain: s.one.gain, bounds: s.one.bounds, reg: rules.reg }, constraint: rules.constraint(f), least: rules.min_rows, rows: s.rows,
+            feature: c.feature, hist: c.hist[c.at..c.at + 2 * n], counts: c.hist[from..from + n] }
+        if rules.is_cat[f] {
+            if n < rules.reg.max_cat_to_onehot { x.one_hot(mut s) } else {
+                let order = orge.split.sort_categories(x.hist, n)
+                x.sorted(order, true, mut s)
+                x.sorted(order, false, mut s)
+            }
+            return
+        }
+        x.numeric(c.cuts, true, mut s)
+        if c.missing && total(x.counts) != s.rows { x.numeric(c.cuts, false, mut s) }
+    }
+
+    fn offer(mut s: Counted, move o: Counted) {
+        if !s.one.best.beaten_by(o.one.best.gain, o.one.best.feature) { return }
+        s.one.best = o.one.best
+        s.left = o.left
+    }
+
+    fn best(s: Counted) -> orge.split.Candidate { orge.grow.NodeState.best(s.one) }
+
+    fn order(s: Counted, c: orge.grow.Column) -> Vec<u32> { orge.grow.NodeState.order(s.one, c) }
+
+    fn children(mut s: Counted, rules: orge.grow.Rules) -> (Counted, Counted) {
+        let (l, r) = orge.grow.NodeState.children(mut s.one, rules)
+        (Counted { one: l, rows: s.left }, Counted { one: r, rows: s.rows - s.left })
+    }
+
+    fn hessian(s: Counted) -> f64 { s.one.sum.h }
+
+    fn write(s: Counted, node: u64, mut weights: Vec<f32>) { weights[node] = s.one.weight }
+}
+
+priv fn total(xs: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for x in xs { sum += x }
+    sum
+}
+
+// The search on one feature: its bins and the number of rows in each. A child needs `least` of the node's `rows`.
+priv struct Search { node: orge.split.Search, constraint: i32, least: f64, rows: f64, feature: u32, hist: [f64], counts: [f64] }
+
+@inline(always)
+priv fn Search.bin(s: Search, i: u64) -> orge.split.Stat { orge.split.Stat { g: s.hist[2 * i], h: s.hist[2 * i + 1] } }
+
+// Notes a split into `l` and `r`, with `left` rows on the left, if both children have enough rows and it is better.
+@inline(always)
+priv fn Search.offer(s: Search, c: orge.split.Candidate, l: orge.split.Stat, r: orge.split.Stat, left: f64, mut n: Counted) {
+    if left < s.least || s.rows - left < s.least { return }
+    let gain = (s.node.reg.split_gain(s.node.bounds, s.constraint, l, r) - s.node.gain).to_f32()
+    if !n.one.best.beaten_by(gain, s.feature) { return }
+    n.one.best = orge.split.Candidate { gain, feature: s.feature, left: l, right: r, ..c }
+    n.left = left
+}
+
+priv fn Search.numeric(s: Search, cuts: [f32], forward: bool, mut n: Counted) {
+    let reg = s.node.reg
+    if forward && !reg.monotone && reg.alpha == 0.0f32 && reg.max_delta_step == 0.0f32 {
+        s.plain(cuts, mut n)
+        return
+    }
+    let bins = cuts.len()
+    let acc = orge.split.Stat { g: 0.0, h: 0.0 }
+    let have: f64 = 0.0
+    for k in 0..bins {
+        let i = if forward { k } else { bins - 1 - k }
+        let m = s.counts[i]
+        if k != 0 && m == 0.0 { continue }
+        acc = acc.plus(s.bin(i))
+        have += m
+        if have < s.least { continue }
+        if s.rows - have < s.least { break }
+        let other = s.node.sum.minus(acc)
+        if forward { s.offer(orge.split.Candidate { cond: cuts[i], at: i.to_u32() + 1 }, acc, other, have, mut n) } else {
+            s.offer(orge.split.Candidate { default_left: true, cond: if i == 0 { std.f32.NEG_INFINITY } else { cuts[i - 1] }, at: i.to_u32() }, other, acc, s.rows - have, mut n)
+        }
+    }
+}
+
+// Every threshold without constraints and penalties that change the weights, as in [[orge.split.Search.numeric]].
+@overflow(wrap)
+priv fn Search.plain(s: Search, cuts: [f32], mut n: Counted) {
+    let (hist, counts, rows, least) = (s.hist, s.counts, s.rows, s.least)
+    let lambda = std.simd.f64x2.splat(s.node.reg.lambda.to_f64())
+    let m = s.node.reg.min_child_weight.to_f64()
+    let total = std.simd.f64x2.from_array([s.node.sum.g, s.node.sum.h])
+    let left = std.simd.f64x2.splat(0.0)
+    let have: f64 = 0.0
+    let best = n.one.best
+    let found = false
+    for i in 0..counts.len() {
+        let c = counts[i]
+        if i != 0 && c == 0.0 { continue }
+        left = std.simd.f64x2.add(left, std.simd.f64x2.load_slice(hist, 2 * i))
+        have += c
+        if have < least { continue }
+        if rows - have < least { break }
+        let right = std.simd.f64x2.sub(total, left)
+        let h = std.simd.f64x2.from_array([std.simd.f64x2.lane(left, 1), std.simd.f64x2.lane(right, 1)])
+        let (lh, rh) = (std.simd.f64x2.lane(h, 0), std.simd.f64x2.lane(h, 1))
+        if !(lh > 0.0 && rh > 0.0 && lh >= m && rh >= m) { continue }
+        let g = std.simd.f64x2.from_array([std.simd.f64x2.lane(left, 0), std.simd.f64x2.lane(right, 0)])
+        let q = std.simd.f64x2.div(std.simd.f64x2.mul(g, g), std.simd.f64x2.add(h, lambda))
+        let gain = (std.simd.f64x2.lane(q, 0) + std.simd.f64x2.lane(q, 1) - s.node.gain).to_f32()
+        if !(gain >= best.gain) || !best.beaten_by(gain, s.feature) { continue }
+        let l = orge.split.Stat { g: std.simd.f64x2.lane(left, 0), h: lh }
+        best = orge.split.Candidate { gain, feature: s.feature, cond: cuts[i], at: i.to_u32() + 1, left: l, right: s.node.sum.minus(l) }
+        n.left = have
+        found = true
+    }
+    if found { n.one.best = best }
+}
+
+priv fn Search.one_hot(s: Search, mut n: Counted) {
+    let all = orge.split.Stat { g: 0.0, h: 0.0 }
+    for i in 0..s.counts.len() { all = all.plus(s.bin(i)) }
+    let missing = s.node.sum.minus(all)
+    let absent = s.rows - total(s.counts)
+    for i in 0..s.counts.len() {
+        for default_left in [true, false] {
+            let r = if default_left { s.bin(i) } else { s.bin(i).plus(missing) }
+            let right = if default_left { s.counts[i] } else { s.counts[i] + absent }
+            s.offer(orge.split.Candidate { kind: .OneHot, default_left, cond: i.to_f32(), at: i.to_u32() }, s.node.sum.minus(r), r, s.rows - right, mut n)
+        }
+    }
+}
+
+priv fn Search.sorted(s: Search, order: Vec<u32>, forward: bool, mut n: Counted) {
+    let bins = order.len()
+    let widest = if bins < s.node.reg.max_cat_threshold { bins } else { s.node.reg.max_cat_threshold }
+    let acc = orge.split.Stat { g: 0.0, h: 0.0 }
+    let have: f64 = 0.0
+    // The last position would leave one side empty.
+    for k in 1..widest {
+        let pos = if forward { k - 1 } else { bins - k }
+        acc = acc.plus(s.bin(order[pos].to_u64()))
+        have += s.counts[order[pos].to_u64()]
+        let other = s.node.sum.minus(acc)
+        if forward { s.offer(orge.split.Candidate { kind: .SortedForward, default_left: true, cond: std.f32.NAN, at: pos.to_u32() + 1 }, other, acc, s.rows - have, mut n) } else {
+            s.offer(orge.split.Candidate { kind: .SortedBackward, cond: std.f32.NAN, at: pos.to_u32() }, acc, other, have, mut n)
+        }
+    }
+}
+
 /// Grows one tree. Leaf values are weights times `rate`. `columns` says which features the tree may use.
 pub fn grow(mut g: orge.grow.Grower, b: orge.bins.Bins, file: [u8], meta: orge.data.Meta, gpair: [f32], p: orge.param.Params, rate: f32, mut columns: orge.sample.Columns, mut rng: orge.num.Mt19937) -> orge.grow.Grown needs { std.tasks.Tasks } {
     let part = if p.grow_policy == .LossGuide { orge.grow.SMALL_PART } else { orge.grow.MIN_PART }
-    let grown = g.grow<One>(orge.grow.Input { b, file, meta, gpair, p, features: columns.of_tree(), part }, 1, mut columns, mut rng)
+    let x = orge.grow.Input { b, file, meta, gpair, p, features: columns.of_tree(), part }
+    let grown = if p.min_child_rows > 0 { g.grow<Counted>(x, 1, mut columns, mut rng) } else { g.grow<One>(x, 1, mut columns, mut rng) }
     for n in 0..grown.tree.nodes() { if grown.tree.is_leaf(n) { grown.tree.cond[n] = grown.tree.weight[n] * rate } }
     grown
 }

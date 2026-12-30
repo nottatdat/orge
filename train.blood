@@ -129,6 +129,11 @@ priv fn prepare(p: orge.param.Params, d: orge.data.Dataset, move from: Option<or
         if steps.len() != 1 || steps[0] != .Hist { fail orge.error("multi_strategy=multi_output_tree works only with tree_method=hist") }
         if p.multi_projection_ratio < 1.0f32 && orge.split.Reg.of(p).monotone { fail orge.error("monotone constraints do not work with multi_projection_ratio below 1") }
     } else if p.multi_projection_ratio < 1.0f32 { fail orge.error("multi_projection_ratio needs multi_strategy=multi_output_tree and more than one output") }
+    if p.min_child_rows > 0 {
+        let grown = !symmetric && !p.update_trees && p.booster != .GbLinear && !(fresh.outputs() > 1 && p.vector_leaf)
+        if grown { for s in steps_of(p)? { if s == .Exact { grown = false } } }
+        if !grown { fail orge.error("min_child_rows works only where trees with one value per leaf are grown from histograms: tree_method hist or approx") }
+    }
     let continued = from is .Some(_)
     let m = if from is .Some(old) { move old } else { move fresh }
     if continued {

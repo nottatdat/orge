@@ -613,3 +613,123 @@ test "a column without any value in training, and codes that are none" {
         assert orge.predict.margins(orge.model.load(t.to_ubjson()?)?, d)? == want
     }
 }
+
+// Columns that are mostly 0 or absent: `kind` 0 is `data`, 1 the same values as sparse data, 2 many columns made from categories, which are packed.
+priv fn layout(seed: u64, rows: u64, kind: u64) -> orge.data.Dataset fails { orge.Error } {
+    let d = data(seed, rows)?
+    if kind == 0 { return d }
+    if kind == 1 {
+        let (ptrs, at, kept): (Vec<u64>, Vec<u32>, Vec<f32>) = ([0], [], [])
+        let values = d.x.dense_values()
+        for r in 0..rows {
+            for c in 0..3u64 {
+                let v = values[r * 4 + c]
+                if v.is_nan() || (r + c) % 3 == 0 { continue }
+                at.push(c.to_u32())
+                kept.push(v)
+            }
+            ptrs.push(at.len())
+        }
+        return orge.data.Dataset.new(orge.data.Matrix.csr(ptrs, at, kept, 3)?, orge.data.Meta { labels: d.meta.labels.clone() })?
+    }
+    let x: Vec<f32> = []
+    let all = d.x.dense_values()
+    for r in 0..rows {
+        let (a, b) = (all[r * 4 + 3].to_u64(), r * 7 % 11)
+        for k in 0..10u64 { x.push(if k == a { 1.0 } else { 0.0 }) }
+        for k in 0..11u64 { x.push(if k == b { 1.0f32 + (r % 3).to_f32() } else { 0.0 }) }
+    }
+    orge.data.Dataset.new(orge.data.Matrix.dense(x, rows, 21)?, orge.data.Meta { labels: d.meta.labels.clone() })?
+}
+
+priv fn same_splits(a: orge.tree.Tree, b: orge.tree.Tree) -> bool {
+    if a.nodes() != b.nodes() { return false }
+    for n in 0..a.nodes() {
+        if a.left[n] != b.left[n] || a.right[n] != b.right[n] { return false }
+        if !a.is_leaf(n) && (a.feature[n] != b.feature[n] || a.default_left[n] != b.default_left[n] || a.cond[n] != b.cond[n]) { return false }
+    }
+    true
+}
+
+// Whether both trees have splits with the same gains on the same features, in any order.
+priv fn same_gains(a: orge.tree.Tree, b: orge.tree.Tree) -> bool {
+    let (p, q): (Vec<(u32, f32)>, Vec<(u32, f32)>) = ([(a.feature[n], a.gain[n]) for n in 0..a.nodes() if !a.is_leaf(n)], [(b.feature[n], b.gain[n]) for n in 0..b.nodes() if !b.is_leaf(n)])
+    p.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.cmp(y.1) } }
+    q.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.cmp(y.1) } }
+    if p.len() != q.len() { return false }
+    for i in 0..p.len() { if p[i].0 != q[i].0 || !near(p[i].1.to_f64(), q[i].1.to_f64(), 1.0e-5) { return false } }
+    true
+}
+
+test "min_child_rows counts rows as a second output that adds up 1 per row does" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let rows: u64 = 3000
+        let rng = orge.num.Mt19937.new(seed.to_u32() + 5)
+        for kind in 0..3u64 { for least in [1u64, 7u64, 60u64] { for grow in ["max_depth=6", "grow_policy=lossguide max_depth=0 max_leaves=40"] {
+            let d = layout(seed, rows, kind)?
+            d.meta.weights = []
+            let common = "objective=reg:squarederror base_score=0 lambda=0.001 max_cat_to_onehot=${if seed % 2 == 0 { 4u64 } else { 30u64 }} $grow"
+            // Some rows do not take part. The hessians of `least` rows stay below that of the count.
+            let (one, two): (Vec<f32>, Vec<f32>) = ([], [])
+            for r in 0..rows {
+                let on = rng.unit_f64() < 0.8
+                let g = if on { normal(mut rng) + d.meta.labels[r] } else { 0.0f32 }
+                let h = if on { (0.001f32 + rng.unit_f32()) / (2 * least).to_f32() } else { 0.0f32 }
+                one.push(g)
+                one.push(h)
+                two.push(g)
+                two.push(h)
+                two.push(0.0)
+                two.push(if on { 2.0 } else { 0.0 })
+            }
+            let a = orge.train.Trainer.new(params("$common min_child_weight=0 min_child_rows=$least nthread=1")?, d)?
+            a.update_with(d, one.clone())?
+            let b = orge.train.Trainer.new(params("$common min_child_weight=0 min_child_rows=$least nthread=7")?, d)?
+            b.update_with(d, one.clone())?
+            assert a.model.trees[0].nodes() > 3
+            assert a.model.to_json()? == b.model.to_json()?
+            let e = d.clone()
+            e.meta.label_cols = 2
+            e.meta.labels = Vec.filled<f32>(2 * rows, 0.0f32)
+            let v = orge.train.Trainer.new(params("$common min_child_weight=$least multi_strategy=multi_output_tree")?, e)?
+            v.update_with(e, two)?
+            // The grower for several outputs sorts categories by the node's own direction, so its children can be the other way round.
+            if kind == 0 { assert same_gains(a.model.trees[0], v.model.trees[0]) } else { assert same_splits(a.model.trees[0], v.model.trees[0]) }
+            if least == 1 {
+                let plain = orge.train.Trainer.new(params("$common min_child_weight=0")?, d)?
+                plain.update_with(d, one)?
+                assert plain.model.to_json()? == a.model.to_json()?
+            }
+        } } }
+    }
+}
+
+test "min_child_rows holds with sampling, constraints and approx, and is refused where nothing counts" {
+    provide { std.tasks.PoolTasks } {
+        for more in ["", "tree_method=approx", "monotone_constraints=(1,0,-1,0)", "alpha=0.2 max_delta_step=0.5", "colsample_bynode=0.5 num_parallel_tree=2"] {
+            let d = data(3, 1500)?
+            let m = orge.train.train(params("objective=binary:logistic max_depth=7 min_child_weight=0 min_child_rows=30 $more")?, d, 4)?
+            for t in m.trees {
+                let count = Vec.filled<u64>(t.nodes(), 0u64)
+                let row = Vec.filled<f32>(4, 0.0f32)
+                for r in 0..1500u64 {
+                    d.x.fill_row(r, mut row)
+                    let at: u64 = 0
+                    while !t.is_leaf(at) { at = t.next(at, row[t.feature[at].to_u64()]) }
+                    count[at] += 1
+                }
+                assert t.nodes() > 1
+                for n in 0..t.nodes() { if t.is_leaf(n) { assert count[n] >= 30 } }
+            }
+        }
+        let d = data(3, 200)?
+        for bad in ["tree_method=exact", "booster=gblinear", "grow_policy=symmetric", "process_type=update updater=refresh"] {
+            let failed = false
+            let _ = orge.train.Trainer.new(params("min_child_rows=5 $bad")?, d) catch { e => {
+                failed = e.message.contains("min_child_rows")
+                orge.train.Trainer.new(params("")?, d)?
+            } }
+            assert failed
+        }
+    }
+}
