@@ -1,0 +1,7 @@
+max_depth=3
+seed=1
+nthread=1
+objective=binary:logitraw
+label=bin
+=4.387129094048093
+json

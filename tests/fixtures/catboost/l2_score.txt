@@ -1,0 +1,14 @@
+label=bin
+objective=binary:logistic
+grow_policy=symmetric
+learning_rate=0.2
+has_time=1
+random_strength=0
+bootstrap_type=No
+planned_rounds=12
+score_function=L2
+l2_leaf_reg=1
+depth=4
+border_count=20
+nan_mode=Max
+leaf_estimation_iterations=5

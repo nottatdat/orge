@@ -1,0 +1,392 @@
+/// Leaf positions and feature contributions (SHAP values).
+///
+/// Contributions follow XGBoost's quadrature form of TreeSHAP: a tree's SHAP values are integrals over [0, 1] of a product
+/// with one factor per feature on the path. Eight Gauss-Legendre points make them exact for up to 16 different features on a path.
+namespace orge.explain
+
+const POINTS: u64 = 8
+/// Trees deeper than this are refused by the recursive routines, which could run out of stack.
+pub const MAX_DEPTH: u64 = 2000
+
+const UNSEEN: f32 = -999.0
+
+/// The index of the leaf that each row reaches in each tree: `rows * trees` values.
+pub fn leaves(m: orge.model.Model, d: orge.data.Dataset, begin: u64 = 0, end: u64 = 0) -> Vec<u32> needs { std.tasks.Tasks } fails { orge.Error } {
+    let x = orge.predict.matching(m, d)? ?? d.x.clone()
+    let (a, b) = orge.predict.tree_range(m, begin, end)?
+    let k = b - a
+    let out = Vec.filled<u32>(x.rows() * k, 0u32)
+    if k == 0 { return out }
+    std.tasks.par_for_chunks_mut(mut out, 256 * k) { c, mut part =>
+        let row = Vec.filled<f32>(m.encoder.width(), 0.0f32)
+        for i in 0..part.len() / k {
+            load_row(m, x, c * 256 + i, mut row)
+            for t in 0..k { part[i * k + t] = m.trees[a + t].find_leaf(row).to_u32() }
+        }
+    }
+    out
+}
+
+// Row `r` with all target statistics.
+priv fn load_row(m: orge.model.Model, x: orge.data.Matrix, r: u64, mut row: Vec<f32>) {
+    x.fill_row(r, mut row[0..m.features])
+    if m.encoder.is_empty() { return }
+    m.encoder.fill(Vec.filled<bool>(m.encoder.ctrs.len(), true), mut row)
+}
+
+// Calls `one` for a few rows at a time and hands every statistic's share to the original features behind it, in equal parts.
+// `square` is for matrices of pairs.
+priv fn shared(m: orge.model.Model, d: orge.data.Dataset, square: bool, approximate: bool, begin: u64, end: u64) -> Vec<f32> needs { std.tasks.Tasks } fails { orge.Error } {
+    let n = d.x.rows()
+    let k = m.outputs()
+    let (wide, w) = (m.encoder.width() + 1, m.features + 1)
+    let origin: Vec<Vec<u32>> = [m.encoder.origin(f.to_u32()) for f in 0..wide - 1]
+    origin.push([m.features.to_u32()])
+    let out: Vec<f32> = []
+    let from: u64 = 0
+    while from < n {
+        let to = if from + 64 < n { from + 64 } else { n }
+        let rows: Vec<u32> = [r.to_u32() for r in from..to]
+        let base = d.meta.base_margin
+        let meta = orge.data.Meta { base_margin: if base.len() == 0 { [] } else { std.slice.to_vec(base[from * (base.len() / n)..to * (base.len() / n)]) }, categories: d.meta.categories.clone() }
+        let part = orge.data.Dataset { x: d.x.select(rows), meta }
+        let full = if square { wide_interactions(m, part, begin, end)? } else { wide_contributions(m, part, approximate, begin, end)? }
+        let high = if square { wide } else { 1u64 }
+        let cells = if square { w * w } else { w }
+        for i in 0..(to - from) * k {
+            let own = Vec.filled<f32>(cells, 0.0f32)
+            for a in 0..high {
+                for b in 0..wide {
+                    let v = full[(i * high + a) * wide + b]
+                    if v == 0.0f32 { continue }
+                    let row_of: Vec<u32> = if square { origin[a].clone() } else { [0u32] }
+                    let share = v / (row_of.len() * origin[b].len()).to_f32()
+                    for p in row_of { for q in origin[b] { own[p.to_u64() * w + q.to_u64()] += share } }
+                }
+            }
+            out.append_copy(own)
+        }
+        from = to
+    }
+    out
+}
+
+priv struct Rule { nodes: [f32; 8], weights: [f32; 8] }
+
+priv fn legendre(n: u64, x: f64) -> f64 {
+    let (p0, p1) = (1.0f64, x)
+    if n == 0 { return p0 }
+    for k in 2..n + 1 {
+        let kf = k.to_f64()
+        let next = ((2.0 * kf - 1.0) * x * p1 - (kf - 1.0) * p0) / kf
+        p0 = p1
+        p1 = next
+    }
+    p1
+}
+
+priv fn legendre_slope(n: u64, x: f64, p: f64) -> f64 { n.to_f64() * (x * p - legendre(n - 1, x)) / (x * x - 1.0) }
+
+// Gauss-Legendre points and weights on [0, 1].
+priv fn rule() -> Rule {
+    let r = Rule { nodes: [0.0f32; 8], weights: [0.0f32; 8] }
+    for i in 0..POINTS {
+        let x = std.f64.cos(std.f64.PI * (i.to_f64() + 0.75) / (POINTS.to_f64() + 0.5))
+        for _k in 0..64 {
+            let p = legendre(POINTS, x)
+            let step = p / legendre_slope(POINTS, x, p)
+            x -= step
+            if step.abs() < 1.0e-15 { break }
+        }
+        let s = legendre_slope(POINTS, x, legendre(POINTS, x))
+        r.nodes[POINTS - 1 - i] = (0.5 * (x + 1.0)).to_f32()
+        r.weights[POINTS - 1 - i] = (0.5 * (2.0 / ((1.0 - x * x) * s * s))).to_f32()
+    }
+    r
+}
+
+// What a tree needs for contributions, computed once.
+priv struct Prepared { tree: u64, target: u64, output: u64, weight: f32, used: Vec<u32>, share: Vec<f32> }
+
+priv fn share(cover: f32, parent: f32) -> f32 {
+    if parent <= 0.0f32 { return 0.5f32 }
+    let w = cover / parent
+    if w < 1.0e-12f32 { 1.0e-12f32 } else { w }
+}
+
+priv fn prepare(m: orge.model.Model, a: u64, b: u64) -> Vec<Prepared> fails { orge.Error } {
+    let out: Vec<Prepared> = []
+    for i in a..b {
+        let t = m.trees[i]
+        if t.max_depth() > MAX_DEPTH { fail orge.error("a tree is deeper than $MAX_DEPTH levels") }
+        let part = Vec.filled<f32>(t.nodes(), 1.0f32)
+        let used: Vec<u32> = []
+        for n in 0..t.nodes() {
+            if t.is_leaf(n) { continue }
+            let (l, r) = (t.left[n].to_u64(), t.right[n].to_u64())
+            if !(t.cover[n] >= 0.0f32 && t.cover[l] >= 0.0f32 && t.cover[r] >= 0.0f32) { fail orge.error("contributions are not defined for a tree with negative cover") }
+            part[l] = share(t.cover[l], t.cover[n])
+            part[r] = share(t.cover[r], t.cover[n])
+            if !used.contains(t.feature[n]) { used.push(t.feature[n]) }
+        }
+        used.sort()
+        for k in 0..t.targets {
+            out.push(Prepared { tree: i, target: k, output: if t.targets > 1 { k } else { m.groups[i].to_u64() }, weight: m.tree_weight(i), used: used.clone(), share: part.clone() })
+        }
+    }
+    out
+}
+
+// The mean leaf value of a tree, weighted by cover.
+priv fn mean_value(t: orge.tree.Tree, target: u64, n: u64) -> f64 {
+    if t.is_leaf(n) { return t.leaf_value(n, target).to_f64() }
+    let (l, r) = (t.left[n].to_u64(), t.right[n].to_u64())
+    let (a, b) = (mean_value(t, target, l), mean_value(t, target, r))
+    if t.cover[n] == 0.0f32 { return 0.5 * (a + b) }
+    (a * t.cover[l].to_f64() + b * t.cover[r].to_f64()) / t.cover[n].to_f64()
+}
+
+// Scratch space for one worker.
+priv struct Walker {
+    points: simd<f32, 8>
+    weights: simd<f32, 8>
+    // The factor that each feature currently has on the path.
+    on_path: Vec<f32>
+    // Contributions of each feature in the current tree.
+    phi: Vec<f32>
+    // For interactions: features on the path with their partner factors, and the matrix of pairs.
+    path: Vec<(u32, simd<f32, 8>)>
+    pairs: Vec<f32>
+    scale: f32
+}
+
+priv fn Walker.partner(w: Walker, q: f32) -> simd<f32, 8> {
+    let a = std.simd.f32x8.splat(q - 1.0f32)
+    std.simd.f32x8.div(a, std.simd.f32x8.add(std.simd.f32x8.splat(1.0f32), std.simd.f32x8.mul(a, w.points)))
+}
+
+priv fn Walker.set_partner(mut w: Walker, f: u32, q: f32) {
+    let i = w.path.len()
+    while i > 0 {
+        i -= 1
+        if w.path[i].0 == f {
+            w.path[i] = (f, w.partner(q))
+            return
+        }
+    }
+}
+
+priv fn sum8(v: simd<f32, 8>) -> f32 {
+    let s: f32 = 0.0
+    let xs = std.simd.f32x8.to_array(v)
+    for x in xs { s += x }
+    s
+}
+
+priv fn Walker.visit(mut w: Walker, t: orge.tree.Tree, p: Prepared, row: [f32], split: u64, child: u64, taken: bool, c: simd<f32, 8>, product: f32) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0f32)
+    let f = t.feature[split]
+    let share = p.share[child]
+    let old = w.on_path[f.to_u64()]
+    let first = old == UNSEEN
+    let now = if !taken { 0.0f32 } else if first { 1.0f32 / share } else { old / share }
+    let inner = std.simd.f32x8.mul(c, std.simd.f32x8.add(one, std.simd.f32x8.mul(std.simd.f32x8.splat(now - 1.0f32), w.points)))
+    if !first && old != 1.0f32 { inner = std.simd.f32x8.div(inner, std.simd.f32x8.add(one, std.simd.f32x8.mul(std.simd.f32x8.splat(old - 1.0f32), w.points))) }
+    w.on_path[f.to_u64()] = now
+    let pairs = w.pairs.len() > 0
+    if pairs {
+        if first { w.path.push((f, one)) }
+        w.set_partner(f, now)
+    }
+    let h = w.node(t, p, row, child, inner, product * share)
+    let before = if first { 1.0f32 } else { old }
+    let terms = std.simd.f32x8.mul(h, if before == 1.0f32 { w.partner(now) } else { std.simd.f32x8.sub(w.partner(now), w.partner(before)) })
+    let weighted = std.simd.f32x8.mul(terms, w.weights)
+    if pairs {
+        w.phi[f.to_u64()] += w.scale * sum8(weighted)
+        let n = w.phi.len()
+        for i in 0..w.path.len() {
+            let g = w.path[i].0
+            if g != f { w.pairs[f.to_u64() * n + g.to_u64()] += w.scale * sum8(std.simd.f32x8.mul(weighted, w.path[i].1)) }
+        }
+        if first { let _ = w.path.try_pop() } else { w.set_partner(f, old) }
+    } else { w.phi[f.to_u64()] += sum8(weighted) }
+    w.on_path[f.to_u64()] = old
+    h
+}
+
+priv fn Walker.node(mut w: Walker, t: orge.tree.Tree, p: Prepared, row: [f32], n: u64, c: simd<f32, 8>, product: f32) -> simd<f32, 8> {
+    if t.is_leaf(n) { return std.simd.f32x8.mul(c, std.simd.f32x8.splat(product * t.leaf_value(n, p.target))) }
+    let (l, r) = (t.left[n].to_u64(), t.right[n].to_u64())
+    let to_left = t.next(n, row[t.feature[n].to_u64()]) == l
+    let a = w.visit(t, p, row, n, l, to_left, c, product)
+    let b = w.visit(t, p, row, n, r, !to_left, c, product)
+    std.simd.f32x8.add(a, b)
+}
+
+priv fn walker(features: u64, pairs: bool) -> Walker {
+    let r = rule()
+    Walker {
+        points: std.simd.f32x8.from_array(r.nodes), weights: std.simd.f32x8.from_array(r.weights), on_path: Vec.filled<f32>(features, UNSEEN),
+        phi: Vec.filled<f32>(features + 1, 0.0f32), path: [], pairs: if pairs { Vec.filled<f32>((features + 1) * (features + 1), 0.0f32) } else { [] }, scale: 1.0,
+    }
+}
+
+// Sum of the mean values of all trees, by output.
+priv fn expected(m: orge.model.Model, all: Vec<Prepared>) -> Vec<f32> {
+    let sums = Vec.filled<f64>(m.outputs(), 0.0)
+    for p in all { sums[p.output] += mean_value(m.trees[p.tree], p.target, 0) * p.weight.to_f64() }
+    [s.to_f32() for s in sums]
+}
+
+/// Contributions of every feature to each row's margins, and the expected margin in the last column:
+/// `rows * outputs * (features + 1)` values that add up to the margins. `approximate` uses Saabas' faster method.
+/// The original features behind a target statistic share its contribution.
+pub fn contributions(m: orge.model.Model, d: orge.data.Dataset, approximate: bool = false, begin: u64 = 0, end: u64 = 0) -> Vec<f32> needs { std.tasks.Tasks } fails { orge.Error } {
+    if m.encoder.is_empty() { wide_contributions(m, d, approximate, begin, end)? } else { shared(m, d, false, approximate, begin, end)? }
+}
+
+// The same with a column for every statistic.
+priv fn wide_contributions(m: orge.model.Model, d: orge.data.Dataset, approximate: bool, begin: u64, end: u64) -> Vec<f32> needs { std.tasks.Tasks } fails { orge.Error } {
+    let x = orge.predict.matching(m, d)? ?? d.x.clone()
+    let start = orge.predict.starting_margins(m, d)?
+    let k = m.outputs()
+    let width = m.encoder.width()
+    let w = width + 1
+    let out = Vec.filled<f32>(x.rows() * k * w, 0.0f32)
+    if m.booster == .GbLinear {
+        for r in 0..x.rows() { for g in 0..k {
+            for f in 0..width {
+                let v = x.at(r, f)
+                if !v.is_nan() && m.linear.len() > 0 { out[(r * k + g) * w + f] = v * m.linear[f * k + g] }
+            }
+            out[(r * k + g) * w + width] = start[r * k + g] + if m.linear.len() > 0 { m.linear[width * k + g] } else { 0.0f32 }
+        } }
+        return out
+    }
+    let (a, b) = orge.predict.tree_range(m, begin, end)?
+    let all = prepare(m, a, b)?
+    if approximate {
+        for p in all { if m.trees[p.tree].targets > 1 { fail orge.error("approximate contributions do not support vector-leaf trees") } }
+        let means: Vec<Vec<f32>> = [node_means(m.trees[p.tree]) for p in all]
+        std.tasks.par_for_chunks_mut(mut out, 32 * k * w) { c, mut part =>
+            let row = Vec.filled<f32>(width, 0.0f32)
+            for i in 0..part.len() / (k * w) {
+                load_row(m, x, c * 32 + i, mut row)
+                for j in 0..all.len() {
+                    let own = all[j].output * w + i * k * w
+                    follow(m.trees[all[j].tree], means[j], row, all[j].weight, mut part[own..own + w])
+                }
+                for g in 0..k { part[(i * k + g) * w + width] += start[(c * 32 + i) * k + g] }
+            }
+        }
+        return out
+    }
+    let base = expected(m, all)
+    std.tasks.par_for_chunks_mut(mut out, 32 * k * w) { c, mut part =>
+        let row = Vec.filled<f32>(width, 0.0f32)
+        let walk = walker(width, false)
+        let ones = std.simd.f32x8.splat(1.0f32)
+        for i in 0..part.len() / (k * w) {
+            load_row(m, x, c * 32 + i, mut row)
+            for p in all {
+                for f in p.used { walk.phi[f.to_u64()] = 0.0 }
+                let _ = walk.node(m.trees[p.tree], p, row, 0, ones, 1.0f32)
+                for f in p.used { part[(i * k + p.output) * w + f.to_u64()] += walk.phi[f.to_u64()] * p.weight }
+            }
+            for g in 0..k { part[(i * k + g) * w + width] = base[g] + start[(c * 32 + i) * k + g] }
+        }
+    }
+    out
+}
+
+/// Contributions of every pair of features: `rows * outputs * (features + 1)^2` values. Each row of a matrix adds up to
+/// that feature's entry in [[contributions]].
+pub fn interactions(m: orge.model.Model, d: orge.data.Dataset, begin: u64 = 0, end: u64 = 0) -> Vec<f32> needs { std.tasks.Tasks } fails { orge.Error } {
+    if m.encoder.is_empty() { wide_interactions(m, d, begin, end)? } else { shared(m, d, true, false, begin, end)? }
+}
+
+priv fn wide_interactions(m: orge.model.Model, d: orge.data.Dataset, begin: u64, end: u64) -> Vec<f32> needs { std.tasks.Tasks } fails { orge.Error } {
+    let x = orge.predict.matching(m, d)? ?? d.x.clone()
+    let start = orge.predict.starting_margins(m, d)?
+    let k = m.outputs()
+    let width = m.encoder.width()
+    let w = width + 1
+    let out = Vec.filled<f32>(x.rows() * k * w * w, 0.0f32)
+    // XGBoost returns zeros for linear models.
+    if m.booster == .GbLinear { return out }
+    let (a, b) = orge.predict.tree_range(m, begin, end)?
+    let all = prepare(m, a, b)?
+    let base = expected(m, all)
+    std.tasks.par_for_chunks_mut(mut out, 8 * k * w * w) { c, mut part =>
+        let row = Vec.filled<f32>(width, 0.0f32)
+        let walk = walker(width, true)
+        let ones = std.simd.f32x8.splat(1.0f32)
+        for i in 0..part.len() / (k * w * w) {
+            let r = c * 8 + i
+            load_row(m, x, r, mut row)
+            for g in 0..k {
+                std.slice.fill(mut walk.phi, 0.0f32)
+                std.slice.fill(mut walk.pairs, 0.0f32)
+                for p in all {
+                    if p.output != g { continue }
+                    walk.scale = p.weight
+                    let _ = walk.node(m.trees[p.tree], p, row, 0, ones, 1.0f32)
+                }
+                walk.phi[width] += base[g]
+                walk.phi[width] += start[r * k + g]
+                let at = (i * k + g) * w * w
+                for u in 0..w {
+                    let rest = walk.phi[u]
+                    for v in 0..w {
+                        if u == v { continue }
+                        let s = 0.5f32 * (walk.pairs[u * w + v] + walk.pairs[v * w + u])
+                        part[at + u * w + v] = s
+                        rest -= s
+                    }
+                    part[at + u * w + u] = rest
+                }
+            }
+        }
+    }
+    out
+}
+
+// The mean value below each node, for Saabas' method.
+priv fn node_means(t: orge.tree.Tree) -> Vec<f32> {
+    let out = Vec.filled<f32>(t.nodes(), 0.0f32)
+    let order: Vec<u64> = [0]
+    let i: u64 = 0
+    while i < order.len() {
+        let n = order[i]
+        if !t.is_leaf(n) {
+            order.push(t.left[n].to_u64())
+            order.push(t.right[n].to_u64())
+        }
+        i += 1
+    }
+    while i > 0 {
+        i -= 1
+        let n = order[i]
+        if t.is_leaf(n) { out[n] = t.cond[n] } else {
+            let (l, r) = (t.left[n].to_u64(), t.right[n].to_u64())
+            // Symmetric trees have nodes without rows.
+            out[n] = if t.cover[n] == 0.0f32 { 0.5f32 * (out[l] + out[r]) } else { (out[l] * t.cover[l] + out[r] * t.cover[r]) / t.cover[n] }
+        }
+    }
+    out
+}
+
+priv fn follow(t: orge.tree.Tree, means: Vec<f32>, row: [f32], weight: f32, mut out: [f32]) {
+    let last = out.len() - 1
+    out[last] += means[0] * weight
+    let own = Vec.filled<f32>(out.len(), 0.0f32)
+    let n: u64 = 0
+    while !t.is_leaf(n) {
+        let f = t.feature[n].to_u64()
+        let c = t.next(n, row[f])
+        own[f] += means[c] - means[n]
+        n = c
+    }
+    for f in 0..last { out[f] += own[f] * weight }
+}

@@ -1,0 +1,4 @@
+abalone rmse=2.252595 | objective=reg:squarederror max_depth=4 eta=0.1 tree_method=hist subsample=0.8 nthread=4 rounds=80
+letters mlogloss=0.444049 | objective=multi:softprob num_class=26 max_depth=5 eta=0.2 tree_method=hist subsample=0.8 nthread=4 rounds=40
+ranking ndcg@10=0.866506 | objective=rank:ndcg max_depth=4 eta=0.1 tree_method=hist subsample=0.8 nthread=4 rounds=60
+adult auc=0.912608 logloss=0.306936 | objective=binary:logistic grow_policy=symmetric learning_rate=0.2 max_ctr_complexity=2 rounds=100 planned_rounds=100 feature_types=q,c,q,c,q,c,c,c,c,c,q,q,q,c

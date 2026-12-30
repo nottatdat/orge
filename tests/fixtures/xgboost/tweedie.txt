@@ -1,0 +1,8 @@
+max_depth=3
+seed=1
+nthread=1
+objective=reg:tweedie
+tweedie_variance_power=1.3
+label=pos
+=5.334493713080883
+json

@@ -1,0 +1,64 @@
+namespace orge.bins
+
+test "bins of a small dense matrix" {
+    provide { std.tasks.PoolTasks } {
+        let nan = std.f32.NAN
+        let m = orge.data.Matrix.dense([1.0, 5.0, 2.0, nan, 3.0, 5.0, 2.0, 7.0], 4, 2)?
+        let meta = orge.data.Meta {}
+        let b = build(m, meta, 256)?
+        // The smallest value gets no cut of its own.
+        assert b.cuts.of(0).len() == 3
+        assert b.cuts.of(0)[0] == 2.0f32 && b.cuts.of(0)[1] == 3.0f32
+        assert b.cuts.of(1).len() == 2
+        assert !b.has_missing[0] && b.has_missing[1]
+        assert b.blocks.len() == 1
+        assert b.blocks[0].stride == 3
+        let ok = false
+        if b.blocks[0].store is .Narrow(rows, cols) {
+            ok = rows == [0u8, 0, 1, 2, 2, 0, 1, 1] && cols == [0u8, 1, 2, 1, 0, 2, 0, 1]
+        }
+        assert ok
+    }
+}
+
+test "find_bin agrees with a linear scan" {
+    let cuts: Vec<f32> = [0.5, 1.0, 2.0, 4.0, 9.0]
+    for i in 0..100 {
+        let v = i.to_f32() / 10.0f32
+        let k: u64 = 0
+        while k < 4 && cuts[k] <= v { k += 1 }
+        assert find_bin(cuts, v) == k
+    }
+}
+
+test "the grid finds the same bins as binary search" {
+    let rng = orge.num.Mt19937.new(5)
+    let used: u64 = 0
+    for round in 0..300u64 {
+        // Whole numbers, fractions of all sizes, and cuts that crowd in one place.
+        let n = 4 + round % 250
+        let cuts: Vec<f32> = []
+        for i in 0..n {
+            let u = rng.unit_f32()
+            cuts.push(match round % 4 {
+                0 => i.to_f32() - 20.0f32
+                1 => (u - 0.5f32) * 1.0e30f32
+                2 => u * u * u * 1.0e-30f32
+                _ => 5.0f32 + u
+            })
+        }
+        cuts.sort()
+        cuts.dedup()
+        let g = Grid.of(cuts) ?? continue
+        used += 1
+        let probes: Vec<f32> = [-std.f32.INFINITY, std.f32.INFINITY, 0.0, 3.4e38, -3.4e38]
+        for c in cuts {
+            probes.push(c)
+            probes.push(std.f32.from_bits(c.to_bits() + 1))
+            if c != 0.0f32 { probes.push(std.f32.from_bits(c.to_bits() - 1)) }
+        }
+        for _k in 0..200 { probes.push(cuts[0] + (rng.unit_f32() * 1.2f32 - 0.1f32) * (cuts[cuts.len() - 1] - cuts[0])) }
+        for v in probes { assert g.find(cuts, v) == find_bin(cuts, v) }
+    }
+    assert used > 200
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "orge-bench"
+    version: "0.1.0"
+    entry: "orge_bench.main"
+    deps: [Dep { name: "orge" }]
+}

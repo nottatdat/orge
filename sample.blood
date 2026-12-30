@@ -1,0 +1,159 @@
+/// Row and column sampling, drawing the same random numbers as XGBoost.
+namespace orge.sample
+
+/// The feature sets of one tree: a set for the tree, one per level, and one per node when asked for.
+pub struct Columns {
+    priv weights: Vec<f32>
+    priv by_level: f32
+    priv by_node: f32
+    priv tree: Vec<u32>
+    priv levels: Vec<Vec<u32>>
+}
+
+priv fn draw(features: Vec<u32>, ratio: f32, weights: Vec<f32>, mut rng: orge.num.Mt19937) -> Vec<u32> {
+    if ratio == 1.0f32 { return features.clone() }
+    let want = (ratio * features.len().to_f32()).to_u64()
+    let n = if want < 1 { 1u64 } else { want }
+    let own = orge.num.Mt19937.new(rng.next())
+    let out = features.clone()
+    if weights.len() > 0 {
+        let keyed: Vec<(f32, u32)> = []
+        for f in features {
+            let w = weights[f.to_u64()]
+            keyed.push((orge.num.ln(own.unit_f32()) / if w > orge.num.RT_EPS { w } else { orge.num.RT_EPS }, f))
+        }
+        keyed.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+        for i in 0..out.len() { out[i] = keyed[i].1 }
+    } else { own.shuffle(mut out) }
+    out.truncate(n)
+    out.sort()
+    out
+}
+
+/// Draws the feature set of a new tree.
+pub fn Columns.new(features: u64, weights: Vec<f32>, p: orge.param.Params, mut rng: orge.num.Mt19937) -> Columns {
+    let all: Vec<u32> = [f.to_u32() for f in 0..features]
+    let tree = draw(all, p.colsample_bytree, weights, mut rng)
+    Columns { weights: weights.clone(), by_level: p.colsample_bylevel, by_node: p.colsample_bynode, tree, levels: [] }
+}
+
+/// The features a node at `depth` may split on, in ascending order.
+pub fn Columns.at_depth(mut c: Columns, depth: u64, mut rng: orge.num.Mt19937) -> Vec<u32> {
+    if c.by_level == 1.0f32 && c.by_node == 1.0f32 { return c.tree.clone() }
+    while c.levels.len() <= depth { c.levels.push([]) }
+    if c.levels[depth].len() == 0 { c.levels[depth] = draw(c.tree, c.by_level, c.weights, mut rng) }
+    if c.by_node == 1.0f32 { return c.levels[depth].clone() }
+    draw(c.levels[depth], c.by_node, c.weights, mut rng)
+}
+
+/// Whether nodes draw features of their own, which ties the result to the order in which nodes are made.
+pub fn Columns.draws(c: Columns) -> bool { c.by_level != 1.0f32 || c.by_node != 1.0f32 }
+
+/// The features that the tree may use at all, in ascending order.
+pub fn Columns.of_tree(c: Columns) -> Vec<u32> { c.tree.clone() }
+
+pub fn Columns.all(c: Columns, features: u64) -> bool {
+    c.by_level == 1.0f32 && c.by_node == 1.0f32 && c.tree.len() == features
+}
+
+// ---- Rows ----
+
+const LOW63: u64 = 0x7fff_ffff_ffff_ffff
+const LCG: u64 = 16807
+
+// XGBoost draws one number per row from x -> 16807 x mod 2^63, so the state before any row can be computed directly.
+@overflow(wrap)
+priv fn skip(seed: u64, n: u64) -> u64 {
+    let (result, base, e) = (1u64, LCG, n)
+    while e > 0 {
+        if (e & 1) == 1 { result = (result * base) & LOW63 }
+        base = (base * base) & LOW63
+        e = e >> 1
+    }
+    let x = (result * seed) & LOW63
+    if x == 0 { 1 } else { x }
+}
+
+// The gradient norms that gradient-based sampling works with, and the threshold that keeps `want` rows on average.
+priv fn norms(gpair: [f32], targets: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(gpair.len() / (2 * targets))
+    for i in 0..gpair.len() / (2 * targets) {
+        let sum: f32 = 0.0
+        for t in 0..targets {
+            let (g, h) = (gpair[2 * (i * targets + t)], gpair[2 * (i * targets + t) + 1])
+            sum += g * g + 0.1f32 * (h * h)
+        }
+        out.push(std.f32.sqrt(sum))
+    }
+    out
+}
+
+priv fn threshold(norms: Vec<f32>, want: u64) -> f32 {
+    let sorted = norms.clone()
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let n = sorted.len()
+    let sums: Vec<f32> = Vec.with_capacity(n)
+    let sum: f32 = 0.0
+    for x in sorted {
+        sum += x
+        sums.push(sum)
+    }
+    let (lo, hi) = (0u64, n)
+    while lo < hi {
+        let i = lo + (hi - 1 - lo) / 2
+        let room = want.to_f32() - (n - i - 1).to_f32()
+        if room <= 0.0f32 {
+            lo = i + 1
+            continue
+        }
+        let u = sums[i] / room
+        let above = if i + 1 < n { sorted[i + 1] } else { std.f32.MAX }
+        if u > sorted[i] && u <= above { return u }
+        if u <= sorted[i] { hi = i } else { lo = i + 1 }
+    }
+    if want == 0 { std.f32.MAX } else { sums[n - 1] / want.to_f32() }
+}
+
+/// What row sampling decided for one tree, so that a second set of gradients can be sampled the same way.
+pub struct Rows { active: bool, seed: u64, norms: Vec<f32>, threshold: f32, empty: bool }
+
+/// Draws a sample of the rows if the parameters ask for one. `gpair` has `targets` pairs per row.
+pub fn Rows.new(gpair: [f32], targets: u64, p: orge.param.Params, mut rng: orge.num.Mt19937) -> Rows {
+    let rows = gpair.len() / (2 * targets)
+    let want = (rows.to_f32() * p.subsample).to_u64()
+    if want >= rows || rows == 0 { return Rows { active: false, seed: 0, norms: [], threshold: 0.0, empty: false } }
+    let seed = rng.next().to_u64()
+    if p.sampling_method == .Uniform { return Rows { active: true, seed, norms: [], threshold: 0.0, empty: false } }
+    if want == 0 { return Rows { active: true, seed, norms: [], threshold: 0.0, empty: true } }
+    let x = norms(gpair, targets)
+    let u = threshold(x, want)
+    Rows { active: true, seed, norms: x, threshold: u, empty: false }
+}
+
+const PART: u64 = 16384
+
+/// Zeroes the gradients of the rows that are left out, and scales the others when sampling by gradient.
+pub fn Rows.apply(s: Rows, mut gpair: Vec<f32>, targets: u64, subsample: f32) needs { std.tasks.Tasks } {
+    if !s.active { return }
+    std.tasks.par_for_chunks_mut(mut gpair, 2 * targets * PART) { c, mut out => s.part(c * PART, mut out, targets, subsample) }
+}
+
+@overflow(wrap)
+priv fn Rows.part(s: Rows, first: u64, mut out: [f32], targets: u64, subsample: f32) {
+    let x = skip(s.seed, first)
+    let w = 2 * targets
+    for i in 0..out.len() / w {
+        x = (x * LCG) & LOW63
+        let keep = if s.empty { false } else if s.norms.len() == 0 {
+            (x - 1).to_f64() / 9223372036854775807.0 < subsample.to_f64()
+        } else {
+            let u = if s.threshold.abs() < orge.num.RT_EPS { orge.num.RT_EPS } else { s.threshold }
+            let p = if u.is_infinite() { 0.0f32 } else { s.norms[first + i] / u }
+            let r = (x - 1).to_f32() / 9223372036854775807.0f32
+            if r >= 1.0f32 { r = 0.99999994f32 }
+            if p < 1.0f32 && p > 0.0f32 && r <= p { for j in 0..w { out[i * w + j] = out[i * w + j] * (1.0f32 / p) } }
+            p >= 1.0f32 || (p > 0.0f32 && r <= p)
+        }
+        if !keep { for j in 0..w { out[i * w + j] = 0.0 } }
+    }
+}

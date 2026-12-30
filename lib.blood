@@ -1,0 +1,20 @@
+/// Gradient-boosted decision trees with XGBoost's behaviour and CatBoost's categorical features.
+namespace orge
+
+/// Every recoverable failure of the library: a message meant for a person.
+@derive(Show, Eq)
+pub struct Error { message: str }
+
+/// Builds an [[Error]].
+pub fn error(move message: str) -> Error {
+    Error { message }
+}
+
+/// Limits a task pool to `n` workers: `provide { orge.Threads(4) } { ... }`. Results do not depend on the number of workers.
+pub layer Threads(move n: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 {
+        let all = std.tasks.Tasks.width()
+        if n == 0 || n > all { all } else { n }
+    }
+    ..
+}

@@ -1,0 +1,342 @@
+/// More of the C interface: what the Python package and the SQL integrations need besides training and prediction. Conventions: `lib.blood`.
+namespace orge_c
+
+/// The margins of one evaluation set, so that a round only has to add its new trees.
+priv struct Watched { watch: orge.train.Watch }
+
+// Texts packed like Arrow's: text `i` is the bytes `offsets[i]` to `offsets[i + 1]`.
+priv fn unpack(offsets: [u64], bytes: [u8]) -> Vec<str> fails { orge.Error } {
+    let out: Vec<str> = []
+    for i in 1..offsets.len() {
+        if offsets[i] < offsets[i - 1] || offsets[i] > bytes.len() { fail orge.error("the offsets of the texts are invalid") }
+        out.push(text_of(bytes[offsets[i - 1]..offsets[i]])?)
+    }
+    out
+}
+
+// Copies `v` if it fits and returns its size either way.
+priv fn give(v: Vec<u8>, mut out: [u8]) -> u64 {
+    if out.len() >= v.len() { for i in 0..v.len() { out[i] = v[i] } }
+    v.len()
+}
+
+// ---- Data ----
+
+/// Names the features. Unlike `orge_data_set_text`, this takes names with commas.
+@export("orge_data_set_names")
+pub fn data_set_names(data: u64, offsets: [u64], bytes: [u8], mut error: [u8]) -> i32 {
+    let d = std.hot.try_box_take<Data>(data) ?? {
+        say(GONE, mut error)
+        return 0
+    }
+    let r = set_names(mut d.set, offsets, bytes) catch { e => {
+        say(e.message, mut error)
+        0
+    } }
+    let _ = std.hot.try_box_put(data, move d)
+    r
+}
+
+priv fn set_names(mut d: orge.data.Dataset, offsets: [u64], bytes: [u8]) -> i32 fails { orge.Error } {
+    let names = unpack(offsets, bytes)?
+    if names.len() != d.x.cols() { fail orge.error("there are ${names.len()} feature names for ${d.x.cols()} features") }
+    d.meta.feature_names = names
+    1
+}
+
+/// Makes a feature categorical whose values are already codes: code `i` stands for text `i`.
+@export("orge_data_set_categories")
+pub fn data_set_categories(data: u64, feature: u64, offsets: [u64], bytes: [u8], mut error: [u8]) -> i32 {
+    let labels = unpack(offsets, bytes) catch { e => {
+        say(e.message, mut error)
+        return 0
+    } }
+    label(data, feature, .Strings(labels), mut error)
+}
+
+/// The same for categories that are whole numbers.
+@export("orge_data_set_integers")
+pub fn data_set_integers(data: u64, feature: u64, values: [i64], mut error: [u8]) -> i32 {
+    label(data, feature, .Numbers(std.slice.to_vec(values), 15), mut error)
+}
+
+priv fn label(data: u64, f: u64, move labels: orge.codes.Labels, mut error: [u8]) -> i32 {
+    let d = std.hot.try_box_take<Data>(data) ?? {
+        say(GONE, mut error)
+        return 0
+    }
+    let cols = d.set.x.cols()
+    let r: i32 = 0
+    if f < cols {
+        while d.set.meta.categories.columns.len() < cols { d.set.meta.categories.columns.push(.Empty) }
+        d.set.meta.categories.columns[f] = move labels
+        while d.set.meta.feature_types.len() < cols { d.set.meta.feature_types.push(.Quantitative) }
+        d.set.meta.feature_types[f] = .Categorical
+        r = 1
+    } else { say("there is no feature $f, only $cols", mut error) }
+    let _ = std.hot.try_box_put(data, move d)
+    r
+}
+
+/// The given rows as new data, or the given query groups if `groups` is 1.
+@export("orge_data_select")
+pub fn data_select(data: u64, rows: [u32], groups: i32, mut error: [u8]) -> u64 {
+    let d = std.hot.try_box_take<Data>(data) ?? {
+        say(GONE, mut error)
+        return 0
+    }
+    let made: Option<orge.data.Dataset> = select(d.set, rows, groups) catch { e => {
+        say(e.message, mut error)
+        .None
+    } }
+    let _ = std.hot.try_box_put(data, move d)
+    if move made is .Some(s) { keep(Data { set: move s }, mut error) } else { 0 }
+}
+
+priv fn select(d: orge.data.Dataset, rows: [u32], groups: i32) -> Option<orge.data.Dataset> fails { orge.Error } {
+    .Some(if groups == 1 { d.select_groups(rows)? } else { d.select(rows)? })
+}
+
+// ---- Training ----
+
+/// Changes the learning rate from the next round on.
+@export("orge_trainer_set_learning_rate")
+pub fn trainer_set_learning_rate(trainer: u64, eta: f32, mut error: [u8]) -> i32 {
+    let t = std.hot.try_box_take<orge.train.Trainer>(trainer) ?? {
+        say(GONE, mut error)
+        return 0
+    }
+    let r: i32 = 1
+    t.set_learning_rate(eta) catch { e => {
+        say(e.message, mut error)
+        r = 0
+    } }
+    let _ = std.hot.try_box_put(trainer, move t)
+    r
+}
+
+/// Prepares the evaluation of `data` during training. Call it before the first round.
+@export("orge_watch_new")
+pub fn watch_new(trainer: u64, data: u64, mut error: [u8]) -> u64 {
+    let t = std.hot.try_box_take<orge.train.Trainer>(trainer) ?? {
+        say(GONE, mut error)
+        return 0
+    }
+    let ok = false
+    if move std.hot.try_box_take<Data>(data) is .Some(d) {
+        ok = true
+        t.count_too(d.set) catch { e => {
+            say(e.message, mut error)
+            ok = false
+        } }
+        let _ = std.hot.try_box_put(data, move d)
+    } else { say(GONE, mut error) }
+    let _ = std.hot.try_box_put(trainer, move t)
+    if ok { keep(Watched { watch: orge.train.Watch.new("") }, mut error) } else { 0 }
+}
+
+@export("orge_watch_free")
+pub fn watch_free(watch: u64) { let _ = std.hot.try_box_drop<Watched>(watch) }
+
+/// The predictions of the last evaluation with `watch`, or for the training data if it is 0: margins if `margin` is 1, otherwise values.
+/// Returns their number; too small an `out` is left as it is.
+@export("orge_trainer_predictions")
+pub fn trainer_predictions(trainer: u64, watch: u64, margin: i32, mut out: [f32]) -> u64 {
+    let t = std.hot.try_box_take<orge.train.Trainer>(trainer) ?? return 0
+    let v = if watch == 0 { t.margins.clone() } else { std.hot.try_with_box<Watched, Vec<f32>>(watch, { w => w.watch.margins.clone() }) ?? [] }
+    if margin != 1 { provide { std.tasks.PoolTasks, orge.Threads(t.params.nthread) } { v = t.model.objective.transform(move v, t.model.outputs()) } }
+    let _ = std.hot.try_box_put(trainer, move t)
+    if out.len() >= v.len() { for i in 0..v.len() { out[i] = v[i] } }
+    v.len()
+}
+
+/// Tells how many rounds are planned and whether only those up to the best one will be kept. The default learning rate of symmetric trees
+/// depends on it. Call it before the first round.
+@export("orge_trainer_plan")
+pub fn trainer_plan(trainer: u64, rounds: u64, best: i32) -> i32 {
+    let t = std.hot.try_box_take<orge.train.Trainer>(trainer) ?? return 0
+    t.params.planned_rounds = if rounds > 0 { rounds } else { 1 }
+    t.params.planned_best = best == 1
+    let _ = std.hot.try_box_put(trainer, move t)
+    1
+}
+
+/// The names of the metrics, one per line. Returns the size in bytes; too small an `out` is left as it is.
+@export("orge_trainer_metrics")
+pub fn trainer_metrics(trainer: u64, mut out: [u8]) -> u64 {
+    let names = std.hot.try_with_box<orge.train.Trainer, str>(trainer, { t =>
+        let s = ""
+        for m in t.metrics { s.push("${m.name}\n") }
+        s
+    }) ?? return 0
+    give(std.bytes.of_str(names), mut out)
+}
+
+/// Evaluates every metric on `data` after a round. `watch` belongs to that data, or is 0 for the training data.
+/// `out` has one slot per metric. Returns 1 on success.
+@export("orge_trainer_score")
+pub fn trainer_score(trainer: u64, watch: u64, data: u64, mut out: [f64], mut error: [u8]) -> i32 {
+    let t = std.hot.try_box_take<orge.train.Trainer>(trainer) ?? {
+        say(GONE, mut error)
+        return 0
+    }
+    // The training data's margins are in the trainer, so the watch made here stays unused.
+    let taken: Option<Watched> = if watch == 0 { .Some(Watched { watch: orge.train.Watch.new("") }) } else { std.hot.try_box_take<Watched>(watch) }
+    let r: i32 = 0
+    if move taken is .Some(w) {
+        if move std.hot.try_box_take<Data>(data) is .Some(d) {
+            provide { std.tasks.PoolTasks, orge.Threads(t.params.nthread) } { r = score(t, mut w.watch, watch == 0, d.set, mut out) catch { e => {
+                say(e.message, mut error)
+                0
+            } } }
+            let _ = std.hot.try_box_put(data, move d)
+        } else { say(GONE, mut error) }
+        if watch != 0 { let _ = std.hot.try_box_put(watch, move w) }
+    } else { say(GONE, mut error) }
+    let _ = std.hot.try_box_put(trainer, move t)
+    r
+}
+
+priv fn score(t: orge.train.Trainer, mut w: orge.train.Watch, own: bool, d: orge.data.Dataset, mut out: [f64]) -> i32 needs { std.tasks.Tasks } fails { orge.Error } {
+    let scores = if own { t.score_train(d)? } else { t.score(mut w, d)? }
+    if scores.len() != out.len() { fail orge.error("there are ${scores.len()} metrics, but room for ${out.len()}") }
+    for i in 0..scores.len() { out[i] = scores[i].value }
+    1
+}
+
+// ---- Models ----
+
+// What `f` makes of a model, or `.None` and a message.
+priv fn reading<R>(model: u64, mut error: [u8], f: |orge.model.Model| -> Result<R, orge.Error> from { f }) -> Option<R> {
+    match move with_model(model, f) {
+        .None => say(GONE, mut error)
+        .Some(.Ok(r)) => return .Some(move r)
+        .Some(.Err(e)) => say(e.message, mut error)
+    }
+    .None
+}
+
+/// What is known about a model except its trees and statistics. With an empty `field`, everything as one JSON object. Otherwise one of its
+/// fields as plain text: a number in decimal, a list with a zero byte after every element, anything else as in JSON but without quotes.
+/// `feature_kinds` tells for every feature what the model wants: number, text, integer (a category that is a whole number) or code (a
+/// category without a label). Returns the size, 0 for an unknown field or an empty value; too small an `out` is left as it is.
+@export("orge_model_describe")
+pub fn model_describe(model: u64, field: [u8], mut out: [u8]) -> u64 {
+    let bytes = with_model(model, { m =>
+        let all = describe(m, field.len() == 0 || field == b"feature_kinds")
+        if field.len() == 0 { std.bytes.of_str(orge.doc.to_json(all)) } else { plain(all, field) }
+    }) ?? return 0
+    give(bytes, mut out)
+}
+
+priv fn plain(all: orge.doc.Value, field: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let name = text_of(field) catch { _ => return out }
+    let v = all.find(name) ?? return out
+    if v is .List(items) {
+        for x in items {
+            out.push_str(if x is .Str(s) { s.clone() } else { orge.doc.to_json(x) })
+            out.push(0)
+        }
+        return out
+    }
+    out.push_str(if v is .Str(s) { s.clone() } else { orge.doc.to_json(v) })
+    out
+}
+
+// `kinds`: with the kind of every feature. A damaged file can announce two billion features, so nobody else pays for that.
+priv fn describe(m: orge.model.Model, kinds: bool) -> orge.doc.Value {
+    let labels = m.categories.columns
+    let categories: Vec<orge.doc.Value> = [match c {
+        .Empty => orge.doc.Value.Null
+        .Strings(s) => orge.doc.Value.List([orge.doc.text(t) for t in s])
+        .Numbers(v, _) => orge.doc.plain_ints(v)
+    } for c in labels]
+    let each: Vec<orge.doc.Value> = [orge.doc.text(if f < labels.len() && labels[f] is .Strings(_) { "text" } else if f < labels.len() && labels[f] is .Numbers(_, _) { "integer" }
+        else if f < m.feature_types.len() && m.feature_types[f] == .Categorical { "code" } else { "number" }) for f in 0..(if kinds { m.features } else { 0 })]
+    .Object([
+        orge.doc.field("booster", orge.doc.text(match m.booster { .GbTree => "gbtree"
+            .Dart => "dart"
+            .GbLinear => "gblinear" }))
+        orge.doc.field("objective", orge.doc.text(m.objective.name))
+        orge.doc.field("features", .Int(m.features.to_i64()))
+        orge.doc.field("outputs", .Int(m.outputs().to_i64()))
+        orge.doc.field("num_class", .Int(m.num_class.to_i64()))
+        orge.doc.field("rounds", .Int(m.boosted_rounds().to_i64()))
+        orge.doc.field("trees", .Int(m.trees.len().to_i64()))
+        orge.doc.field("base_score", .Floats(m.base_score.clone()))
+        orge.doc.field("statistics", .Bool(!m.encoder.is_empty()))
+        orge.doc.field("max_categories", .Int(m.limit.most.to_i64()))
+        orge.doc.field("feature_names", .List([orge.doc.text(s) for s in m.feature_names]))
+        orge.doc.field("feature_types", .List([orge.doc.text(t.name()) for t in m.feature_types]))
+        orge.doc.field("feature_kinds", .List(each))
+        orge.doc.field("categories", .List(categories))
+        orge.doc.field("attributes", .Object([orge.doc.field(kv.0, orge.doc.text(kv.1)) for kv in m.attributes]))
+    ])
+}
+
+/// Sets an attribute that is saved with the model, or removes it if `present` is 0.
+@export("orge_model_set_attribute")
+pub fn model_set_attribute(model: u64, name: [u8], value: [u8], present: i32, mut error: [u8]) -> i32 {
+    let .Some(h) = take<Held>(model) else {
+        say(GONE, mut error)
+        return 0
+    }
+    // Predictions that are under way keep the model as it was.
+    let changed = h.model.with { m => try set_attribute(m.clone(), name, value, present) }
+    let r: i32 = 0
+    match move changed {
+        .Ok(m) => {
+            std.sync.Shared.release(std.mem.replace(mut h.model, std.sync.Shared.new(move m)))
+            r = 1
+        }
+        .Err(e) => say(e.message, mut error)
+    }
+    put(model, move h)
+    r
+}
+
+priv fn set_attribute(move m: orge.model.Model, name: [u8], value: [u8], present: i32) -> orge.model.Model fails { orge.Error } {
+    let key = text_of(name)?
+    if key == orge.limit.ATTRIBUTE { fail orge.error("the attribute `$key` belongs to the option max_categories") }
+    m.set_attribute(key, if present == 1 { .Some(text_of(value)?) } else { .None })
+    m
+}
+
+/// The rounds `first..last` as a model of their own, every `step`-th one.
+@export("orge_model_slice")
+pub fn model_slice(model: u64, first: u64, last: u64, step: u64, mut error: [u8]) -> u64 {
+    let part = reading(model, mut error, { m => try m.slice(first, last, step) }) ?? return 0
+    keep_model(move part, mut error)
+}
+
+/// The trees as a JSON list of texts, one per tree. `format` is text, json or dot; `fmap` is the content of a feature map or empty.
+/// Returns the size, 0 on failure; too small an `out` is left as it is.
+@export("orge_model_dump")
+pub fn model_dump(model: u64, format: [u8], stats: i32, fmap: [u8], mut out: [u8], mut error: [u8]) -> u64 {
+    let text = reading(model, mut error, { m => try dump(m, format, stats, fmap) }) ?? return 0
+    give(std.bytes.of_str(text), mut out)
+}
+
+priv fn dump(m: orge.model.Model, format: [u8], stats: i32, fmap: [u8]) -> str fails { orge.Error } {
+    let names = if fmap.len() > 0 { orge.dump.FeatureMap.parse(text_of(fmap)?)? } else { orge.dump.FeatureMap.of(m) }
+    let trees = orge.dump.trees(m, names, orge.dump.Format.parse(text_of(format)?)?, stats != 0)?
+    orge.doc.to_json(.List([orge.doc.text(t) for t in trees]))
+}
+
+/// The importance of every feature: `kind` is weight, gain, total_gain, cover or total_cover. A feature that is not used gets NaN.
+/// A linear model gives `outputs` weights per feature. Returns the number of values, 0 on failure; too small an `out` is left as it is.
+@export("orge_model_importance")
+pub fn model_importance(model: u64, kind: [u8], mut out: [f32], mut error: [u8]) -> u64 {
+    let v = reading(model, mut error, { m => try importance(m, kind) }) ?? return 0
+    if out.len() >= v.len() { for i in 0..v.len() { out[i] = v[i] } }
+    v.len()
+}
+
+priv fn importance(m: orge.model.Model, kind: [u8]) -> Vec<f32> fails { orge.Error } {
+    let found = orge.dump.importance(m, orge.dump.Importance.parse(text_of(kind)?)?)?
+    if m.booster == .GbLinear { return [x.1 for x in found] }
+    let out = Vec.filled<f32>(m.features, std.f32.NAN)
+    for x in found { out[x.0.to_u64()] = x.1 }
+    out
+}

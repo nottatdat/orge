@@ -1,0 +1,7 @@
+max_depth=3
+seed=1
+nthread=1
+objective=binary:hinge
+label=bin
+=0.3
+ubj

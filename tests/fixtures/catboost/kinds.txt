@@ -1,0 +1,11 @@
+label=real
+objective=reg:squarederror
+grow_policy=symmetric
+learning_rate=0.2
+has_time=1
+random_strength=0
+bootstrap_type=No
+planned_rounds=12
+simple_ctr=Buckets:TargetBorderCount=3,BinarizedTargetMeanValue:TargetBorderCount=2
+combinations_ctr=Borders:Prior=0.3,Counter
+max_ctr_complexity=4

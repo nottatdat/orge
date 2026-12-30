@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "orge"
+version = "0.1.0"
+description = "Gradient-boosted decision trees: XGBoost's training and CatBoost's categorical features, fast on a CPU"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.23"]
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+classifiers = [
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering",
+    "Typing :: Typed",
+]
+
+[project.optional-dependencies]
+scikit-learn = ["scikit-learn>=1.6"]
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+packages = ["orge"]
+package-data = { orge = ["liborge.so", "py.typed"] }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

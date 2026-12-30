@@ -1,0 +1,11 @@
+max_depth=3
+seed=1
+nthread=1
+subsample=0.6
+colsample_bytree=0.8
+colsample_bylevel=0.8
+colsample_bynode=0.8
+num_parallel_tree=2
+label=real
+=0.8338102408183886
+json

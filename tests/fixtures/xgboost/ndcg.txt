@@ -1,0 +1,10 @@
+max_depth=3
+seed=1
+nthread=1
+objective=rank:ndcg
+eval_metric=ndcg
+eval_metric=ndcg@5
+label=rel
+group=group
+=0.9389640573265222,0.9152228335284457
+ubj

@@ -1,0 +1,181 @@
+/// Small numeric helpers whose rounding follows XGBoost.
+namespace orge.num
+
+pub const RT_EPS: f32 = 1.0e-6
+
+// Elementary functions of `f32`, computed in `f64` and rounded once. That is almost always the correctly rounded result,
+// which is also what the C library that XGBoost uses gives, so gradients agree to the last bit.
+
+@inline
+pub fn exp(x: f32) -> f32 { std.f64.exp(x.to_f64()).to_f32() }
+
+@inline
+pub fn ln(x: f32) -> f32 { std.f64.ln(x.to_f64()).to_f32() }
+
+@inline
+pub fn log1p(x: f32) -> f32 { std.f64.log1p(x.to_f64()).to_f32() }
+
+@inline
+pub fn expm1(x: f32) -> f32 { std.f64.expm1(x.to_f64()).to_f32() }
+
+/// Logistic function in `f32`, with XGBoost's clamp and epsilon.
+@inline
+pub fn sigmoid(x: f32) -> f32 {
+    let neg = if -x < 88.7f32 { -x } else { 88.7f32 }
+    1.0f32 / (orge.num.exp(neg) + 1.0f32 + 1.0e-16f32)
+}
+
+pub fn logit(p: f32) -> f32 {
+    -orge.num.ln(1.0f32 / p - 1.0f32)
+}
+
+pub fn softplus(x: f32) -> f32 {
+    if x > 0.0f32 { return x + orge.num.log1p(orge.num.exp(-x)) }
+    orge.num.log1p(orge.num.exp(x))
+}
+
+pub fn softplus_inv(x: f32) -> f32 {
+    let y = if x > RT_EPS { x } else { RT_EPS }
+    y + orge.num.ln(-orge.num.expm1(-y))
+}
+
+/// In-place softmax over one row.
+pub fn softmax(mut xs: [f32]) {
+    let top = xs[0]
+    for i in 1..xs.len() { if xs[i] > top { top = xs[i] } }
+    let sum: f64 = 0.0
+    for i in 0..xs.len() {
+        xs[i] = orge.num.exp(xs[i] - top)
+        sum += xs[i].to_f64()
+    }
+    let s = sum.to_f32()
+    for i in 0..xs.len() { xs[i] = xs[i] / s }
+}
+
+/// Index of the first largest value.
+pub fn argmax(xs: [f32]) -> u64 {
+    let best: u64 = 0
+    for i in 1..xs.len() { if xs[i] > xs[best] { best = i } }
+    best
+}
+
+/// Natural logarithm of the gamma function for positive `x` (Lanczos, about 15 digits).
+pub fn lgamma(x: f64) -> f64 {
+    if x < 0.5 {
+        return std.f64.ln(std.f64.PI / std.f64.sin(std.f64.PI * x).abs()) - lgamma(1.0 - x)
+    }
+    let c: [f64; 9] = [
+        0.99999999999980993, 676.5203681218851, -1259.1392167224028, 771.32342877765313, -176.61502916214059,
+        12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7,
+    ]
+    let y = x - 1.0
+    let a = c[0]
+    for i in 1..9 { a += c[i] / (y + i.to_f64()) }
+    let t = y + 7.5
+    0.91893853320467274178 + (y + 0.5) * std.f64.ln(t) - t + std.f64.ln(a)
+}
+
+/// The 32-bit Mersenne Twister, equal to C++ `std::mt19937`.
+pub struct Mt19937 { priv state: Vec<u32>, priv at: u64 }
+
+@overflow(wrap)
+pub fn Mt19937.new(seed: u32) -> Mt19937 {
+    let state: Vec<u32> = Vec.with_capacity(624)
+    let x = seed
+    state.push(x)
+    for i in 1..624 {
+        x = 1812433253u32 * (x ^ (x >> 30)) + i.to_u32()
+        state.push(x)
+    }
+    Mt19937 { state, at: 624 }
+}
+
+@overflow(wrap)
+priv fn refill(mut s: [u32]) {
+    for k in 0..624 {
+        let y = (s[k] & 0x8000_0000u32) | (s[(k + 1) % 624] & 0x7fff_ffffu32)
+        let mag = if (y & 1) == 1 { 0x9908_b0dfu32 } else { 0u32 }
+        s[k] = s[(k + 397) % 624] ^ (y >> 1) ^ mag
+    }
+}
+
+/// The next 32 random bits.
+@overflow(wrap)
+pub fn Mt19937.next(mut r: Mt19937) -> u32 {
+    if r.at >= 624 {
+        refill(mut r.state)
+        r.at = 0
+    }
+    let y = r.state[r.at]
+    r.at += 1
+    y = y ^ (y >> 11)
+    y = y ^ ((y << 7) & 0x9d2c_5680u32)
+    y = y ^ ((y << 15) & 0xefc6_0000u32)
+    y ^ (y >> 18)
+}
+
+/// `std::uniform_real_distribution<double>(0, 1)` as libstdc++ computes it from this engine.
+pub fn Mt19937.unit_f64(mut r: Mt19937) -> f64 {
+    let lo = r.next().to_f64()
+    let hi = r.next().to_f64()
+    let v = (lo + hi * 4294967296.0) / 18446744073709551616.0
+    if v >= 1.0 { 0.99999999999999988898 } else { v }
+}
+
+/// `std::uniform_real_distribution<float>(0, 1)` as libstdc++ computes it from this engine.
+pub fn Mt19937.unit_f32(mut r: Mt19937) -> f32 {
+    let v = r.next().to_f32() / 4294967296.0f32
+    if v >= 1.0f32 { 0.99999994f32 } else { v }
+}
+
+/// An unbiased integer in `0..=max`, by libstdc++'s method for a 32-bit engine (Lemire).
+@overflow(wrap)
+pub fn Mt19937.below_eq(mut r: Mt19937, max: u64) -> u64 {
+    if max < 0xffff_ffffu64 {
+        let n = max + 1
+        let product = r.next().to_u64() * n
+        let low = product & 0xffff_ffffu64
+        if low < n {
+            let threshold = (0x1_0000_0000u64 - n) % n
+            while low < threshold {
+                product = r.next().to_u64() * n
+                low = product & 0xffff_ffffu64
+            }
+        }
+        return product >> 32
+    }
+    if max == 0xffff_ffffu64 { return r.next().to_u64() }
+    loop {
+        let hi = r.below_eq(max >> 32) << 32
+        let v = hi + r.next().to_u64()
+        if v <= max && v >= hi { break v }
+        continue()
+    }
+}
+
+/// `std::shuffle` of libstdc++, which draws two positions from one number while it can.
+@overflow(wrap)
+pub fn Mt19937.shuffle<T>(mut r: Mt19937, mut xs: Vec<T>) {
+    let n = xs.len()
+    if n < 2 { return }
+    if 0xffff_ffffu64 / n >= n {
+        let i: u64 = 1
+        if n % 2 == 0 {
+            let j = r.below_eq(1)
+            xs.swap(1, j)
+            i = 2
+        }
+        while i < n {
+            let range = i + 1
+            let x = r.below_eq(range * (range + 1) - 1)
+            xs.swap(i, x / (range + 1))
+            xs.swap(i + 1, x % (range + 1))
+            i += 2
+        }
+        return
+    }
+    for i in 1..n {
+        let j = r.below_eq(i)
+        xs.swap(i, j)
+    }
+}

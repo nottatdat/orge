@@ -1,0 +1,189 @@
+/// Damaged input must give an error or a usable result, never a crash. More seeds: `blood test -k damaged --release --seeds 0:500`.
+namespace orge.fuzz
+
+const DIR: str = "tests/fixtures/xgboost/"
+
+priv fn bytes(name: str) -> Vec<u8> needs { std.sys.Fs } fails { orge.Error } {
+    std.sys.Fs.read("$DIR$name") catch { _ => fail orge.error("cannot read the fixture $name") }
+}
+
+// Changes a few places: flips bits, copies, cuts or repeats pieces, or puts in an awkward number.
+priv fn damage(move data: Vec<u8>, mut r: orge.num.Mt19937) -> Vec<u8> {
+    let words = ["-1", "4294967296", "1e999", "NaN", "9223372036854775807", "[]", "{}", "\"\"", "null", "0", "2147483647", "-0", "99", "1,"]
+    for _i in 0..1 + r.below_eq(3) {
+        if data.len() == 0 { return data }
+        let at = r.below_eq(data.len() - 1)
+        let n = 1 + r.below_eq(8)
+        match r.below_eq(6) {
+            0 => data[at] = data[at] ^ (1u32 << r.below_eq(7).to_u32()).to_u8()
+            1 => data[at] = r.below_eq(255).to_u8()
+            2 => data.truncate(at)
+            3 | 4 => {
+                // Replaces a number, or whatever is there.
+                let a = at
+                while a > 0 && !(data[a] >= '0' && data[a] <= '9') { a -= 1 }
+                let b = a
+                while b < data.len() && data[b] >= '0' && data[b] <= '9' { b += 1 }
+                let out: Vec<u8> = std.slice.to_vec(data[0..a])
+                out.push_str(words[r.below_eq(words.len() - 1)])
+                out.append_copy(std.slice.to_vec(data[b..data.len()]))
+                data = out
+            }
+            5 => {
+                let from = r.below_eq(data.len() - 1)
+                for k in 0..n { if at + k < data.len() && from + k < data.len() { data[at + k] = data[from + k] } }
+            }
+            _ => {
+                let end = if at + n < data.len() { at + n } else { data.len() }
+                let out: Vec<u8> = std.slice.to_vec(data[0..at])
+                out.append_copy(std.slice.to_vec(data[end..data.len()]))
+                data = out
+            }
+        }
+    }
+    data
+}
+
+// Uses a loaded model in every way.
+priv fn exercise(m: orge.model.Model) needs { std.tasks.Tasks } fails { orge.Error } {
+    let json = m.to_json()?
+    assert orge.model.load(std.bytes.of_str(json))?.to_json()? == json
+    let _ = m.to_ubjson()?
+    let names = orge.dump.FeatureMap.of(m)
+    for f in [orge.dump.Format.Text, orge.dump.Format.Json, orge.dump.Format.Dot] { let _ = orge.dump.file(m, names, f, true) catch { _ => "" } }
+    let _ = orge.dump.importance(m, .TotalGain) catch { _ => [] }
+    if m.features > 100 || m.outputs() > 100 { return }
+    let x: Vec<f32> = []
+    for r in 0..12u64 { for c in 0..m.features { x.push(if (r + c) % 5 == 4 { std.f32.NAN } else { (r * 7 % 12).to_f32() - (c % 3).to_f32() }) } }
+    let d = orge.data.Dataset.new(orge.data.Matrix.dense(x, 12, m.features)?, orge.data.Meta {})?
+    let _ = orge.predict.predict(m, d) catch { _ => [] }
+    let _ = orge.explain.leaves(m, d) catch { _ => [] }
+    let _ = orge.explain.contributions(m, d) catch { _ => [] }
+    let _ = orge.explain.interactions(m, d) catch { _ => [] }
+    let half = m.slice(0, 1) catch { _ => return }
+    let _ = orge.predict.margins(half, d) catch { _ => [] }
+}
+
+test "damaged model files" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = orge.num.Mt19937.new(seed.to_u32() + 1)
+        let good: u64 = 0
+        for name in ["squared", "weights", "logistic", "softprob", "categorical", "onehot", "multi_target", "vector_leaf", "dart", "linear", "sampled", "aft", "ndcg", "quantile"] {
+            let whole = orge.model.load(bytes("$name.json") catch { _ => bytes("$name.ubj")? })?
+            let (json, ubj) = (std.bytes.of_str(whole.to_json()?), whole.to_ubjson()?)
+            for i in 0..12 {
+                let m = orge.model.load(damage(if i % 2 == 0 { json.clone() } else { ubj.clone() }, mut r)) catch { _ => continue }
+                good += 1
+                exercise(m)?
+            }
+        }
+        // Some damage, such as another threshold, leaves a valid file.
+        assert good > 0
+    }
+}
+
+test "damaged data files" (seed: u64) {
+    provide { std.sys.Host } {
+        let r = orge.num.Mt19937.new(seed.to_u32() + 1)
+        let npy = bytes("two.npy")?
+        for _i in 0..150 {
+            let a = orge.io.parse_npy(damage(npy.clone(), mut r)) catch { _ => continue }
+            let _ = a.to_matrix() catch { _ => continue }
+        }
+        let csv = std.bytes.of_str("1,2.5,,4\n0,1e-3,7,-2\n1,nan,3,3\n")
+        let svm = std.bytes.of_str("1:0.5 qid:1 0:2.5 3:1\n0:1 qid:1 1:4\n1:2 qid:2 2:7e2 3:1 # x\n")
+        for _i in 0..300 {
+            let _ = orge.io.parse_csv(damage(csv.clone(), mut r)) catch { _ => continue }
+        }
+        for _i in 0..300 {
+            let _ = orge.io.parse_libsvm(damage(svm.clone(), mut r)) catch { _ => continue }
+        }
+    }
+}
+
+test "damaged binary data files" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = orge.num.Mt19937.new(seed.to_u32() + 77)
+        let d = orge.io.parse_csv(std.bytes.of_str("1,oslo,2.5,\n0,lima,,3\n1,oslo,7,1e-3\n0,rome,1,4\n"), ',', 0, -1, [0])?
+        d.meta.weights = [1.0f32, 2.0f32, 0.5f32, 1.0f32]
+        let sparse = orge.data.Dataset.new(orge.data.Matrix.csr([0u64, 2u64, 2u64, 3u64], [1u32, 4u32, 0u32], [1.5f32, 2.0f32, -1.0f32], 6)?, orge.data.Meta { labels: [0.0f32, 1.0f32, 2.0f32], group_ptr: [0u32, 1u32, 3u32], feature_names: ["a", "ă", "c", "d", "e", "f"] })?
+        for x in [d, sparse] {
+            let file = x.to_bytes()?
+            // Saving what was loaded gives the same bytes.
+            assert orge.data.from_bytes(file.clone())?.to_bytes()? == file
+            for _i in 0..150 {
+                let y = orge.data.from_bytes(damage(file.clone(), mut r)) catch { _ => continue }
+                let _ = orge.train.train(orge.param.Params.from_config("max_depth=2")?, y, 1) catch { _ => continue }
+            }
+        }
+    }
+}
+
+test "a configuration can be written and read back" {
+    let p = orge.param.Params.from_config("# comment\nobjective = binary:logistic\neval_metric=auc  # two metrics\neval_metric=logloss\neta=0.25\n")?
+    let q = orge.param.Params.from_config(p.to_config())?
+    assert q.to_config() == p.to_config()
+    assert q.eval_metric == ["auc", "logloss"]
+    assert q.objective == "binary:logistic"
+    assert (orge.param.Params.from_config("nonsense") catch { _ => orge.param.Params {} }).objective != "binary:logistic"
+}
+
+// A model with a limit on two features with bare codes; the file has the attribute "5;0:3:3,40,900;2:2:0,1".
+priv fn limited_model() -> orge.model.Model needs { std.tasks.Tasks } fails { orge.Error } {
+    let codes = [3.0f32, 40.0f32, 900.0f32]
+    let x: Vec<f32> = []
+    for i in 0..90u64 {
+        x.push(codes[i % 3])
+        x.push((i % 7).to_f32())
+        x.push((i / 3 % 2).to_f32())
+    }
+    let y: Vec<f32> = [((i % 3) * 2 + i / 3 % 2).to_f32() for i in 0..90u64]
+    let d = orge.data.Dataset.new(orge.data.Matrix.dense(x, 90, 3)?, orge.data.Meta { labels: y, feature_types: [.Categorical, .Quantitative, .Categorical] })?
+    orge.train.train(orge.param.Params.from_config("max_categories=5\nmax_depth=3\n")?, d, 3)?
+}
+
+test "attributes of the category limit that do not fit" {
+    provide { std.tasks.PoolTasks } {
+        let good = "5;0:3:3,40,900;2:2:0,1"
+        let json = limited_model()?.to_json()?
+        assert json.contains(good)
+        for bad in ["", "5", "0;0:3:3,40,900;2:2:0,1", "2;0:3:3,40,900;2:2:0,1", "x;0:3:3,40,900;2:2:0,1", "5;0:3:3,40,900", "5;2:2:0,1", "5;2:2:0,1;0:3:3,40,900", "5;0:3:3,40,900;1:1:2;2:2:0,1", "5;0:3:3,40,900;2:2:0,1;",
+            "5;0:3:3,40,900;2:2:0,1;3:1:1", "5;0:4:3,3,40,900;2:2:0,1", "5;0:3:40,3,900;2:2:0,1", "5;0:3:-3,40,900;2:2:0,1", "5;0:3:3.5,40,900;2:2:0,1", "5;0:3:3,40,16777215;2:2:0,1", "5;0:3:3,40,99999999999999999999;2:2:0,1",
+            "5;0:3:3,41,900;2:2:0,1", "5;0:0:;2:2:0,1", "5;0:3:3,,900;2:2:0,1", "5;0:4:3,40,900,;2:2:0,1", "5; 0:3:3,40,900;2:2:0,1", "05;0:3:3,40,900;2:2:0,1", "5;0:3:+3,40,900;2:2:0,1", "5;0:2:3,40,900;2:2:0,1", "5;0:3:3,40;2:2:0,1", "5;0:3:3,40,900;2:2:0", "5;0:3,40,900;2:0,1", "99999999999;0:3:3,40,900;2:2:0,1"] {
+            let failed = false
+            let _ = orge.model.load(std.bytes.of_str(json.replace(good, bad))) catch { e => {
+                failed = e.message.contains("orge_max_categories") || e.message.contains("at most")
+                limited_model()?
+            } }
+            assert (if failed { "" } else { bad }) == ""
+        }
+        // These are other valid models: a larger limit, and a further code that no tree uses.
+        for fine in [good.clone(), "9;0:3:3,40,900;2:2:0,1", "5;0:4:3,7,40,900;2:2:0,1"] {
+            let m = orge.model.load(std.bytes.of_str(json.replace(good, fine)))?
+            assert m.to_json()?.contains(fine)
+        }
+        // Without the attribute it is an ordinary model on the same codes.
+        let plain = orge.model.load(std.bytes.of_str(json.replace("orge_max_categories", "something_else")))?
+        assert !plain.limit.on()
+        exercise(plain)?
+    }
+}
+
+test "damaged files with a category limit" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let r = orge.num.Mt19937.new(seed.to_u32() + 5)
+        let whole = limited_model()?
+        let (json, ubj) = (std.bytes.of_str(whole.to_json()?), whole.to_ubjson()?)
+        for i in 0..60 {
+            let m = orge.model.load(damage(if i % 2 == 0 { json.clone() } else { ubj.clone() }, mut r)) catch { _ => continue }
+            exercise(m)?
+        }
+        // Damage to the attribute itself.
+        let good = "5;0:3:3,40,900;2:2:0,1"
+        for _i in 0..60 {
+            let text = damage(std.bytes.of_str(good), mut r).to_str() catch { _ => continue }
+            let m = orge.model.load(std.bytes.of_str(whole.to_json()?.replace(good, text))) catch { _ => continue }
+            exercise(m)?
+        }
+    }
+}

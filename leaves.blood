@@ -1,0 +1,389 @@
+/// Leaf values of symmetric trees: several Newton or gradient steps with a check that each one helps, after CatBoost
+/// (see NOTICE).
+namespace orge.leaves
+
+/// How gradients are computed: directly for the most common objectives, else through the objective.
+@derive(Copy, Eq)
+priv enum Loss { Squared, Logistic, Softmax, Other }
+
+pub struct Estimator {
+    priv loss: Loss
+    priv outputs: u64
+    priv newton: bool
+    priv steps: u64
+    priv check: bool
+    priv lambda: f64
+    /// The metric that decides whether a step helped, for objectives without a direct formula.
+    priv metric: orge.metric.Metric
+}
+
+/// The rows that leaf values are computed from: `rows` rows whose labels and weights are in `meta`.
+pub struct Rows {
+    rows: u64
+    meta: orge.data.Meta
+    /// Weights with everything included; empty means 1.
+    weights: Vec<f32>
+    total: f64
+}
+
+pub fn Rows.new(o: orge.obj.Objective, move meta: orge.data.Meta, rows: u64) -> Rows {
+    let weights = meta.row_weights(rows)
+    if o.is_logistic() && o.knob != 1.0f32 && meta.label_cols == 1 {
+        if weights.len() == 0 { weights = Vec.filled<f32>(rows, 1.0f32) }
+        for i in 0..rows { if meta.labels[i] == 1.0f32 { weights[i] *= o.knob } }
+    }
+    Rows { rows, meta, weights, total: total_of(weights, rows) }
+}
+
+pub fn total_of(weights: Vec<f32>, rows: u64) -> f64 {
+    if weights.len() == 0 { return rows.to_f64() }
+    let t = 0.0
+    for i in 0..rows { t += weights[i].to_f64() }
+    t
+}
+
+pub fn Estimator.new(o: orge.obj.Objective, p: orge.param.Params, label_cols: u64, small: bool) -> Estimator fails { orge.Error } {
+    let single = label_cols == 1
+    let loss: Loss = if o.is_logistic() && single { .Logistic } else if o.is_multiclass() { .Softmax } else if o.constant_hessian() && single { .Squared } else { .Other }
+    let steps = p.leaf_estimation_iterations
+    if steps == 0 {
+        steps = if small { 1 } else { match loss {
+            .Logistic => if p.leaf_estimation_newton { 10 } else { 40 }
+            .Softmax => if p.leaf_estimation_newton { 1 } else { 10 }
+            _ => if o.kind == .Poisson && p.leaf_estimation_newton { 10 } else { 1 }
+        } }
+    }
+    Estimator {
+        loss, outputs: o.outputs(label_cols), newton: p.leaf_estimation_newton, steps, check: p.leaf_estimation_backtracking && steps > 1,
+        lambda: lambda_of(p), metric: orge.metric.Metric.parse(o.default_metric(), p)?,
+    }
+}
+
+/// The L2 penalty of symmetric trees, which must not be exactly 0.
+pub fn lambda_of(p: orge.param.Params) -> f64 {
+    let l = p.symmetric_lambda ?? 3.0f32
+    if l == 0.0f32 { 1.0e-20 } else { l.to_f64() }
+}
+
+const CHUNK: u64 = 4096
+
+// How many second derivatives a leaf has: a full matrix for softmax, whose outputs depend on each other.
+priv fn Estimator.width2(e: Estimator) -> u64 { if e.loss == .Softmax { e.outputs * (e.outputs + 1) / 2 } else { e.outputs } }
+
+/// The descent direction of every row and output, times the row's weight. `margins` are the current predictions.
+pub fn Estimator.directions(e: Estimator, mut o: orge.obj.Objective, r: Rows, margins: Vec<f64>, count: u64, mut rng: orge.num.Mt19937) -> Vec<f64> needs { std.tasks.Tasks } {
+    let k = e.outputs
+    let out = Vec.filled<f64>(count * k, 0.0)
+    if e.loss == .Other {
+        let small: Vec<f32> = [margins[i].to_f32() for i in 0..count * k]
+        let gpair = Vec.filled<f32>(2 * count * k, 0.0f32)
+        o.gradients(small, r.meta, count, mut rng, mut gpair)
+        for i in 0..count * k { out[i] = -gpair[2 * i].to_f64() }
+        return out
+    }
+    std.tasks.par_for_chunks_mut(mut out, CHUNK * k) { c, mut part =>
+        let from = c * CHUNK
+        let n = part.len() / k
+        let y = r.meta.labels[from..from + n]
+        match e.loss {
+            .Squared => for i in 0..n { part[i] = y[i].to_f64() - margins[from + i] }
+            .Logistic => for i in 0..n { part[i] = y[i].to_f64() - logistic(margins[from + i]) }
+            _ => for i in 0..n {
+                softmax(margins[(from + i) * k..(from + i + 1) * k], [], mut part[i * k..(i + 1) * k])
+                for j in 0..k { part[i * k + j] = (if y[i].to_u64() == j { 1.0 } else { 0.0 }) - part[i * k + j] }
+            }
+        }
+        if r.weights.len() > 0 { for i in 0..n { for j in 0..k { part[i * k + j] *= r.weights[from + i].to_f64() } } }
+    }
+    out
+}
+
+@inline
+priv fn logistic(z: f64) -> f64 { 1.0 / (1.0 + std.f64.exp(-z)) }
+
+// Probabilities of `z + step`.
+priv fn softmax(z: [f64], step: [f64], mut out: [f64]) {
+    let top = -std.f64.INFINITY
+    for j in 0..z.len() {
+        out[j] = if step.len() == 0 { z[j] } else { z[j] + step[j] }
+        if out[j] > top { top = out[j] }
+    }
+    let sum = 0.0
+    for j in 0..z.len() {
+        out[j] = std.f64.exp(out[j] - top)
+        sum += out[j]
+    }
+    for j in 0..z.len() { out[j] /= sum }
+}
+
+// Sums over the leaves at one point: first and second derivatives, and the loss.
+priv struct Sums { first: Vec<f64>, second: Vec<f64>, loss: f64 }
+
+// `leaf[i]` is the leaf of row i, `step` the values the leaves have so far.
+// For objectives without a direct formula.
+priv fn Estimator.sums(e: Estimator, mut o: orge.obj.Objective, r: Rows, margins: Vec<f64>, leaf: Vec<u16>, leaves: u64, step: Vec<f64>, mut rng: orge.num.Mt19937) -> Sums needs { std.tasks.Tasks } fails { orge.Error } {
+    let k = e.outputs
+    let w2 = e.width2()
+    let s = Sums { first: Vec.filled<f64>(leaves * k, 0.0), second: Vec.filled<f64>(leaves * w2, 0.0), loss: 0.0 }
+    let small: Vec<f32> = Vec.with_capacity(r.rows * k)
+    for i in 0..r.rows { for j in 0..k { small.push((margins[i * k + j] + step[leaf[i].to_u64() * k + j]).to_f32()) } }
+    let gpair = Vec.filled<f32>(2 * r.rows * k, 0.0f32)
+    o.gradients(small, r.meta, r.rows, mut rng, mut gpair)
+    // XGBoost's Poisson objective has (2 mu + y) / 3 as second derivative. With a third of the first one, mu - y, it is mu again.
+    let rest: f64 = if o.kind == .Poisson { 1.0 / 3.0 } else { 0.0 }
+    for i in 0..r.rows { for j in 0..k {
+        s.first[leaf[i].to_u64() * k + j] -= gpair[2 * (i * k + j)].to_f64()
+        s.second[leaf[i].to_u64() * k + j] += gpair[2 * (i * k + j) + 1].to_f64() + rest * gpair[2 * (i * k + j)].to_f64()
+    } }
+    if e.check {
+        let preds = o.transform(move small, k, true)
+        s.loss = e.metric.eval(preds, r.meta, r.rows, k)?
+        if e.metric.maximize() { s.loss = -s.loss }
+    }
+    s
+}
+
+/// The rows up to `rows.rows` teach the leaf values that the rows up to `tail` receive.
+pub struct Segment { rows: Rows, tail: u64, margins: Vec<f64> }
+
+// The sums of the segments in `which`, at the leaf values in `steps`. They are computed together, because one alone is little work.
+priv fn Estimator.sums_of(e: Estimator, all: Vec<Segment>, which: Vec<u64>, exps: Vec<Vec<f64>>, leaf: Vec<Vec<u16>>, leaf_of: Vec<u64>, leaves: u64, steps: Vec<Vec<f64>>) -> Vec<Sums> needs { std.tasks.Tasks } {
+    let k = e.outputs
+    let w2 = e.width2()
+    let list: Vec<(u64, u64)> = []
+    for j in which { for c in 0..(all[j].rows.rows + CHUNK - 1) / CHUNK { list.push((j, c)) } }
+    let parts: Vec<Vec<f64>> = std.tasks.par_map_dynamic(list, 1, { x =>
+        let g = all[x.0]
+        let to = if (x.1 + 1) * CHUNK < g.rows.rows { (x.1 + 1) * CHUNK } else { g.rows.rows }
+        e.chunk(g.rows, g.margins, exps[x.0], leaf[leaf_of[x.0]], leaves, steps[x.0], x.1 * CHUNK, to)
+    })
+    let out: Vec<Sums> = [Sums { first: Vec.filled<f64>(leaves * k, 0.0), second: Vec.filled<f64>(leaves * w2, 0.0), loss: 0.0 } for _j in 0..all.len()]
+    for x in 0..list.len() {
+        let j = list[x].0
+        for i in 0..leaves * k { out[j].first[i] += parts[x][i] }
+        for i in 0..leaves * w2 { out[j].second[i] += parts[x][leaves * k + i] }
+        out[j].loss += parts[x][leaves * (k + w2)]
+    }
+    out
+}
+
+// `exps` holds exp(-margin) for every row, or nothing when the objective does not need it.
+// The sums of the rows from..to: first derivatives, second ones, loss.
+priv fn Estimator.chunk(e: Estimator, r: Rows, margins: [f64], exps: [f64], leaf: [u16], leaves: u64, step: [f64], from: u64, to: u64) -> Vec<f64> {
+    if e.loss == .Logistic { return e.logistic_chunk(r, margins, exps, leaf, leaves, step, from, to) }
+    let k = e.outputs
+    let w2 = e.width2()
+    let base2 = leaves * k
+    let out = Vec.filled<f64>(leaves * (k + w2) + 1, 0.0)
+    let loss = 0.0
+    let labels = r.meta.labels
+    let probs = Vec.filled<f64>(k, 0.0)
+    for i in from..to {
+        let w = if r.weights.len() == 0 { 1.0 } else { r.weights[i].to_f64() }
+        let l = leaf[i].to_u64()
+        match e.loss {
+            .Squared => {
+                let d = labels[i].to_f64() - margins[i] - step[l]
+                out[l] += w * d
+                out[base2 + l] += w
+                loss += w * d * d
+            }
+            _ => {
+                softmax(margins[i * k..(i + 1) * k], step[l * k..(l + 1) * k], mut probs)
+                let y = labels[i].to_u64()
+                let at = base2 + l * w2
+                for a in 0..k {
+                    out[l * k + a] += w * ((if a == y { 1.0 } else { 0.0 }) - probs[a])
+                    for b in a..k {
+                        out[at] += w * probs[a] * ((if a == b { 1.0 } else { 0.0 }) - probs[b])
+                        at += 1
+                    }
+                }
+                if e.check { loss -= w * std.f64.ln(if probs[y] > 1.0e-300 { probs[y] } else { 1.0e-300 }) }
+            }
+        }
+    }
+    out[leaves * (k + w2)] = loss
+    out
+}
+
+// The same for the logistic loss, with the divisions done four at a time.
+priv fn Estimator.logistic_chunk(e: Estimator, r: Rows, margins: [f64], exps: [f64], leaf: [u16], leaves: u64, step: [f64], from: u64, to: u64) -> Vec<f64> {
+    let out = Vec.filled<f64>(2 * leaves + 1, 0.0)
+    let turns: Vec<f64> = [std.f64.exp(-x) for x in step]
+    let loss = 0.0
+    // The likelihood of rows with weight 1 and label 0 or 1; one logarithm then serves many rows.
+    let product = 1.0
+    let (q, p) = (Vec.filled<f64>(256, 0.0), Vec.filled<f64>(256, 0.0))
+    let one = std.simd.f64x4.splat(1.0)
+    let at = from
+    while at < to {
+        let n = if to - at < 256 { to - at } else { 256u64 }
+        for i in 0..n {
+            let l = leaf[at + i].to_u64()
+            let x = exps[at + i] * turns[l]
+            if !(x > 1.0e-100 && x < 1.0e100) { x = std.f64.exp(-(margins[at + i] + step[l])) }
+            q[i] = x
+        }
+        for b in 0..(n + 3) / 4 { std.simd.f64x4.store_slice(std.simd.f64x4.div(one, std.simd.f64x4.add(one, std.simd.f64x4.load_slice(q, 4 * b))), mut p, 4 * b) }
+        for i in 0..n {
+            let l = leaf[at + i].to_u64()
+            let y = r.meta.labels[at + i].to_f64()
+            let w = if r.weights.len() == 0 { 1.0 } else { r.weights[at + i].to_f64() }
+            out[l] += w * (y - p[i])
+            out[leaves + l] += w * p[i] * (1.0 - p[i])
+            if !e.check { continue }
+            if w == 1.0 && (y == 0.0 || y == 1.0) && q[i] > 1.0e-100 && q[i] < 1.0e100 {
+                product *= if y == 1.0 { p[i] } else { q[i] * p[i] }
+                if product < 1.0e-150 {
+                    loss -= std.f64.ln(product)
+                    product = 1.0
+                }
+            } else {
+                let z = margins[at + i] + step[l]
+                loss += w * (if z > 0.0 { std.f64.log1p(q[i]) + z * (1.0 - y) } else { std.f64.log1p(std.f64.exp(z)) - z * y })
+            }
+        }
+        at += n
+    }
+    out[2 * leaves] = loss - std.f64.ln(product)
+    out
+}
+
+// How far the search for one segment's leaf values is.
+priv struct Fit { weights: Vec<f64>, l2: f64, sum: Vec<f64>, step: Vec<f64>, here: Sums, scale: f64, used: u64 }
+
+/// The values of the leaves for every segment, `outputs` for each leaf, before the learning rate. The rows of segment i have the
+/// leaves in `leaf[leaf_of[i]]`.
+pub fn Estimator.values(e: Estimator, mut o: orge.obj.Objective, all: Vec<Segment>, leaf: Vec<Vec<u16>>, leaf_of: Vec<u64>, leaves: u64, mut rng: orge.num.Mt19937) -> Vec<Vec<f64>> needs { std.tasks.Tasks } fails { orge.Error } {
+    let k = e.outputs
+    // Between the steps only the leaf values change, so exp(-margin) is computed once.
+    let exps: Vec<Vec<f64>> = [[] for _g in all]
+    if e.loss == .Logistic { for j in 0..all.len() {
+        let own = Vec.filled<f64>(all[j].rows.rows, 0.0)
+        let margins = all[j].margins
+        std.tasks.par_for_chunks_mut(mut own, CHUNK) { c, mut chunk => for i in 0..chunk.len() { chunk[i] = std.f64.exp(-margins[c * CHUNK + i]) } }
+        exps[j] = own
+    } }
+    // Where the sums are wanted next, and for which segments.
+    let points: Vec<Vec<f64>> = [Vec.filled<f64>(leaves * k, 0.0) for _g in all]
+    let fits: Vec<Fit> = []
+    for g in 0..all.len() {
+        let r = all[g].rows
+        let weights = Vec.filled<f64>(if e.newton { 0 } else { leaves }, 0.0)
+        if !e.newton { for i in 0..r.rows { weights[leaf[leaf_of[g]][i].to_u64()] += if r.weights.len() == 0 { 1.0 } else { r.weights[i].to_f64() } } }
+        fits.push(Fit { weights, l2: e.lambda * (r.total / r.rows.to_f64()), sum: points[g].clone(), step: [], here: Sums { first: [], second: [], loss: 0.0 }, scale: 1.0, used: 0 })
+    }
+    // An objective that draws random numbers must see the segments one after the other.
+    let groups: Vec<Vec<u64>> = if e.loss == .Other { [[j] for j in 0..all.len()] } else { [[j for j in 0..all.len()]] }
+    for group in groups {
+        let open = group.clone()
+        let begun = false
+        while open.len() > 0 {
+            let sums: Vec<Sums> = if e.loss != .Other { e.sums_of(all, open, exps, leaf, leaf_of, leaves, points) } else {
+                [if open.contains(j) { e.sums(mut o, all[j].rows, all[j].margins, leaf[leaf_of[j]], leaves, points[j], mut rng)? } else { Sums { first: [], second: [], loss: 0.0 } } for j in 0..all.len()]
+            }
+            let next: Vec<u64> = []
+            for j in open {
+                let there = std.mem.replace(mut sums[j], Sums { first: [], second: [], loss: 0.0 })
+                if !begun || !e.check || there.loss < fits[j].here.loss {
+                    // The point is good: go on from there.
+                    fits[j].here = there
+                    fits[j].sum = points[j].clone()
+                    if begun { fits[j].used += 1 }
+                    if fits[j].used >= e.steps { continue }
+                    fits[j].step = e.step(fits[j].here, fits[j].weights, fits[j].l2, leaves)
+                    fits[j].scale = 1.0
+                    points[j] = [fits[j].sum[i] + fits[j].step[i] for i in 0..leaves * k]
+                    // Without a check, the last step needs no sums.
+                    if !e.check && fits[j].used + 1 >= e.steps {
+                        fits[j].sum = points[j].clone()
+                        continue
+                    }
+                } else {
+                    // Halve the step until the loss falls; every try counts as a step.
+                    fits[j].scale /= 2.0
+                    fits[j].used += 1
+                    if fits[j].used >= e.steps { continue }
+                    points[j] = [fits[j].sum[i] + fits[j].scale * fits[j].step[i] for i in 0..leaves * k]
+                }
+                next.push(j)
+            }
+            begun = true
+            open = next
+        }
+    }
+    [f.sum.clone() for f in fits]
+}
+
+/// Ordered boosting with softmax: what the rows from `r.rows` to `tail` get, `outputs` values each before the learning rate. As in
+/// CatBoost, every row's own derivatives join its leaf before the row gets its value. Empty when the plain leaf values apply: for
+/// other objectives and for several leaf iterations, where orge is simpler than CatBoost.
+pub fn Estimator.tail_values(e: Estimator, r: Rows, tail: u64, margins: Vec<f64>, leaf: Vec<u16>, leaves: u64) -> Vec<f64> {
+    if e.loss != .Softmax || e.steps != 1 { return [] }
+    let k = e.outputs
+    let w2 = e.width2()
+    let l2 = e.lambda * (r.total / r.rows.to_f64())
+    let none = Vec.filled<f64>(leaves * k, 0.0)
+    let exps: Vec<f64> = []
+    let s = Sums { first: Vec.filled<f64>(leaves * k, 0.0), second: Vec.filled<f64>(leaves * w2, 0.0), loss: 0.0 }
+    let body = e.chunk(r, margins, exps, leaf, leaves, none, 0, r.rows)
+    for i in 0..leaves * k { s.first[i] = body[i] }
+    for i in 0..leaves * w2 { s.second[i] = body[leaves * k + i] }
+    let weights = Vec.filled<f64>(leaves, 0.0)
+    for i in 0..r.rows { weights[leaf[i].to_u64()] += if r.weights.len() == 0 { 1.0 } else { r.weights[i].to_f64() } }
+    let out: Vec<f64> = Vec.with_capacity((tail - r.rows) * k)
+    for i in r.rows..tail {
+        let l = leaf[i].to_u64()
+        let own = e.chunk(r, margins, exps, leaf, leaves, none, i, i + 1)
+        for j in l * k..(l + 1) * k { s.first[j] += own[j] }
+        for j in l * w2..(l + 1) * w2 { s.second[j] += own[leaves * k + j] }
+        weights[l] += if r.weights.len() == 0 { 1.0 } else { r.weights[i].to_f64() }
+        if e.newton { out.append_copy(solve(std.slice.to_vec(s.second[l * w2..(l + 1) * w2]), std.slice.to_vec(s.first[l * k..(l + 1) * k]), l2)) }
+        else { for j in l * k..(l + 1) * k { out.push(s.first[j] / (weights[l] + l2)) } }
+    }
+    out
+}
+
+priv fn Estimator.step(e: Estimator, s: Sums, weights: Vec<f64>, l2: f64, leaves: u64) -> Vec<f64> {
+    let k = e.outputs
+    let w2 = e.width2()
+    if !e.newton { return [if weights[i / k] > 0.0 { s.first[i] / (weights[i / k] + l2) } else { 0.0 } for i in 0..leaves * k] }
+    if e.loss != .Softmax { return [s.first[i] / (s.second[i] + l2) for i in 0..leaves * k] }
+    let out: Vec<f64> = []
+    for l in 0..leaves { out.append_copy(solve(std.slice.to_vec(s.second[l * w2..(l + 1) * w2]), std.slice.to_vec(s.first[l * k..(l + 1) * k]), l2)) }
+    out
+}
+
+// Solves (a + l2) x = b for a symmetric matrix, given as the rows of its upper triangle, by Cholesky decomposition.
+priv fn solve(a: Vec<f64>, b: Vec<f64>, l2: f64) -> Vec<f64> {
+    let k = b.len()
+    let m = Vec.filled<f64>(k * k, 0.0)
+    let top = l2
+    let at: u64 = 0
+    for i in 0..k { for j in i..k {
+        m[j * k + i] = a[at]
+        if i == j && a[at] > top { top = a[at] }
+        at += 1
+    } }
+    let ridge = if l2 > top * 0.00000011920928955078125 { l2 } else { top * 0.00000011920928955078125 }
+    for i in 0..k {
+        m[i * k + i] += ridge
+        for j in 0..i + 1 {
+            let x = m[i * k + j]
+            for c in 0..j { x -= m[i * k + c] * m[j * k + c] }
+            m[i * k + j] = if i == j { std.f64.sqrt(if x > 0.0 { x } else { ridge }) } else { x / m[j * k + j] }
+        }
+    }
+    let x = b.clone()
+    for i in 0..k {
+        for c in 0..i { x[i] -= m[i * k + c] * x[c] }
+        x[i] /= m[i * k + i]
+    }
+    for r in 0..k {
+        let i = k - 1 - r
+        for c in i + 1..k { x[i] -= m[c * k + i] * x[c] }
+        x[i] /= m[i * k + i]
+    }
+    x
+}

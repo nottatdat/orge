@@ -1,0 +1,9 @@
+max_depth=3
+seed=1
+nthread=1
+booster=gblinear
+updater=coord_descent
+alpha=0.01
+label=real
+=0.8120296223968173
+json

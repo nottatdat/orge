@@ -1,0 +1,9 @@
+max_depth=3
+seed=1
+nthread=1
+objective=reg:logistic
+eval_metric=logloss
+eval_metric=rmse
+label=soft
+=0.6297325869401296,0.15558825797279538
+ubj

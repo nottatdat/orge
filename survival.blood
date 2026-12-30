@@ -1,0 +1,100 @@
+/// The accelerated failure time loss.
+namespace orge.survival
+
+const EPS: f64 = 1.0e-12
+
+// Density, distribution function and the density's first two derivatives.
+priv struct Curve { pdf: f64, cdf: f64, slope: f64, bend: f64 }
+
+priv fn curve(d: orge.param.Survival, z: f64) -> Curve {
+    match d {
+        .Normal => {
+            let pdf = std.f64.exp(-z * z / 2.0) / 2.5066282746310002
+            Curve { pdf, cdf: 0.5 * (1.0 + std.f64.erf(z / (2.0f64).sqrt())), slope: -z * pdf, bend: (z * z - 1.0) * pdf }
+        }
+        .Logistic => {
+            let w = std.f64.exp(z)
+            if w.is_infinite() { return Curve { pdf: 0.0, cdf: 1.0, slope: 0.0, bend: 0.0 } }
+            let pdf = if (w * w).is_infinite() { 0.0 } else { w / ((1.0 + w) * (1.0 + w)) }
+            let bend = if (w * w).is_infinite() { 0.0 } else { pdf * (w * w - 4.0 * w + 1.0) / ((1.0 + w) * (1.0 + w)) }
+            Curve { pdf, cdf: w / (1.0 + w), slope: pdf * (1.0 - w) / (1.0 + w), bend }
+        }
+        .Extreme => {
+            let w = std.f64.exp(z)
+            if w.is_infinite() { return Curve { pdf: 0.0, cdf: 1.0, slope: 0.0, bend: 0.0 } }
+            let pdf = w * std.f64.exp(-w)
+            Curve { pdf, cdf: 1.0 - std.f64.exp(-w), slope: (1.0 - w) * pdf, bend: if (w * w).is_infinite() { 0.0 } else { (w * w - 3.0 * w + 1.0) * pdf } }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Censoring { None, Right, Left, Interval }
+
+/// Minus the log-likelihood of an event between `lower` and `upper`, for the margin `x` (a log time) and scale `sigma`.
+pub fn loss(d: orge.param.Survival, lower: f64, upper: f64, x: f64, sigma: f64) -> f64 {
+    if lower == upper {
+        let z = (std.f64.ln(lower) - x) / sigma
+        return -std.f64.ln(std.f64.max(curve(d, z).pdf / (sigma * lower), EPS))
+    }
+    let hi = if upper.is_infinite() { 1.0 } else { curve(d, (std.f64.ln(upper) - x) / sigma).cdf }
+    let lo = if lower <= 0.0 { 0.0 } else { curve(d, (std.f64.ln(lower) - x) / sigma).cdf }
+    -std.f64.ln(std.f64.max(hi - lo, EPS))
+}
+
+/// The gradient and hessian of [[loss]] in `x`, clipped as XGBoost clips them.
+pub fn gradient(d: orge.param.Survival, lower: f64, upper: f64, x: f64, sigma: f64) -> (f64, f64) {
+    let (g, h) = (0.0f64, 0.0f64)
+    if lower == upper {
+        let z = (std.f64.ln(lower) - x) / sigma
+        let c = curve(d, z)
+        let dg = sigma * c.pdf
+        let dh = sigma * sigma * c.pdf * c.pdf
+        g = c.slope / dg
+        h = -(c.pdf * c.bend - c.slope * c.slope) / dh
+        if dg < EPS && !g.is_finite() { g = far_gradient(d, .None, z > 0.0, sigma) }
+        if dh < EPS && !h.is_finite() { h = far_hessian(d, .None, z > 0.0, sigma) }
+    } else {
+        let kind: Censoring = .Interval
+        let (zu, zl) = (0.0f64, 0.0f64)
+        let u = Curve { pdf: 0.0, cdf: 1.0, slope: 0.0, bend: 0.0 }
+        let l = Curve { pdf: 0.0, cdf: 0.0, slope: 0.0, bend: 0.0 }
+        if upper.is_infinite() { kind = .Right } else {
+            zu = (std.f64.ln(upper) - x) / sigma
+            u = curve(d, zu)
+        }
+        if lower <= 0.0 { kind = .Left } else {
+            zl = (std.f64.ln(lower) - x) / sigma
+            l = curve(d, zl)
+        }
+        let positive = zu > 0.0 || zl > 0.0
+        let cdf = u.cdf - l.cdf
+        let pdf = u.pdf - l.pdf
+        let dg = sigma * cdf
+        g = pdf / dg
+        h = -(cdf * (u.slope - l.slope) - pdf * pdf) / (dg * dg)
+        if dg < EPS && !g.is_finite() { g = far_gradient(d, kind, positive, sigma) }
+        if dg * dg < EPS && !h.is_finite() { h = far_hessian(d, kind, positive, sigma) }
+    }
+    (clip(g, -15.0, 15.0), clip(h, 1.0e-16, 15.0))
+}
+
+priv fn clip(x: f64, lo: f64, hi: f64) -> f64 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+// The limits for a prediction infinitely far from the label. `positive` means the prediction is too small.
+priv fn far_gradient(d: orge.param.Survival, c: Censoring, positive: bool, sigma: f64) -> f64 {
+    if positive {
+        if c == .Left { return 0.0 }
+        return if d == .Logistic { -1.0 / sigma } else { -15.0 }
+    }
+    if c == .Right { return 0.0 }
+    if d == .Normal { 15.0 } else { 1.0 / sigma }
+}
+
+priv fn far_hessian(d: orge.param.Survival, c: Censoring, positive: bool, sigma: f64) -> f64 {
+    match d {
+        .Normal => if (c == .Right && !positive) || (c == .Left && positive) { 1.0e-16 } else { 1.0 / (sigma * sigma) }
+        .Logistic => 1.0e-16
+        .Extreme => if positive && c != .Left { 15.0 } else { 1.0e-16 }
+    }
+}

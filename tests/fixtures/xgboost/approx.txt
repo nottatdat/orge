@@ -1,0 +1,8 @@
+max_depth=3
+seed=1
+nthread=1
+tree_method=approx
+objective=binary:logistic
+label=bin
+=0.4422612536077698
+json

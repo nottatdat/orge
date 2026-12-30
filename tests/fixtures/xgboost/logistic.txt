@@ -1,0 +1,12 @@
+max_depth=3
+seed=1
+nthread=1
+objective=binary:logistic
+eval_metric=logloss
+eval_metric=auc
+eval_metric=aucpr
+eval_metric=error
+label=bin
+weight=w
+=0.43370986140939993,0.9318162035074995,0.9366661007393313,0.15663160635299941
+json

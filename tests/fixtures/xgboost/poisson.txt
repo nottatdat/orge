@@ -1,0 +1,7 @@
+max_depth=3
+seed=1
+nthread=1
+objective=count:poisson
+label=count
+=1.377204339702924
+json

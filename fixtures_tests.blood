@@ -1,0 +1,117 @@
+/// Comparisons with files that XGBoost 3.5.0 wrote; see tests/fixtures/make_xgboost.py. Run from the project directory.
+namespace orge.fixtures
+
+const DIR: str = "tests/fixtures/xgboost/"
+
+priv struct Case { params: orge.param.Params, data: orge.data.Dataset, metrics: Vec<f64>, file: str }
+
+priv fn bytes(name: str) -> Vec<u8> needs { std.sys.Fs } fails { orge.Error } {
+    std.sys.Fs.read("$DIR$name") catch { _ => fail orge.error("cannot read the fixture $name") }
+}
+
+priv fn floats(name: str) -> orge.io.Array needs { std.sys.Fs } fails { orge.Error } { orge.io.parse_npy(bytes("$name.npy")?)? }
+
+priv fn lines(name: str) -> Vec<str> needs { std.sys.Fs } fails { orge.Error } {
+    let text = bytes(name)?.to_str() catch { _ => fail orge.error("not text") }
+    let out: Vec<str> = []
+    for l in text.split("\n") { if l.len() > 0 { out.push(l.clone()) } }
+    out
+}
+
+priv fn case(name: str) -> Case needs { std.sys.Fs } fails { orge.Error } {
+    let params = orge.param.Params {}
+    let meta = orge.data.Meta {}
+    let metrics: Vec<f64> = []
+    let file = ""
+    for l in lines("$name.txt")? {
+        let at = l.find("=") ?? l.len()
+        if at == l.len() {
+            file = "$name.$l"
+            continue
+        }
+        let (key, value) = (l[0..at].clone(), l[at + 1..l.len()].clone())
+        match key {
+            "" => for v in value.split(",") { metrics.push(std.num.parse_f64(v) catch { _ => fail orge.error("bad metric") }) }
+            "label" => {
+                let a = floats(value)?
+                if a.shape.len() > 1 { meta.label_cols = a.shape[1] }
+                meta.labels = move a.values
+            }
+            "weight" => meta.weights = floats(value)?.values
+            "group" => meta.group_ptr = orge.data.groups_from_sizes([v.to_u32() for v in floats(value)?.values])?
+            "label_lower_bound" => meta.lower_bound = floats(value)?.values
+            "label_upper_bound" => meta.upper_bound = floats(value)?.values
+            "feature_types" => meta.feature_types = [orge.data.FeatureType.parse(s)? for s in value.split(",")]
+            _ => params.set(key, value)?
+        }
+    }
+    Case { params, data: orge.data.Dataset.new(floats("x")?.to_matrix()?, meta)?, metrics, file }
+}
+
+// The largest difference, relative to values above 1.
+priv fn gap(a: Vec<f32>, b: Vec<f32>) -> f64 {
+    if a.len() != b.len() { return std.f64.INFINITY }
+    let w: f64 = 0.0
+    for i in 0..a.len() {
+        let (x, y) = (a[i].to_f64(), b[i].to_f64())
+        let d = (x - y).abs() / (if y.abs() > 1.0 { y.abs() } else { 1.0 })
+        if !(d <= w) { w = d }
+    }
+    w
+}
+
+test "training gives XGBoost's models" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for name in lines("cases.txt")? {
+            let c = case(name)?
+            let o = orge.fit.Options { rounds: 4 }
+            let run = orge.fit.Run.new(c.params, c.data.clone(), o)?
+            run.watch_train()
+            while run.next()? {}
+            assert run.history[3].len() == c.metrics.len()
+            for i in 0..c.metrics.len() {
+                let got = run.history[3][i].value
+                if (got - c.metrics[i]).abs() > 1.0e-6 * (1.0 + c.metrics[i].abs()) { std.test.fail_msg("$name: metric $i is $got, not ${c.metrics[i]}") }
+            }
+            let m = run.finish()?
+            let want = floats("$name.margin")?.values
+            let e = gap(orge.predict.margins(m, c.data)?, want)
+            if !(e <= 1.0e-6) { std.test.fail_msg("$name: margins differ by $e") }
+            // The trees themselves.
+            let x = orge.model.load(bytes(c.file)?)?
+            assert x.trees.len() == m.trees.len()
+            for t in 0..x.trees.len() {
+                if x.trees[t].left != m.trees[t].left || x.trees[t].feature != m.trees[t].feature { std.test.fail_msg("$name: tree $t differs") }
+            }
+        }
+    }
+}
+
+test "XGBoost's model files predict the same and survive a round trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for name in lines("cases.txt")? {
+            let c = case(name)?
+            let m = orge.model.load(bytes(c.file)?)?
+            let want = floats("$name.margin")?.values
+            let e = gap(orge.predict.margins(m, c.data)?, want)
+            if !(e <= 1.0e-6) { std.test.fail_msg("$name: margins differ by $e") }
+            let json = m.to_json()?
+            let again = orge.model.load(std.bytes.of_str(json))?
+            if again.to_json()? != json { std.test.fail_msg("$name: JSON changes in a round trip") }
+            let ubj = m.to_ubjson()?
+            if orge.model.load(ubj.clone())?.to_ubjson()? != ubj { std.test.fail_msg("$name: UBJSON changes in a round trip") }
+            if orge.model.load(ubj)?.to_json()? != json { std.test.fail_msg("$name: JSON and UBJSON differ") }
+        }
+    }
+}
+
+test "feature contributions match XGBoost" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for name in ["squared", "softprob", "categorical", "dart", "linear"] {
+            let c = case(name)?
+            let m = orge.model.load(bytes(c.file)?)?
+            let e = gap(orge.explain.contributions(m, c.data)?, floats("$name.shap")?.values)
+            if !(e <= 1.0e-5) { std.test.fail_msg("$name: contributions differ by $e") }
+        }
+    }
+}

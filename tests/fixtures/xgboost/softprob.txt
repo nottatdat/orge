@@ -1,0 +1,10 @@
+max_depth=3
+seed=1
+nthread=1
+objective=multi:softprob
+num_class=3
+eval_metric=mlogloss
+eval_metric=merror
+label=cls
+=0.6636067859207591,0.2375
+json

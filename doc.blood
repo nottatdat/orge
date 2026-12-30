@@ -1,0 +1,621 @@
+/// The JSON and UBJSON documents that model files are made of.
+/// Numeric arrays stay typed, and `NaN` and `Infinity` are allowed, as in XGBoost's files.
+namespace orge.doc
+
+pub enum Value {
+    Null
+    Bool(bool)
+    Int(i64)
+    Num(f64)
+    Str(str)
+    List(Vec<Value>)
+    Object(Vec<Field>)
+    /// Whole numbers, stored in 32 bits where they fit.
+    Ints(Vec<i64>)
+    /// Whole numbers, stored in 64 bits.
+    Longs(Vec<i64>)
+    Floats(Vec<f32>)
+    Bytes(Vec<u8>)
+}
+
+pub struct Field { key: str, value: Value }
+
+/// Deeper nesting than this is refused.
+pub const MAX_DEPTH: u64 = 64
+
+pub fn field(key: str, move value: Value) -> Field { Field { key: key.clone(), value } }
+
+pub fn text(s: str) -> Value { .Str(s.clone()) }
+
+// ---- Reading values ----
+
+pub fn Value.find(v: Value, key: str) -> Option<view Value> {
+    if v is .Object(fields) {
+        for i in 0..fields.len() { if fields[i].key == key { return .Some(fields[i].value) } }
+    }
+    .None
+}
+
+/// The member `key` of an object.
+pub fn Value.at(v: Value, key: str) -> view Value fails { orge.Error } {
+    if v.find(key) is .Some(x) { return x }
+    fail orge.error("the document has no `$key`")
+}
+
+pub fn Value.string(v: Value) -> str fails { orge.Error } {
+    if v is .Str(s) { return s.clone() }
+    fail orge.error("expected a string")
+}
+
+pub fn Value.int(v: Value) -> i64 fails { orge.Error } {
+    if v is .Int(x) { return x }
+    if v is .Num(x) { if x.floor() == x && x.abs() < 9.0e15 { return x.to_i64() } }
+    // XGBoost writes parameters as strings.
+    if v is .Str(s) { return std.num.parse_i64(s) catch { _ => fail orge.error("expected a whole number, found `$s`") } }
+    fail orge.error("expected a whole number")
+}
+
+pub fn Value.count(v: Value, max: u64) -> u64 fails { orge.Error } {
+    let x = v.int()?
+    if x < 0 || x.to_u64() > max { fail orge.error("the number $x is out of range") }
+    x.to_u64()
+}
+
+pub fn Value.number(v: Value) -> f64 fails { orge.Error } {
+    if v is .Num(x) { return x }
+    if v is .Int(x) { return x.to_f64() }
+    if v is .Str(s) { return std.num.parse_f64(s) catch { _ => fail orge.error("expected a number, found `$s`") } }
+    fail orge.error("expected a number")
+}
+
+pub fn Value.boolean(v: Value) -> bool fails { orge.Error } {
+    if v is .Bool(x) { return x }
+    v.int()? != 0
+}
+
+pub fn Value.len(v: Value) -> u64 {
+    match v {
+        .List(x) => x.len()
+        .Ints(x) => x.len()
+        .Longs(x) => x.len()
+        .Floats(x) => x.len()
+        .Bytes(x) => x.len()
+        .Object(x) => x.len()
+        _ => 0
+    }
+}
+
+/// The members of a list.
+pub fn Value.items(v: Value) -> [Value] fails { orge.Error } {
+    if v is .List(x) { return x[..] }
+    fail orge.error("expected a list")
+}
+
+pub fn Value.floats(v: Value) -> Vec<f32> fails { orge.Error } {
+    match v {
+        .Floats(x) => x.clone()
+        .Ints(x) => [i.to_f32() for i in x]
+        .Longs(x) => [i.to_f32() for i in x]
+        .Bytes(x) => [i.to_f32() for i in x]
+        .List(x) => {
+            let out: Vec<f32> = Vec.with_capacity(x.len())
+            for i in 0..x.len() { out.push(x[i].number()?.to_f32()) }
+            out
+        }
+        _ => fail orge.error("expected a list of numbers")
+    }
+}
+
+pub fn Value.ints(v: Value) -> Vec<i64> fails { orge.Error } {
+    match v {
+        .Ints(x) => x.clone()
+        .Longs(x) => x.clone()
+        .Bytes(x) => [i.to_i64() for i in x]
+        .Floats(x) => {
+            let out: Vec<i64> = Vec.with_capacity(x.len())
+            for f in x {
+                if !(f.abs() < 9.0e15f32) || f.floor() != f { fail orge.error("expected whole numbers") }
+                out.push(f.to_i64())
+            }
+            out
+        }
+        .List(x) => {
+            let out: Vec<i64> = Vec.with_capacity(x.len())
+            for i in 0..x.len() { out.push(x[i].int()?) }
+            out
+        }
+        _ => fail orge.error("expected a list of whole numbers")
+    }
+}
+
+// ---- JSON ----
+
+priv struct Reader { data: Vec<u8>, at: u64 }
+
+priv fn Reader.bad(r: Reader, what: str) -> orge.Error { orge.error("$what at byte ${r.at}") }
+
+priv fn Reader.peek(r: Reader) -> u8 { if r.at < r.data.len() { r.data[r.at] } else { 0 } }
+
+priv fn Reader.skip(mut r: Reader) {
+    while r.at < r.data.len() && (r.data[r.at] == ' ' || r.data[r.at] == '\n' || r.data[r.at] == '\r' || r.data[r.at] == '\t') { r.at += 1 }
+}
+
+/// Parses a JSON document.
+pub fn parse_json(move data: Vec<u8>) -> Value fails { orge.Error } {
+    let r = Reader { data, at: 0 }
+    let v = r.json(0)?
+    r.skip()
+    if r.at != r.data.len() { fail r.bad("unexpected text after the document") }
+    v
+}
+
+priv fn Reader.word(mut r: Reader, w: str) -> bool {
+    if r.data.len() - r.at < w.len() { return false }
+    for i in 0..w.len() { if r.data[r.at + i] != w.byte(i) { return false } }
+    r.at += w.len()
+    true
+}
+
+priv fn Reader.json(mut r: Reader, depth: u64) -> Value fails { orge.Error } {
+    if depth > MAX_DEPTH { fail r.bad("too much nesting") }
+    r.skip()
+    let c = r.peek()
+    if c == '{' {
+        r.at += 1
+        let fields: Vec<Field> = []
+        r.skip()
+        if r.peek() == '}' {
+            r.at += 1
+            return .Object(fields)
+        }
+        loop {
+            r.skip()
+            let key = r.json_string()?
+            r.skip()
+            if r.peek() != ':' { fail r.bad("expected `:`") }
+            r.at += 1
+            let value = r.json(depth + 1)?
+            fields.push(Field { key, value })
+            r.skip()
+            let e = r.peek()
+            r.at += 1
+            if e == '}' { break }
+            if e != ',' { fail r.bad("expected `,` or `}`") }
+            continue()
+        }
+        return .Object(fields)
+    }
+    if c == '[' { return r.json_list(depth)? }
+    if c == '"' { return .Str(r.json_string()?) }
+    if r.word("null") { return .Null }
+    if r.word("true") { return .Bool(true) }
+    if r.word("false") { return .Bool(false) }
+    r.json_number()?
+}
+
+priv fn Reader.json_list(mut r: Reader, depth: u64) -> Value fails { orge.Error } {
+    r.at += 1
+    r.skip()
+    if r.peek() == ']' {
+        r.at += 1
+        return .List([])
+    }
+    // Numbers go to a compact list for as long as nothing else shows up.
+    let ints: Vec<i64> = []
+    let floats: Vec<f32> = []
+    let list: Vec<Value> = []
+    loop {
+        let v = r.json(depth + 1)?
+        if list.len() == 0 && v is .Int(x) && floats.len() == 0 { ints.push(x) }
+        else if list.len() == 0 && v is .Num(x) && ints.len() == 0 { floats.push(x.to_f32()) }
+        else {
+            for x in ints { list.push(.Int(x)) }
+            for x in floats { list.push(.Num(x.to_f64())) }
+            ints.clear()
+            floats.clear()
+            list.push(move v)
+        }
+        r.skip()
+        let e = r.peek()
+        r.at += 1
+        if e == ']' { break }
+        if e != ',' { fail r.bad("expected `,` or `]`") }
+        continue()
+    }
+    if ints.len() > 0 { return .Ints(ints) }
+    if floats.len() > 0 { return .Floats(floats) }
+    .List(list)
+}
+
+priv fn Reader.json_number(mut r: Reader) -> Value fails { orge.Error } {
+    if r.word("NaN") { return .Num(std.f64.NAN) }
+    if r.word("Infinity") { return .Num(std.f64.INFINITY) }
+    if r.word("-Infinity") { return .Num(std.f64.NEG_INFINITY) }
+    let from = r.at
+    let whole = true
+    while r.at < r.data.len() {
+        let c = r.data[r.at]
+        if c == '.' || c == 'e' || c == 'E' || c == '+' { whole = false } else if !(c >= '0' && c <= '9') && c != '-' { break }
+        r.at += 1
+    }
+    if r.at == from { fail r.bad("unexpected character") }
+    let bytes = r.data.view_range(from, r.at)
+    if whole {
+        let x: Option<i64> = try std.num.parse_i64_bytes(bytes)
+        if x is .Some(i) { return .Int(i) }
+    }
+    .Num(std.num.parse_f64_bytes(bytes) catch { _ => fail r.bad("not a number") })
+}
+
+priv fn Reader.hex4(mut r: Reader) -> u32 fails { orge.Error } {
+    let x: u32 = 0
+    for _i in 0..4 {
+        let c = r.peek()
+        r.at += 1
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { fail r.bad("bad unicode escape") }
+        x = x * 16 + d.to_u32()
+    }
+    x
+}
+
+priv fn Reader.json_string(mut r: Reader) -> str fails { orge.Error } {
+    if r.peek() != '"' { fail r.bad("expected a string") }
+    r.at += 1
+    let out: Vec<u8> = []
+    loop {
+        if r.at >= r.data.len() { fail r.bad("unfinished string") }
+        let c = r.data[r.at]
+        r.at += 1
+        if c == '"' { break }
+        if c != '\\' {
+            out.push(c)
+            continue()
+        }
+        let e = r.peek()
+        r.at += 1
+        if e == 'n' { out.push('\n') } else if e == 't' { out.push('\t') } else if e == 'r' { out.push('\r') }
+        else if e == 'b' { out.push(8) } else if e == 'f' { out.push(12) }
+        else if e == '"' || e == '\\' || e == '/' { out.push(e) }
+        else if e == 'u' {
+            let x = r.hex4()?
+            if x >= 0xd800 && x < 0xdc00 {
+                if !r.word("\\u") { fail r.bad("bad unicode escape") }
+                let y = r.hex4()?
+                if y < 0xdc00 || y > 0xdfff { fail r.bad("bad unicode escape") }
+                x = 0x10000 + ((x - 0xd800) << 10) + (y - 0xdc00)
+            } else if x >= 0xdc00 && x < 0xe000 { fail r.bad("bad unicode escape") }
+            let _ = out.push_scalar(x)
+        } else { fail r.bad("bad escape") }
+        continue()
+    }
+    (move out).into_str() catch { _ => fail r.bad("a string is not UTF-8") }
+}
+
+/// Writes a document as JSON.
+pub fn to_json(v: Value) -> str {
+    let out: str = ""
+    write_json(v, mut out)
+    out
+}
+
+priv fn write_string(s: str, mut out: str) {
+    out.push("\"")
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 32 && c != '"' && c != '\\' { continue }
+        out.push(s[from..i])
+        from = i + 1
+        if c == '"' { out.push("\\\"") } else if c == '\\' { out.push("\\\\") } else if c == '\n' { out.push("\\n") }
+        else if c == '\t' { out.push("\\t") } else if c == '\r' { out.push("\\r") } else {
+            out.push("\\u00")
+            out.push(if c >= 16 { "1" } else { "0" })
+            let d = (c & 15).to_u64()
+            out.push("0123456789abcdef"[d..d + 1])
+        }
+    }
+    out.push(s[from..s.len()])
+    out.push("\"")
+}
+
+/// Writes a number the way XGBoost does: shortest digits with an exponent, such as `5E-1`.
+pub fn write_float(x: f32, mut out: str) {
+    if x.is_nan() {
+        out.push("NaN")
+        return
+    }
+    if x.is_infinite() {
+        out.push(if x > 0.0f32 { "Infinity" } else { "-Infinity" })
+        return
+    }
+    if x == 0.0f32 {
+        out.push(if x.to_bits() == 0 { "0E0" } else { "-0E0" })
+        return
+    }
+    // Take the digits and the exponent out of the usual form.
+    let plain = "$x"
+    let digits: str = ""
+    let exp: i64 = 0
+    let point = false
+    let i: u64 = 0
+    while i < plain.len() {
+        let c = plain.byte(i)
+        if c >= '0' && c <= '9' {
+            if digits.len() > 0 || c != '0' { digits.push(plain[i..i + 1]) }
+            if point { exp -= 1 }
+        } else if c == '.' { point = true } else if c == 'e' || c == 'E' {
+            let from = if plain.byte(i + 1) == '+' { i + 2 } else { i + 1 }
+            exp += std.num.parse_i64(plain[from..plain.len()]) catch { _ => 0 }
+            break
+        }
+        i += 1
+    }
+    let used = digits.len()
+    while used > 1 && digits.byte(used - 1) == '0' { used -= 1 }
+    exp += digits.len().to_i64() - 1
+    if x < 0.0f32 { out.push("-") }
+    out.push(digits[0..1])
+    if used > 1 {
+        out.push(".")
+        out.push(digits[1..used])
+    }
+    out.push("E$exp")
+}
+
+priv fn write_ints(x: Vec<i64>, mut out: str) {
+    out.push("[")
+    for i in 0..x.len() {
+        if i > 0 { out.push(",") }
+        out.push("${x[i]}")
+    }
+    out.push("]")
+}
+
+priv fn write_json(v: Value, mut out: str) {
+    match v {
+        .Null => out.push("null")
+        .Bool(x) => out.push(if x { "true" } else { "false" })
+        .Int(x) => out.push("$x")
+        .Num(x) => write_float(x.to_f32(), mut out)
+        .Str(s) => write_string(s, mut out)
+        .List(x) => {
+            out.push("[")
+            for i in 0..x.len() {
+                if i > 0 { out.push(",") }
+                write_json(x[i], mut out)
+            }
+            out.push("]")
+        }
+        .Object(x) => {
+            out.push("{")
+            for i in 0..x.len() {
+                if i > 0 { out.push(",") }
+                write_string(x[i].key, mut out)
+                out.push(":")
+                write_json(x[i].value, mut out)
+            }
+            out.push("}")
+        }
+        .Ints(x) => write_ints(x, mut out)
+        .Longs(x) => write_ints(x, mut out)
+        .Bytes(x) => {
+            out.push("[")
+            for i in 0..x.len() {
+                if i > 0 { out.push(",") }
+                out.push("${x[i]}")
+            }
+            out.push("]")
+        }
+        .Floats(x) => {
+            out.push("[")
+            for i in 0..x.len() {
+                if i > 0 { out.push(",") }
+                write_float(x[i], mut out)
+            }
+            out.push("]")
+        }
+    }
+}
+
+// ---- UBJSON ----
+
+/// Parses a UBJSON document, in the dialect XGBoost writes: lengths and keys use 64-bit counts, numbers are big-endian.
+pub fn parse_ubjson(move data: Vec<u8>) -> Value fails { orge.Error } {
+    let r = Reader { data, at: 0 }
+    let v = r.ubj(0)?
+    if r.at != r.data.len() { fail r.bad("unexpected bytes after the document") }
+    v
+}
+
+priv fn Reader.byte(mut r: Reader) -> u8 fails { orge.Error } {
+    if r.at >= r.data.len() { fail r.bad("the document ends too early") }
+    r.at += 1
+    r.data[r.at - 1]
+}
+
+// A big-endian number of `n` bytes.
+priv fn Reader.big(mut r: Reader, n: u64) -> u64 fails { orge.Error } {
+    if r.data.len() - r.at < n { fail r.bad("the document ends too early") }
+    let x: u64 = 0
+    for i in 0..n { x = (x << 8) | r.data[r.at + i].to_u64() }
+    r.at += n
+    x
+}
+
+priv fn signed(x: u64, bytes: u64) -> i64 {
+    let shift = 64 - 8 * bytes
+    (x << shift).cast_signed() >> shift.to_i64()
+}
+
+priv fn Reader.ubj_len(mut r: Reader) -> u64 fails { orge.Error } {
+    let t = r.byte()?
+    let n = match t {
+        'L' => signed(r.big(8)?, 8)
+        'l' => signed(r.big(4)?, 4)
+        'I' => signed(r.big(2)?, 2)
+        'i' => signed(r.big(1)?, 1)
+        'U' => r.big(1)?.to_i64()
+        _ => fail r.bad("expected a length")
+    }
+    // Every element takes at least one byte, so a longer count is a lie.
+    if n < 0 || n.to_u64() > r.data.len() - r.at { fail r.bad("a length is out of range") }
+    n.to_u64()
+}
+
+priv fn Reader.ubj_string(mut r: Reader) -> str fails { orge.Error } {
+    let n = r.ubj_len()?
+    let s = r.data.to_str_range(r.at, r.at + n) catch { _ => fail r.bad("a string is not UTF-8") }
+    r.at += n
+    s
+}
+
+priv fn Reader.ubj(mut r: Reader, depth: u64) -> Value fails { orge.Error } {
+    if depth > MAX_DEPTH { fail r.bad("too much nesting") }
+    let t = r.byte()?
+    match t {
+        '{' => {
+            let fields: Vec<Field> = []
+            while r.peek() != '}' || r.at >= r.data.len() {
+                let key = r.ubj_string()?
+                let value = r.ubj(depth + 1)?
+                fields.push(Field { key, value })
+            }
+            r.at += 1
+            .Object(fields)
+        }
+        '[' => r.ubj_list(depth)?
+        'Z' => .Null
+        'T' => .Bool(true)
+        'F' => .Bool(false)
+        'd' => .Num(std.f32.from_bits(r.big(4)?.to_u32()).to_f64())
+        'D' => .Num(std.f64.from_bits(r.big(8)?))
+        'S' => .Str(r.ubj_string()?)
+        'i' => .Int(signed(r.big(1)?, 1))
+        'U' => .Int(r.big(1)?.to_i64())
+        'C' => .Int(r.big(1)?.to_i64())
+        'I' => .Int(signed(r.big(2)?, 2))
+        'l' => .Int(signed(r.big(4)?, 4))
+        'L' => .Int(signed(r.big(8)?, 8))
+        _ => fail r.bad("unknown type marker")
+    }
+}
+
+priv fn Reader.ubj_list(mut r: Reader, depth: u64) -> Value fails { orge.Error } {
+    if r.peek() == '$' {
+        r.at += 1
+        let t = r.byte()?
+        if r.byte()? != '#' { fail r.bad("expected a count") }
+        let n = r.ubj_len()?
+        let width: u64 = match t {
+            'U' | 'i' => 1
+            'I' => 2
+            'l' | 'd' => 4
+            'L' | 'D' => 8
+            _ => fail r.bad("unknown array type")
+        }
+        if n > (r.data.len() - r.at) / width { fail r.bad("an array is longer than the document") }
+        if t == 'U' {
+            let out = std.slice.to_vec(r.data.view_range(r.at, r.at + n))
+            r.at += n
+            return .Bytes(out)
+        }
+        if t == 'd' || t == 'D' {
+            let out: Vec<f32> = Vec.with_capacity(n)
+            for _i in 0..n { out.push(if t == 'd' { std.f32.from_bits(r.big(4)?.to_u32()) } else { std.f64.from_bits(r.big(8)?).to_f32() }) }
+            return .Floats(out)
+        }
+        let out: Vec<i64> = Vec.with_capacity(n)
+        for _i in 0..n { out.push(signed(r.big(width)?, width)) }
+        return if t == 'L' { .Longs(out) } else { .Ints(out) }
+    }
+    let out: Vec<Value> = []
+    if r.peek() == '#' {
+        r.at += 1
+        let n = r.ubj_len()?
+        for _i in 0..n { out.push(r.ubj(depth + 1)?) }
+        return .List(out)
+    }
+    while r.peek() != ']' || r.at >= r.data.len() { out.push(r.ubj(depth + 1)?) }
+    r.at += 1
+    .List(out)
+}
+
+/// Writes a document as UBJSON.
+pub fn to_ubjson(v: Value) -> Vec<u8> {
+    let out: Vec<u8> = []
+    write_ubj(v, mut out)
+    out
+}
+
+priv fn write_ubj_string(s: str, mut out: Vec<u8>) {
+    out.push('L')
+    out.push_u64_be(s.len())
+    out.push_str(s)
+}
+
+priv fn start_list(t: u8, n: u64, mut out: Vec<u8>) {
+    out.push('[')
+    if t != 0 {
+        out.push('$')
+        out.push(t)
+    }
+    out.push('#')
+    out.push('L')
+    out.push_u64_be(n)
+}
+
+priv fn write_longs(x: Vec<i64>, mut out: Vec<u8>) {
+    start_list('L', x.len(), mut out)
+    for i in x { out.push_u64_be(i.cast_unsigned()) }
+}
+
+priv fn write_ubj(v: Value, mut out: Vec<u8>) {
+    match v {
+        .Null => out.push('Z')
+        .Bool(x) => out.push(if x { 'T' } else { 'F' })
+        .Int(x) => if x > -128 && x < 127 {
+            out.push('i')
+            out.push((x.cast_unsigned() & 255).to_u8())
+        } else {
+            out.push('L')
+            out.push_u64_be(x.cast_unsigned())
+        }
+        .Num(x) => {
+            out.push('d')
+            out.push_u32_be(x.to_f32().to_bits())
+        }
+        .Str(s) => {
+            out.push('S')
+            write_ubj_string(s, mut out)
+        }
+        .List(x) => {
+            start_list(0, x.len(), mut out)
+            for i in 0..x.len() { write_ubj(x[i], mut out) }
+        }
+        .Object(x) => {
+            out.push('{')
+            for i in 0..x.len() {
+                write_ubj_string(x[i].key, mut out)
+                write_ubj(x[i].value, mut out)
+            }
+            out.push('}')
+        }
+        .Ints(x) => {
+            for i in x { if i > 2147483647 || i < -2147483648 { return write_longs(x, mut out) } }
+            start_list('l', x.len(), mut out)
+            for i in x { out.push_u32_be((i.cast_unsigned() & 0xffff_ffff).to_u32()) }
+        }
+        .Longs(x) => write_longs(x, mut out)
+        .Floats(x) => {
+            start_list('d', x.len(), mut out)
+            for f in x { out.push_u32_be(f.to_bits()) }
+        }
+        .Bytes(x) => {
+            start_list('U', x.len(), mut out)
+            for b in x { out.push(b) }
+        }
+    }
+}
+
+/// A list of whole numbers with one entry per element, as XGBoost expects for a few fields.
+pub fn plain_ints(x: Vec<i64>) -> Value { .List([.Int(i) for i in x]) }

@@ -1,0 +1,307 @@
+/// Leaf weights, split gains and the search for the best split in a histogram.
+/// Ported from XGBoost's CPU split evaluator so that equal sums give equal decisions.
+namespace orge.split
+
+/// A sum of gradients and hessians.
+@derive(Copy)
+pub struct Stat { g: f64, h: f64 }
+
+@inline(always)
+pub fn Stat.plus(a: Stat, b: Stat) -> Stat { Stat { g: a.g + b.g, h: a.h + b.h } }
+
+@inline(always)
+pub fn Stat.minus(a: Stat, b: Stat) -> Stat { Stat { g: a.g - b.g, h: a.h - b.h } }
+
+pub fn Stat.same(a: Stat, b: Stat) -> bool { a.g == b.g && a.h == b.h }
+
+/// The regularization that decides weights and gains.
+@derive(Copy)
+pub struct Reg {
+    lambda: f32
+    alpha: f32
+    max_delta_step: f32
+    min_child_weight: f32
+    max_cat_to_onehot: u64
+    max_cat_threshold: u64
+    /// Whether any monotone constraint is set.
+    monotone: bool
+}
+
+pub fn Reg.of(p: orge.param.Params) -> Reg {
+    let mono = false
+    for c in p.monotone_constraints { if c != 0 { mono = true } }
+    Reg {
+        lambda: p.lambda, alpha: p.alpha, max_delta_step: p.max_delta_step, min_child_weight: p.min_child_weight,
+        max_cat_to_onehot: p.max_cat_to_onehot, max_cat_threshold: p.max_cat_threshold, monotone: mono,
+    }
+}
+
+priv fn soften(g: f64, alpha: f32) -> f64 {
+    let a = alpha.to_f64()
+    if g > a { g - a } else if g < -a { g + a } else { 0.0 }
+}
+
+/// The best weight for the given sums, before bounds.
+pub fn Reg.weight64(p: Reg, s: Stat) -> f64 {
+    if s.h <= 0.0 { return 0.0 }
+    let w = -soften(s.g, p.alpha) / (s.h + p.lambda.to_f64())
+    let m = p.max_delta_step.to_f64()
+    if m != 0.0 && (w > m || w < -m) { return if w > 0.0 { m } else { -m } }
+    w
+}
+
+pub fn Reg.weight(p: Reg, s: Stat) -> f32 { p.weight64(s).to_f32() }
+
+/// The gain of a leaf at its best weight.
+@inline
+pub fn Reg.gain(p: Reg, s: Stat) -> f64 {
+    if s.h <= 0.0 { return 0.0 }
+    if p.max_delta_step == 0.0f32 {
+        let g = if p.alpha == 0.0f32 { s.g } else { soften(s.g, p.alpha) }
+        return g * g / (s.h + p.lambda.to_f64())
+    }
+    let w = p.weight64(s)
+    -(2.0 * s.g * w + (s.h + p.lambda.to_f64()) * (w * w) + 2.0 * p.alpha.to_f64() * w.abs())
+}
+
+/// The gain of a leaf that has weight `w`.
+pub fn Reg.gain_at(p: Reg, s: Stat, w: f32) -> f64 {
+    -(2.0 * s.g * w.to_f64() + (s.h + p.lambda.to_f64()) * (w * w).to_f64() + 2.0 * p.alpha.to_f64() * w.abs().to_f64())
+}
+
+/// The range that monotone constraints leave for a node's weight.
+@derive(Copy)
+pub struct Bounds { lower: f32 = std.f32.MIN, upper: f32 = std.f32.MAX }
+
+@inline
+pub fn Bounds.clip(b: Bounds, w: f32) -> f32 { if w < b.lower { b.lower } else if w > b.upper { b.upper } else { w } }
+
+/// The bounds of both children of a split on a feature with constraint `c`.
+pub fn Bounds.children(b: Bounds, c: i32, wl: f32, wr: f32) -> (Bounds, Bounds) {
+    let (l, r) = (b, b)
+    let mid = wl + 0.5f32 * (wr - wl)
+    if c < 0 {
+        l.lower = mid
+        r.upper = mid
+    } else if c > 0 {
+        l.upper = mid
+        r.lower = mid
+    }
+    (l, r)
+}
+
+pub fn Reg.bounded_weight(p: Reg, b: Bounds, s: Stat) -> f32 { if p.monotone { b.clip(p.weight(s)) } else { p.weight(s) } }
+
+pub fn Reg.node_gain(p: Reg, b: Bounds, s: Stat) -> f64 {
+    if p.monotone { p.gain_at(s, p.bounded_weight(b, s)) } else { p.gain(s) }
+}
+
+/// Weights of both children. If they break the order that constraint `c` asks for, both get the pooled weight.
+pub fn Reg.child_weights(p: Reg, b: Bounds, c: i32, l: Stat, r: Stat) -> (f32, f32) {
+    let wl = p.bounded_weight(b, l)
+    let wr = p.bounded_weight(b, r)
+    if !p.monotone || c == 0 || (c > 0 && wl <= wr) || (c < 0 && wl >= wr) { return (wl, wr) }
+    let pooled = Reg { lambda: 2.0f32 * p.lambda, alpha: 2.0f32 * p.alpha, ..p }
+    let w = b.clip(pooled.weight(l.plus(r)))
+    (w, w)
+}
+
+@inline
+pub fn Reg.valid(p: Reg, l: Stat, r: Stat) -> bool {
+    let m = p.min_child_weight.to_f64()
+    l.h > 0.0 && r.h > 0.0 && l.h >= m && r.h >= m
+}
+
+/// The summed gain of two children; minus infinity when the split is not allowed.
+pub fn Reg.split_gain(p: Reg, b: Bounds, c: i32, l: Stat, r: Stat) -> f64 {
+    if !p.valid(l, r) { return std.f64.NEG_INFINITY }
+    if !p.monotone { return p.gain(l) + p.gain(r) }
+    let wl = p.bounded_weight(b, l)
+    let wr = p.bounded_weight(b, r)
+    let ordered = c == 0 || (c > 0 && wl <= wr) || (c < 0 && wl >= wr)
+    if !ordered || wl == wr { return std.f64.NEG_INFINITY }
+    p.gain_at(l, wl) + p.gain_at(r, wr)
+}
+
+/// How a candidate's categories are chosen.
+@derive(Copy, Eq)
+pub enum Kind { Numeric, OneHot, SortedForward, SortedBackward }
+
+/// The best split found so far for one node.
+@derive(Copy)
+pub struct Candidate {
+    gain: f32 = 0.0
+    feature: u32 = 0
+    kind: Kind = .Numeric
+    default_left: bool = false
+    cond: f32 = 0.0
+    /// Numeric: how many bins go left. One-hot: the category. Sorted: how many sorted categories go right.
+    at: u32 = 0
+    left: Stat = Stat { g: 0.0, h: 0.0 }
+    right: Stat = Stat { g: 0.0, h: 0.0 }
+}
+
+/// XGBoost's rule for a better split: a tie goes to the feature with the lower index, then to the one found first.
+@inline
+pub fn Candidate.beaten_by(c: Candidate, gain: f32, feature: u32) -> bool {
+    if gain.is_infinite() || gain.is_nan() { return false }
+    if c.feature <= feature { gain > c.gain } else { gain >= c.gain }
+}
+
+pub fn Candidate.offer(mut c: Candidate, o: Candidate) {
+    if c.beaten_by(o.gain, o.feature) { c = o }
+}
+
+/// The node whose split is searched.
+@derive(Copy)
+pub struct Search { sum: Stat, gain: f64, bounds: Bounds, reg: Reg }
+
+@inline(always)
+priv fn bin(h: [f64], i: u64) -> Stat { Stat { g: h[2 * i], h: h[2 * i + 1] } }
+
+/// Tries every threshold of a numeric feature. `h` holds the feature's `cuts.len()` bins.
+/// `constraint` is its monotone constraint, and `missing` says whether some rows may lack the feature.
+pub fn Search.numeric(s: Search, h: [f64], cuts: [f32], feature: u32, constraint: i32, missing: bool, mut best: Candidate) {
+    let plain = !s.reg.monotone && s.reg.alpha == 0.0f32 && s.reg.max_delta_step == 0.0f32
+    let sum = if plain { s.forward_plain(h, cuts, feature, mut best) } else { s.forward(h, cuts, feature, constraint, mut best) }
+    if missing && !sum.same(s.sum) { s.backward(h, cuts, feature, constraint, mut best) }
+}
+
+@overflow(wrap)
+priv fn Search.forward_plain(s: Search, h: [f64], cuts: [f32], feature: u32, mut best: Candidate) -> Stat {
+    let n = cuts.len()
+    let lambda = s.reg.lambda.to_f64()
+    let m = s.reg.min_child_weight.to_f64()
+    let total = std.simd.f64x2.from_array([s.sum.g, s.sum.h])
+    let left = std.simd.f64x2.splat(0.0)
+    let at: u64 = 0xffff_ffff_ffff_ffff
+    let top = best.gain
+    let strict = best.feature <= feature
+    let bl = left
+    for i in 0..n {
+        let b = std.simd.f64x2.load_slice(h, 2 * i)
+        let (bg, bh) = (std.simd.f64x2.lane(b, 0), std.simd.f64x2.lane(b, 1))
+        if i != 0 && bg == 0.0 && bh == 0.0 { continue }
+        left = std.simd.f64x2.add(left, b)
+        let right = std.simd.f64x2.sub(total, left)
+        let lh = std.simd.f64x2.lane(left, 1)
+        let rh = std.simd.f64x2.lane(right, 1)
+        if !(lh > 0.0 && rh > 0.0 && lh >= m && rh >= m) { continue }
+        let g = std.simd.f64x2.from_array([std.simd.f64x2.lane(left, 0), std.simd.f64x2.lane(right, 0)])
+        let d = std.simd.f64x2.from_array([lh + lambda, rh + lambda])
+        let q = std.simd.f64x2.div(std.simd.f64x2.mul(g, g), d)
+        let gain = (std.simd.f64x2.lane(q, 0) + std.simd.f64x2.lane(q, 1) - s.gain).to_f32()
+        if gain > top || (!strict && at == 0xffff_ffff_ffff_ffff && gain == top) {
+            if gain.is_infinite() { continue }
+            top = gain
+            at = i
+            bl = left
+        }
+    }
+    if at != 0xffff_ffff_ffff_ffff {
+        let l = Stat { g: std.simd.f64x2.lane(bl, 0), h: std.simd.f64x2.lane(bl, 1) }
+        best = Candidate { gain: top, feature, kind: .Numeric, default_left: false, cond: cuts[at], at: at.to_u32() + 1, left: l, right: s.sum.minus(l) }
+    }
+    Stat { g: std.simd.f64x2.lane(left, 0), h: std.simd.f64x2.lane(left, 1) }
+}
+
+priv fn Search.forward(s: Search, h: [f64], cuts: [f32], feature: u32, constraint: i32, mut best: Candidate) -> Stat {
+    let l = Stat { g: 0.0, h: 0.0 }
+    for i in 0..cuts.len() {
+        let b = bin(h, i)
+        if i != 0 && b.g == 0.0 && b.h == 0.0 { continue }
+        l = l.plus(b)
+        let r = s.sum.minus(l)
+        let gain = (s.reg.split_gain(s.bounds, constraint, l, r) - s.gain).to_f32()
+        if best.beaten_by(gain, feature) {
+            best = Candidate { gain, feature, kind: .Numeric, default_left: false, cond: cuts[i], at: i.to_u32() + 1, left: l, right: r }
+        }
+    }
+    l
+}
+
+priv fn Search.backward(s: Search, h: [f64], cuts: [f32], feature: u32, constraint: i32, mut best: Candidate) {
+    let n = cuts.len()
+    let r = Stat { g: 0.0, h: 0.0 }
+    for k in 0..n {
+        let i = n - 1 - k
+        let b = bin(h, i)
+        if k != 0 && b.g == 0.0 && b.h == 0.0 { continue }
+        r = r.plus(b)
+        let l = s.sum.minus(r)
+        let gain = (s.reg.split_gain(s.bounds, constraint, l, r) - s.gain).to_f32()
+        if best.beaten_by(gain, feature) {
+            let cond = if i == 0 { std.f32.NEG_INFINITY } else { cuts[i - 1] }
+            best = Candidate { gain, feature, kind: .Numeric, default_left: true, cond, at: i.to_u32(), left: l, right: r }
+        }
+    }
+}
+
+/// Tries the splits of a categorical feature with `n` categories.
+pub fn Search.categorical(s: Search, h: [f64], n: u64, feature: u32, constraint: i32, mut best: Candidate) {
+    if n < s.reg.max_cat_to_onehot { s.one_hot(h, n, feature, constraint, mut best) } else {
+        let order = sort_categories(h, n)
+        s.sorted(h, order, feature, constraint, true, mut best)
+        s.sorted(h, order, feature, constraint, false, mut best)
+    }
+}
+
+priv fn Search.one_hot(s: Search, h: [f64], n: u64, feature: u32, constraint: i32, mut best: Candidate) {
+    let all = Stat { g: 0.0, h: 0.0 }
+    for i in 0..n { all = all.plus(bin(h, i)) }
+    let missing = s.sum.minus(all)
+    for i in 0..n {
+        for default_left in [true, false] {
+            let r = if default_left { bin(h, i) } else { bin(h, i).plus(missing) }
+            let l = s.sum.minus(r)
+            let gain = (s.reg.split_gain(s.bounds, constraint, l, r) - s.gain).to_f32()
+            if best.beaten_by(gain, feature) {
+                best = Candidate { gain, feature, kind: .OneHot, default_left, cond: i.to_f32(), at: i.to_u32(), left: l, right: r }
+            }
+        }
+    }
+}
+
+/// Categories ordered by their unregularized weight.
+pub fn sort_categories(h: [f64], n: u64) -> Vec<u32> {
+    let score: Vec<f32> = [if h[2 * i + 1] <= 0.0 { 0.0f32 } else { (-h[2 * i] / h[2 * i + 1]).to_f32() } for i in 0..n]
+    let order: Vec<u32> = [i.to_u32() for i in 0..n]
+    order.sort_by { a, b =>
+        let (x, y) = (score[a.to_u64()], score[b.to_u64()])
+        if x < y { .Less } else if x > y { .Greater } else { .Equal }
+    }
+    order
+}
+
+priv fn Search.sorted(s: Search, h: [f64], order: Vec<u32>, feature: u32, constraint: i32, forward: bool, mut best: Candidate) {
+    let n = order.len()
+    // The last position would leave one side empty.
+    let widest = if n < s.reg.max_cat_threshold { n } else { s.reg.max_cat_threshold }
+    let steps = if widest == 0 { 0u64 } else { widest - 1 }
+    let acc = Stat { g: 0.0, h: 0.0 }
+    for k in 0..steps {
+        let pos = if forward { k } else { n - 1 - k }
+        acc = acc.plus(bin(h, order[pos].to_u64()))
+        let other = s.sum.minus(acc)
+        let (l, r) = if forward { (other, acc) } else { (acc, other) }
+        let gain = (s.reg.split_gain(s.bounds, constraint, l, r) - s.gain).to_f32()
+        if best.beaten_by(gain, feature) {
+            let right = if forward { pos + 1 } else { pos }
+            best = Candidate { gain, feature, kind: if forward { .SortedForward } else { .SortedBackward }, default_left: forward, cond: std.f32.NAN, at: right.to_u32(), left: l, right: r }
+        }
+    }
+}
+
+/// The categories that go right for a categorical candidate, as a bit set. `order` has all `n` of them in the order of the search; a one-hot split needs none.
+pub fn Candidate.categories(c: Candidate, n: u64, order: Vec<u32>) -> Vec<u32> {
+    // XGBoost sizes the set of a one-hot split for one more category than there are bins.
+    let size = if c.kind == .OneHot { n + 1 } else { n }
+    let words = Vec.filled<u32>((size + 31) / 32, 0u32)
+    if c.kind == .OneHot { orge.tree.set_category(mut words, c.at) } else { for i in 0..c.at.to_u64() { orge.tree.set_category(mut words, order[i]) } }
+    words
+}
+
+/// Drops a gain that is only rounding noise.
+pub fn threshold_gain(gain: f32, parent: f64) -> f32 {
+    if gain < 0.0f32 || gain.to_f64() > std.f64.EPSILON * parent.abs() { gain } else { 0.0 }
+}

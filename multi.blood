@@ -1,0 +1,286 @@
+/// Vector-leaf trees: one tree predicts all outputs, and a split must suit them together.
+namespace orge.multi
+
+// The gain of one target. Targets that break a monotone constraint get the pooled weight on both sides.
+priv fn target_gain(reg: orge.split.Reg, b: orge.split.Bounds, c: i32, l: orge.split.Stat, r: orge.split.Stat) -> f64 {
+    if !reg.monotone { return reg.gain(l) + reg.gain(r) }
+    let (wl, wr) = reg.child_weights(b, c, l, r)
+    reg.gain_at(l, wl) + reg.gain_at(r, wr)
+}
+
+priv fn split_gain(reg: orge.split.Reg, bounds: Vec<orge.split.Bounds>, c: i32, l: Vec<orge.split.Stat>, r: Vec<orge.split.Stat>) -> f64 {
+    let (lh, rh, gain) = (0.0f64, 0.0f64, 0.0f64)
+    for t in 0..l.len() {
+        lh += l[t].h
+        rh += r[t].h
+        gain += target_gain(reg, bounds[t], c, l[t], r[t])
+    }
+    let k = l.len().to_f64()
+    let m = reg.min_child_weight.to_f64()
+    if !(lh / k > 0.0 && rh / k > 0.0 && lh / k >= m && rh / k >= m) { return std.f64.NEG_INFINITY }
+    gain
+}
+
+// The state of a node, with one sum, bound and weight per target. `left` and `right` are the sums of both children of the best split.
+priv struct Many {
+    sums: Vec<orge.split.Stat>
+    bounds: Vec<orge.split.Bounds>
+    gain: f64 = 0.0
+    weights: Vec<f32>
+    split: orge.split.Candidate = orge.split.Candidate {}
+    left: Vec<orge.split.Stat> = []
+    right: Vec<orge.split.Stat> = []
+}
+
+priv fn Many.new(move sums: Vec<orge.split.Stat>, move bounds: Vec<orge.split.Bounds>, move weights: Vec<f32>, reg: orge.split.Reg) -> Many {
+    let gain: f64 = 0.0
+    for t in 0..sums.len() { gain += reg.node_gain(bounds[t], sums[t]) }
+    Many { sums, bounds, gain, weights }
+}
+
+impl orge.grow.NodeState for Many {
+    fn root(sums: Vec<orge.split.Stat>, reg: orge.split.Reg) -> Many {
+        Many.new(sums.clone(), Vec.filled<orge.split.Bounds>(sums.len(), orge.split.Bounds {}), [reg.weight(x) for x in sums], reg)
+    }
+
+    fn search(mut s: Many, rules: orge.grow.Rules, c: orge.grow.Column) {
+        let f = c.feature.to_u64()
+        let n = c.cuts.len()
+        let x = Search { reg: rules.reg, constraint: rules.constraint(f), c }
+        if !rules.is_cat[f] { x.numeric(mut s) } else if n < rules.reg.max_cat_to_onehot { x.one_hot(n, mut s) } else {
+            let order = sort_categories(s.sums, c)
+            x.sorted(order, true, mut s)
+            x.sorted(order, false, mut s)
+        }
+    }
+
+    fn offer(mut s: Many, move o: Many) {
+        if !s.split.beaten_by(o.split.gain, o.split.feature) { return }
+        s.split = o.split
+        s.left = move o.left
+        s.right = move o.right
+    }
+
+    fn best(s: Many) -> orge.split.Candidate { orge.split.Candidate { gain: orge.split.threshold_gain(s.split.gain, s.sums.len().to_f64() * s.gain), ..s.split } }
+
+    fn order(s: Many, c: orge.grow.Column) -> Vec<u32> { sort_categories(s.sums, c) }
+
+    fn children(mut s: Many, rules: orge.grow.Rules) -> (Many, Many) {
+        let c = rules.constraint(s.split.feature.to_u64())
+        let (lower, upper) = (s.bounds.clone(), s.bounds.clone())
+        let (on_left, on_right): (Vec<f32>, Vec<f32>) = ([], [])
+        for t in 0..s.sums.len() {
+            let (wl, wr) = rules.reg.child_weights(s.bounds[t], c, s.left[t], s.right[t])
+            on_left.push(wl)
+            on_right.push(wr)
+            if rules.reg.monotone {
+                let (bl, br) = s.bounds[t].children(c, wl, wr)
+                lower[t] = bl
+                upper[t] = br
+            }
+            // An inner node shows its own weight, not the pooled one that it got as a child.
+            s.weights[t] = rules.reg.bounded_weight(s.bounds[t], s.sums[t])
+        }
+        (Many.new(std.mem.take(mut s.left), move lower, move on_left, rules.reg), Many.new(std.mem.take(mut s.right), move upper, move on_right, rules.reg))
+    }
+
+    fn hessian(s: Many) -> f64 {
+        let h: f64 = 0.0
+        for x in s.sums { h += x.h }
+        h
+    }
+
+    fn write(s: Many, node: u64, mut weights: Vec<f32>) { for t in 0..s.weights.len() { weights[node * s.weights.len() + t] = s.weights[t] } }
+}
+
+/// Grows one tree with `k` values per leaf from the gradient pairs of all targets, one target after the other. Leaf values are weights times `rate`,
+/// or come from `full` if there are fewer targets than outputs (see [[set_leaves]]).
+pub fn grow(mut g: orge.grow.Grower, b: orge.bins.Bins, file: [u8], meta: orge.data.Meta, gpair: [f32], full: Option<Vec<f32>>, k: u64, p: orge.param.Params, rate: f32, mut columns: orge.sample.Columns, mut rng: orge.num.Mt19937) -> orge.grow.Grown needs { std.tasks.Tasks } {
+    // Always all columns in large parts; anything else would add up the sums in another order.
+    let x = orge.grow.Input { b, file, meta, gpair, p, features: [f.to_u32() for f in 0..b.cols], part: orge.grow.MIN_PART }
+    let grown = g.grow<Many>(x, k, mut columns, mut rng)
+    set_leaves(mut grown, full, orge.split.Reg.of(p), rate)
+    grown
+}
+
+// The search on one feature.
+priv struct Search { reg: orge.split.Reg, constraint: i32, c: view orge.grow.Column }
+
+@inline
+priv fn Search.bin(s: Search, t: u64, i: u64) -> orge.split.Stat {
+    let p = s.c.at + t * s.c.apart + 2 * i
+    orge.split.Stat { g: s.c.hist[p], h: s.c.hist[p + 1] }
+}
+
+// Notes the split in `n` if it is better.
+priv fn Search.offer(s: Search, kind: orge.split.Kind, default_left: bool, cond: f32, at: u64, left: Vec<orge.split.Stat>, right: Vec<orge.split.Stat>, mut n: Many) {
+    let gain = (split_gain(s.reg, n.bounds, s.constraint, left, right) - n.gain).to_f32()
+    if !n.split.beaten_by(gain, s.c.feature) { return }
+    n.split = orge.split.Candidate { gain, feature: s.c.feature, kind, default_left, cond, at: at.to_u32() }
+    n.left.clear()
+    n.right.clear()
+    n.left.append_copy(left)
+    n.right.append_copy(right)
+}
+
+priv fn Search.numeric(s: Search, mut node: Many) {
+    let cuts = s.c.cuts
+    let k = node.sums.len()
+    let n = cuts.len()
+    let zero = orge.split.Stat { g: 0.0, h: 0.0 }
+    let l = Vec.filled<orge.split.Stat>(k, zero)
+    let r = Vec.filled<orge.split.Stat>(k, zero)
+    for i in 0..n {
+        for t in 0..k {
+            l[t] = l[t].plus(s.bin(t, i))
+            r[t] = node.sums[t].minus(l[t])
+        }
+        s.offer(.Numeric, false, cuts[i], i + 1, l, r, mut node)
+    }
+    let differ = false
+    for t in 0..k { if !l[t].same(node.sums[t]) { differ = true } }
+    if !s.c.missing || !differ { return }
+    for t in 0..k { r[t] = zero }
+    for j in 0..n {
+        let i = n - 1 - j
+        for t in 0..k {
+            r[t] = r[t].plus(s.bin(t, i))
+            l[t] = node.sums[t].minus(r[t])
+        }
+        s.offer(.Numeric, true, if i == 0 { std.f32.NEG_INFINITY } else { cuts[i - 1] }, i, l, r, mut node)
+    }
+}
+
+priv fn Search.one_hot(s: Search, n: u64, mut node: Many) {
+    let k = node.sums.len()
+    let zero = orge.split.Stat { g: 0.0, h: 0.0 }
+    let missing = Vec.filled<orge.split.Stat>(k, zero)
+    let l = missing.clone()
+    let r = missing.clone()
+    for t in 0..k {
+        let all = zero
+        for i in 0..n { all = all.plus(s.bin(t, i)) }
+        missing[t] = node.sums[t].minus(all)
+    }
+    for i in 0..n {
+        for default_left in [true, false] {
+            for t in 0..k {
+                r[t] = if default_left { s.bin(t, i) } else { s.bin(t, i).plus(missing[t]) }
+                l[t] = node.sums[t].minus(r[t])
+            }
+            s.offer(.OneHot, default_left, i.to_f32(), i, l, r, mut node)
+        }
+    }
+}
+
+priv fn Search.sorted(s: Search, order: Vec<u32>, forward: bool, mut node: Many) {
+    let k = node.sums.len()
+    let n = order.len()
+    let widest = if n < s.reg.max_cat_threshold { n } else { s.reg.max_cat_threshold }
+    let steps = if widest == 0 { 0u64 } else { widest - 1 }
+    let acc = Vec.filled<orge.split.Stat>(k, orge.split.Stat { g: 0.0, h: 0.0 })
+    let other = acc.clone()
+    for j in 0..steps {
+        let pos = if forward { j } else { n - 1 - j }
+        for t in 0..k {
+            acc[t] = acc[t].plus(s.bin(t, order[pos].to_u64()))
+            other[t] = node.sums[t].minus(acc[t])
+        }
+        if forward { s.offer(.SortedForward, true, std.f32.NAN, pos + 1, other, acc, mut node) } else { s.offer(.SortedBackward, false, std.f32.NAN, pos, acc, other, mut node) }
+    }
+}
+
+priv fn raw_weight(s: orge.split.Stat) -> f32 { if s.h <= 0.0 { 0.0f32 } else { (-s.g / s.h).to_f32() } }
+
+// Categories ordered by how far their weights point in the direction of the node's own weights.
+priv fn sort_categories(sums: Vec<orge.split.Stat>, c: orge.grow.Column) -> Vec<u32> {
+    let n = c.cuts.len()
+    let own: Vec<f32> = [raw_weight(x) for x in sums]
+    let score = Vec.filled<f64>(n, 0.0)
+    for i in 0..n { for t in 0..own.len() {
+        let p = c.at + t * c.apart + 2 * i
+        score[i] += (own[t] * raw_weight(orge.split.Stat { g: c.hist[p], h: c.hist[p + 1] })).to_f64()
+    } }
+    let order: Vec<u32> = [i.to_u32() for i in 0..n]
+    order.sort_by { a, b =>
+        let (x, y) = (score[a.to_u64()], score[b.to_u64()])
+        if x < y { .Less } else if x > y { .Greater } else { .Equal }
+    }
+    order
+}
+
+// Sets the leaf values of a new tree from its weights or, if it was grown on fewer targets than it has outputs, from `full`,
+// the gradient pairs of all outputs.
+priv fn set_leaves(mut g: orge.grow.Grown, full: Option<Vec<f32>>, reg: orge.split.Reg, rate: f32) {
+    let k = g.tree.targets
+    // What XGBoost's files have where a node has no threshold.
+    let unset = std.f32.from_bits(1)
+    for n in 0..g.tree.nodes() { if g.tree.is_leaf(n) || g.tree.is_cat[n] { g.tree.cond[n] = unset } }
+    for l in g.leaves {
+        if full is .Some(grads) {
+            let sums = Vec.filled<orge.split.Stat>(k, orge.split.Stat { g: 0.0, h: 0.0 })
+            for s in l.segments { for r in s.rows[0..s.len] { for t in 0..k {
+                let at = 2 * (r.to_u64() * k + t)
+                sums[t] = sums[t].plus(orge.split.Stat { g: grads[at].to_f64(), h: grads[at + 1].to_f64() })
+            } } }
+            for t in 0..k { g.tree.leaf_values[l.node * k + t] = reg.weight(sums[t]) * rate }
+        } else { for t in 0..k { g.tree.leaf_values[l.node * k + t] = g.tree.weight[l.node * k + t] * rate } }
+    }
+}
+
+// ---- Random projection ----
+
+/// Reduces the gradients of `targets` outputs to `kept` random orthogonal combinations of them.
+pub fn project(gpair: Vec<f32>, targets: u64, kept: u64, mut rng: orge.num.Mt19937) -> Vec<f32> needs { std.tasks.Tasks } {
+    let own = orge.num.Mt19937.new(rng.next())
+    // Normal numbers come in pairs from the polar method.
+    let spare: Option<f64> = .None
+    let q: Vec<Vec<f64>> = []
+    for j in 0..kept {
+        let col: Vec<f64> = []
+        for _t in 0..targets {
+            if std.mem.replace(mut spare, .None) is .Some(x) {
+                col.push(x)
+                continue
+            }
+            loop {
+                let x = 2.0 * own.unit_f64() - 1.0
+                let y = 2.0 * own.unit_f64() - 1.0
+                let r = x * x + y * y
+                if r > 1.0 || r == 0.0 { continue() }
+                let m = std.f64.sqrt(-2.0 * std.f64.ln(r) / r)
+                spare = .Some(x * m)
+                col.push(y * m)
+                break
+            }
+        }
+        for _pass in 0..2 { for prev in 0..j {
+            let dot: f64 = 0.0
+            for t in 0..targets { dot += q[prev][t] * col[t] }
+            for t in 0..targets { col[t] -= dot * q[prev][t] }
+        } }
+        let norm: f64 = 0.0
+        for x in col { norm += x * x }
+        norm = std.f64.sqrt(norm)
+        for t in 0..targets { col[t] /= norm }
+        q.push(col)
+    }
+    let rows = gpair.len() / (2 * targets)
+    let out = Vec.filled<f32>(2 * rows * kept, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut out, 2 * kept * 4096) { c, mut part =>
+        for i in 0..part.len() / (2 * kept) {
+            let from = (c * 4096 + i) * targets
+            for j in 0..kept {
+                let (g, h) = (0.0f64, 0.0f64)
+                for t in 0..targets {
+                    let w = q[j][t]
+                    g += w * gpair[2 * (from + t)].to_f64()
+                    h += w * w * gpair[2 * (from + t) + 1].to_f64()
+                }
+                part[2 * (i * kept + j)] = g.to_f32()
+                part[2 * (i * kept + j) + 1] = h.to_f32()
+            }
+        }
+    }
+    out
+}

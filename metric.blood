@@ -1,0 +1,470 @@
+/// Evaluation metrics, with XGBoost's names, formulas and numeric types.
+namespace orge.metric
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Rmse, Rmsle, Mae, Mape, Mphe, LogLoss, Error, MError, MLogLoss, Auc, AucPr, Poisson, GammaDeviance, GammaNLogLik, Tweedie, Normal
+    Quantile, Expectile, Aft, Interval, Cox, Ams, Pre, Map, Ndcg
+}
+
+/// One metric with its settings. Build it with [[Metric.parse]].
+pub struct Metric {
+    kind: Kind
+    /// The name as it is printed, such as `ndcg@5-` or `error@0.7`.
+    name: str
+    // Threshold, ratio or power, depending on the metric.
+    priv param: f64
+    priv top: u64
+    priv minus: bool
+    priv exp_gain: bool
+    priv slope: f32
+    priv alphas: Vec<f32>
+    priv dist: orge.param.Survival
+    priv sigma: f64
+}
+
+const NO_TOP: u64 = 0xffff_ffff
+
+/// Reads a metric name such as `auc`, `ndcg@5` or `tweedie-nloglik@1.5`. Settings that belong to the objective come from `p`.
+pub fn Metric.parse(text: str, p: orge.param.Params) -> Metric fails { orge.Error } {
+    let (base, arg, has) = ("", "", false)
+    let at = text.find("@") ?? text.len()
+    if at < text.len() {
+        base = text[0..at].clone()
+        arg = text[at + 1..text.len()].clone()
+        has = true
+    } else if text.ends_with("-") {
+        base = text[0..text.len() - 1].clone()
+        arg = "-"
+        has = true
+    } else { base = text.clone() }
+    let kind: Kind = match base {
+        "rmse" => .Rmse
+        "rmsle" => .Rmsle
+        "mae" => .Mae
+        "mape" => .Mape
+        "mphe" => .Mphe
+        "logloss" => .LogLoss
+        "error" => .Error
+        "merror" => .MError
+        "mlogloss" => .MLogLoss
+        "auc" => .Auc
+        "aucpr" => .AucPr
+        "poisson-nloglik" => .Poisson
+        "gamma-deviance" => .GammaDeviance
+        "gamma-nloglik" => .GammaNLogLik
+        "tweedie-nloglik" => .Tweedie
+        "normal-nloglik" => .Normal
+        "quantile" => .Quantile
+        "expectile" => .Expectile
+        "aft-nloglik" => .Aft
+        "interval-regression-accuracy" => .Interval
+        "cox-nloglik" => .Cox
+        "ams" => .Ams
+        "pre" => .Pre
+        "map" => .Map
+        "ndcg" => .Ndcg
+        _ => fail orge.error("unknown metric `$text`")
+    }
+    let alphas: Vec<f32> = if kind == .Quantile { p.quantile_alpha.clone() } else if kind == .Expectile { p.expectile_alpha.clone() } else { [] }
+    let m = Metric {
+        kind, name: base.clone(), param: 0.5, top: NO_TOP, minus: false, exp_gain: p.ndcg_exp_gain, slope: p.huber_slope, alphas,
+        dist: p.aft_loss_distribution, sigma: p.aft_loss_distribution_scale.to_f64(),
+    }
+    match kind {
+        .Error | .Tweedie | .Ams => {
+            if !has {
+                if kind == .Error { return m }
+                fail orge.error("metric `$text` needs a value: `$text@value`")
+            }
+            let v = std.num.parse_f32(arg) catch { _ => fail orge.error("metric `$text` has an invalid value") }
+            if kind == .Tweedie && !(v >= 1.0f32 && v < 2.0f32) { fail orge.error("the power of `$text` must be in [1, 2)") }
+            if kind == .Ams && !(v >= 0.0f32 && v <= 1.0f32) { fail orge.error("the ratio of `$text` must be in [0, 1]") }
+            m.param = v.to_f64()
+            if kind != .Error || v != 0.5f32 { m.name.push("@${short(v)}") }
+        }
+        .Pre | .Map | .Ndcg => {
+            if !has { return m }
+            m.minus = arg.ends_with("-")
+            let digits = if m.minus { arg[0..arg.len() - 1].clone() } else { arg.clone() }
+            if digits.len() > 0 {
+                let k = std.num.parse_u32(digits) catch { _ => fail orge.error("metric `$text` has an invalid position") }
+                if k == 0 { fail orge.error("the position of `$text` must be positive") }
+                m.top = k.to_u64()
+                m.name.push("@")
+            }
+            m.name.push(arg)
+        }
+        _ => { if has { fail orge.error("metric `$base` takes no value") } }
+    }
+    m
+}
+
+priv fn short(v: f32) -> str {
+    if v == v.trunc() { "${v.to_i64()}" } else { "$v" }
+}
+
+/// Whether larger values are better; early stopping uses this unless told otherwise.
+pub fn Metric.maximize(m: Metric) -> bool {
+    match m.kind {
+        .Auc | .AucPr | .Pre | .Map | .Ndcg | .Ams | .Interval => true
+        _ => false
+    }
+}
+
+// x * ln(y), 0 when x is 0.
+priv fn xlogy(x: f32, y: f32) -> f32 {
+    if x == 0.0f32 { return 0.0f32 }
+    x * orge.num.ln(if y > 1.0e-16f32 { y } else { 1.0e-16f32 })
+}
+
+// The loss of one label and prediction.
+priv fn Metric.row(m: Metric, y: f32, q: f32) -> f32 {
+    match m.kind {
+        .Rmse => (y - q) * (y - q)
+        .Rmsle => {
+            let d = orge.num.log1p(y) - orge.num.log1p(q)
+            d * d
+        }
+        .Mae => (y - q).abs()
+        .Mape => ((y - q) / y).abs()
+        .Mphe => {
+            let a = y.to_f64() - q.to_f64()
+            let d = m.slope.to_f64()
+            let root = std.f64.sqrt(1.0 + (a / d) * (a / d))
+            if !root.is_finite() || !d.is_finite() { (d * d * (root - 1.0)).to_f32() } else { (a * a / (root + 1.0)).to_f32() }
+        }
+        .LogLoss => xlogy(-y, q) + xlogy(-(1.0f32 - y), 1.0f32 - q)
+        .Error => if q > m.param.to_f32() { 1.0f32 - y } else { y }
+        .Poisson => {
+            let p = std.f64.max(q.to_f64(), 1.0e-16)
+            (orge.num.lgamma(y.to_f64() + 1.0) + poisson(y.to_f64(), p)).to_f32()
+        }
+        .GammaDeviance => {
+            let (a, b) = (q + orge.num.RT_EPS, y + orge.num.RT_EPS)
+            orge.num.ln(a / b) + b / a - 1.0f32
+        }
+        .GammaNLogLik => {
+            let p = if q > 1.0e-6f32 { q } else { 1.0e-6f32 }
+            let theta = (-1.0 / p.to_f64()).to_f32()
+            let b = -orge.num.ln(-theta)
+            -(y * theta - b)
+        }
+        .Tweedie => {
+            let rho = m.param.to_f32()
+            if rho == 1.0f32 { return poisson(y.to_f64(), q.to_f64()).to_f32() }
+            let l = orge.num.ln(q)
+            let a = y * orge.num.exp((1.0f32 - rho) * l) / (1.0f32 - rho)
+            let b = orge.num.exp((2.0f32 - rho) * l) / (2.0f32 - rho)
+            b - a
+        }
+        _ => 0.0f32
+    }
+}
+
+priv fn poisson(y: f64, p: f64) -> f64 { if y == 0.0 || p.is_infinite() { p } else { p - y * std.f64.ln(p) } }
+
+const CHUNK: u64 = 8192
+
+// Weighted losses of the rows `lo..hi`: their sum and the sum of the weights.
+priv fn Metric.part(m: Metric, preds: [f32], d: orge.data.Meta, outputs: u64, lo: u64, hi: u64) -> (f64, f64) {
+    let (sum, all) = (0.0f64, 0.0f64)
+    let t = d.label_cols
+    for r in lo..hi {
+        let w = if d.weights.len() == 0 { 1.0f32 } else { d.weights[r] }
+        match m.kind {
+            .MError | .MLogLoss => {
+                let row = preds[r * outputs..(r + 1) * outputs]
+                let k = d.labels[r].to_u64()
+                let loss = if m.kind == .MError { if orge.num.argmax(row) != k { 1.0f32 } else { 0.0f32 } }
+                    else { -orge.num.ln(if row[k] > 1.0e-16f32 { row[k] } else { 1.0e-16f32 }) }
+                sum += (loss * w).to_f64()
+                all += w.to_f64()
+            }
+            .Normal => {
+                let (mean, logv) = (preds[2 * r], preds[2 * r + 1])
+                let e = d.labels[r] - mean
+                let z = if e == 0.0f32 { 0.0f32 } else { orge.num.exp(2.0f32 * orge.num.ln(e.abs()) - logv) }
+                sum += (0.5f32 * (1.8378770664093453f32 + logv + z) * w).to_f64()
+                all += w.to_f64()
+            }
+            .Quantile | .Expectile => {
+                for a in 0..m.alphas.len() { for j in 0..t {
+                    let alpha = m.alphas[a]
+                    let e = d.labels[r * t + j] - preds[(r * m.alphas.len() + a) * t + j]
+                    let loss = if m.kind == .Quantile { if e >= 0.0f32 { alpha * e } else { -(1.0f32 - alpha) * e } }
+                        else { (if e <= 0.0f32 { 1.0f32 - alpha } else { alpha }) * e * e }
+                    sum += (loss * w).to_f64()
+                    all += w.to_f64()
+                } }
+            }
+            .Aft => {
+                sum += orge.survival.loss(m.dist, d.lower_bound[r].to_f64(), d.upper_bound[r].to_f64(), preds[r].to_f64(), m.sigma) * w.to_f64()
+                all += w.to_f64()
+            }
+            .Interval => {
+                let p = std.f64.exp(preds[r].to_f64())
+                if p >= d.lower_bound[r].to_f64() && p <= d.upper_bound[r].to_f64() { sum += w.to_f64() }
+                all += w.to_f64()
+            }
+            _ => {
+                for j in 0..t {
+                    if w != 0.0f32 { sum += (m.row(d.labels[r * t + j], preds[r * t + j]) * w).to_f64() }
+                    all += w.to_f64()
+                }
+            }
+        }
+    }
+    (sum, all)
+}
+
+/// The metric's value for `preds` (`rows * outputs` transformed predictions) and the labels in `d`.
+/// NaN when it is not defined, such as an AUC with one class only.
+pub fn Metric.eval(m: Metric, preds: [f32], d: orge.data.Meta, rows: u64, outputs: u64) -> f64 needs { std.tasks.Tasks } fails { orge.Error } {
+    if rows == 0 { fail orge.error("cannot evaluate `${m.name}` on an empty dataset") }
+    if preds.len() != rows * outputs { fail orge.error("there are ${preds.len()} predictions for $rows rows") }
+    let survival = m.kind == .Aft || m.kind == .Interval
+    if survival {
+        if d.lower_bound.len() != rows || d.upper_bound.len() != rows || outputs != 1 { fail orge.error("`${m.name}` needs label bounds and one prediction per row") }
+    } else if d.labels.len() != rows * d.label_cols || d.labels.len() == 0 { fail orge.error("`${m.name}` needs labels") }
+    let ranked = m.kind == .Pre || m.kind == .Map || m.kind == .Ndcg
+    let by_group = d.group_ptr.len() > 0 && (ranked || m.kind == .Auc || m.kind == .AucPr)
+    if !by_group && !ranked && d.weights.len() != 0 && d.weights.len() != rows { fail orge.error("`${m.name}` needs one weight per row") }
+    match m.kind {
+        .Auc | .AucPr => { return m.area(preds, d, rows, outputs)? }
+        .Pre | .Map | .Ndcg => { return m.rank(preds, d, rows, outputs)? }
+        .Ams | .Cox => {
+            if outputs != 1 || d.label_cols != 1 { fail orge.error("`${m.name}` needs one prediction and one label per row") }
+            return if m.kind == .Ams { m.ams(preds, d) } else { cox(preds, d) }
+        }
+        .MError | .MLogLoss => {
+            if d.label_cols != 1 { fail orge.error("`${m.name}` does not support several label columns") }
+            for y in d.labels { if !(y >= 0.0f32 && y < outputs.to_f32()) { fail orge.error("`${m.name}`: label $y is outside [0, $outputs)") } }
+        }
+        .Normal => { if outputs != 2 || d.label_cols != 1 { fail orge.error("`${m.name}` needs a mean and a log variance per row") } }
+        .Quantile | .Expectile => {
+            if m.alphas.len() == 0 { fail orge.error("`${m.name}` needs its alpha parameter") }
+            if outputs != m.alphas.len() * d.label_cols { fail orge.error("`${m.name}` needs one prediction per alpha and label") }
+        }
+        .Aft | .Interval => {}
+        _ => { if outputs != d.label_cols { fail orge.error("`${m.name}` got $outputs predictions and ${d.label_cols} labels per row; use merror or mlogloss for classes") } }
+    }
+    let sums: Vec<(f64, f64)> = Vec.filled<(f64, f64)>((rows + CHUNK - 1) / CHUNK, (0.0f64, 0.0f64))
+    std.tasks.par_for_chunks_mut(mut sums, 1) { c, mut out =>
+        let hi = if (c + 1) * CHUNK < rows { (c + 1) * CHUNK } else { rows }
+        out[0] = m.part(preds, d, outputs, c * CHUNK, hi)
+    }
+    let (sum, all) = (0.0f64, 0.0f64)
+    for s in sums {
+        sum += s.0
+        all += s.1
+    }
+    match m.kind {
+        .Rmse | .Rmsle => std.f64.sqrt(if all == 0.0 { sum } else { sum / all })
+        .GammaDeviance => 2.0 * sum / (if all <= 0.0 { orge.num.RT_EPS.to_f64() } else { all })
+        .MError | .MLogLoss | .Quantile | .Expectile => sum / all
+        _ => if all == 0.0 { sum } else { sum / all }
+    }
+}
+
+// ---- Areas under curves ----
+
+// The area between two points of the precision-recall curve (Davis and Goadrich's interpolation).
+priv fn pr_step(fp0: f64, fp: f64, tp0: f64, tp: f64, pos: f64) -> f64 {
+    let (r0, r) = (tp0 / pos, tp / pos)
+    let (a, b) = (1.0f64, 0.0f64)
+    if tp != tp0 {
+        let h = (fp - fp0) / (tp - tp0)
+        a = h + 1.0
+        b = (fp0 - h * tp0) / pos
+    }
+    if b != 0.0 { (r - r0 - b / a * (std.f64.ln(a * r + b) - std.f64.ln(a * r0 + b))) / a } else { (r - r0) / a }
+}
+
+priv struct Area { fp: f64, tp: f64, area: f64 }
+
+priv fn pick(weights: [f32], i: u64) -> f32 { if weights.len() == 0 { 1.0f32 } else if weights.len() == 1 { weights[0] } else { weights[i] } }
+
+// The weights are one per row, one for all rows, or none.
+priv fn curve(preds: [f32], labels: [f32], weights: [f32], pr: bool) -> Area {
+    let order = orge.rank.order_desc(preds)
+    let pos: f64 = 0.0
+    if pr {
+        let neg: f64 = 0.0
+        for i in 0..labels.len() {
+            let w = pick(weights, i)
+            pos += (w * labels[i]).to_f64()
+            neg += (w * (1.0f32 - labels[i])).to_f64()
+        }
+        if pos <= 0.0 || neg <= 0.0 { return Area { fp: 1.0, tp: 1.0, area: std.f64.NAN } }
+    }
+    let (fp, tp, fp0, tp0, area) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for i in 0..order.len() {
+        let k = order[i].to_u64()
+        if i > 0 && preds[k] != preds[order[i - 1].to_u64()] {
+            area += if pr { pr_step(fp0, fp, tp0, tp, pos) } else { (fp - fp0).abs() * (tp + tp0) * 0.5 }
+            fp0 = fp
+            tp0 = tp
+        }
+        let w = pick(weights, k)
+        fp += ((1.0f32 - labels[k]) * w).to_f64()
+        tp += (labels[k] * w).to_f64()
+    }
+    area += if pr { pr_step(fp0, fp, tp0, tp, pos) } else { (fp - fp0).abs() * (tp + tp0) * 0.5 }
+    if fp <= 0.0 || tp <= 0.0 { return Area { fp: 0.0, tp: 0.0, area: 0.0 } }
+    if pr { Area { fp: 1.0, tp: 1.0, area } } else { Area { fp, tp, area } }
+}
+
+// The share of row pairs of one group that are in the right order.
+priv fn pair_auc(preds: [f32], labels: [f32]) -> f64 {
+    let order = orge.rank.order_desc(labels)
+    let good: f64 = 0.0
+    for i in 0..order.len() {
+        let p = preds[order[i].to_u64()]
+        for j in i + 1..order.len() {
+            let q = preds[order[j].to_u64()]
+            if p > q { good += 1.0 } else if p == q { good += 0.5 }
+        }
+    }
+    good / (order.len() * (order.len() - 1) / 2).to_f64()
+}
+
+priv fn Metric.area(m: Metric, preds: [f32], d: orge.data.Meta, rows: u64, outputs: u64) -> f64 fails { orge.Error } {
+    let pr = m.kind == .AucPr
+    if d.group_ptr.len() > 0 {
+        if d.label_cols != 1 || outputs != 1 { fail orge.error("`${m.name}` supports one output with query groups") }
+        if pr { for y in d.labels { if y < 0.0f32 || y > 1.0f32 { fail orge.error("`aucpr` needs labels between 0 and 1 with query groups") } } }
+        let groups = d.group_ptr.len() - 1
+        if d.weights.len() != 0 && d.weights.len() != groups { fail orge.error("`${m.name}` needs one weight per group") }
+        let (sum, valid) = (0.0f64, 0u64)
+        for g in 0..groups {
+            let (a, b) = (d.group_ptr[g].to_u64(), d.group_ptr[g + 1].to_u64())
+            if b == a || !pr && b - a < 3 { continue }
+            let w: [f32; 1] = [if d.weights.len() == 0 { 1.0f32 } else { d.weights[g] }]
+            let x = if pr { curve(preds[a..b], d.labels[a..b], w, true).area } else if w[0] == 0.0f32 { 0.0 } else { pair_auc(preds[a..b], d.labels[a..b]) }
+            if x.is_nan() { continue }
+            sum += x
+            valid += 1
+        }
+        return if valid == 0 { std.f64.NAN } else { sum / valid.to_f64() }
+    }
+    if outputs == 1 && d.label_cols == 1 {
+        let c = curve(preds, d.labels, d.weights, pr)
+        let all = c.fp * c.tp
+        return if all <= 0.0 { std.f64.NAN } else { std.f64.min(c.area / all, 1.0) }
+    }
+    let classes = d.label_cols == 1
+    if !classes && outputs != d.label_cols { fail orge.error("`${m.name}` got $outputs predictions and ${d.label_cols} labels per row") }
+    let (sum, all) = (0.0f64, 0.0f64)
+    for c in 0..outputs {
+        let p: Vec<f32> = [preds[r * outputs + c] for r in 0..rows]
+        let y: Vec<f32> = if classes { [if d.labels[r] == c.to_f32() { 1.0f32 } else { 0.0f32 } for r in 0..rows] } else { [d.labels[r * outputs + c] for r in 0..rows] }
+        let a = curve(p, y, d.weights, pr)
+        if !(a.fp * a.tp > 0.0) || a.area.is_nan() { return std.f64.NAN }
+        let w = if classes { a.tp } else { 1.0 }
+        sum += a.area / (a.fp * a.tp) * w
+        all += w
+    }
+    sum / all
+}
+
+// ---- Ranking and others ----
+
+priv fn Metric.rank(m: Metric, preds: [f32], d: orge.data.Meta, rows: u64, outputs: u64) -> f64 needs { std.tasks.Tasks } fails { orge.Error } {
+    if d.label_cols != 1 || outputs != 1 { fail orge.error("ranking metrics need one prediction and one label per row") }
+    let ptr: Vec<u32> = if d.group_ptr.len() > 0 { d.group_ptr.clone() } else { [0u32, rows.to_u32()] }
+    let groups = ptr.len() - 1
+    if d.weights.len() != 0 && d.weights.len() != groups { fail orge.error("`${m.name}` needs one weight per group") }
+    for y in d.labels {
+        if m.kind == .Ndcg && m.exp_gain && !(y >= 0.0f32 && y <= 31.0f32) { fail orge.error("`ndcg` with exponential gain needs labels from 0 to 31") }
+        if m.kind != .Ndcg && y != 0.0f32 && y != 1.0f32 { fail orge.error("`${m.name}` needs labels 0 and 1") }
+        if y < 0.0f32 { fail orge.error("relevance labels must not be negative") }
+    }
+    let scores = Vec.filled<f64>(groups, 0.0)
+    std.tasks.par_for_chunks_mut(mut scores, 16) { c, mut out =>
+        for i in 0..out.len() {
+            let (a, b) = (ptr[c * 16 + i].to_u64(), ptr[c * 16 + i + 1].to_u64())
+            out[i] = m.group(preds[a..b], d.labels[a..b])
+        }
+    }
+    let (sum, all) = (0.0f64, 0.0f64)
+    for g in 0..groups {
+        let w = if d.weights.len() == 0 { 1.0 } else { d.weights[g].to_f64() }
+        sum += scores[g] * w
+        all += w
+    }
+    std.f64.min(1.0, if all > 0.0 { sum / all } else { sum })
+}
+
+priv fn Metric.group(m: Metric, preds: [f32], labels: [f32]) -> f64 {
+    let empty = if m.minus { 0.0 } else { 1.0 }
+    if labels.len() == 0 { return empty }
+    let order = orge.rank.order_desc(preds)
+    let n = if m.top < order.len() { m.top } else { order.len() }
+    match m.kind {
+        .Ndcg => {
+            let ideal = orge.rank.order_desc(labels)
+            let (dcg, best) = (0.0f64, 0.0f64)
+            for i in 0..n {
+                best += orge.rank.gain(labels[ideal[i].to_u64()], m.exp_gain) * orge.rank.discount(i)
+                dcg += orge.rank.gain(labels[order[i].to_u64()], m.exp_gain) * orge.rank.discount(i)
+            }
+            if best <= 0.0 { empty } else { dcg / best }
+        }
+        .Pre => {
+            let hits: f64 = 0.0
+            for i in 0..n { hits += labels[order[i].to_u64()].to_f64() }
+            hits / n.to_f64()
+        }
+        _ => {
+            let (hits, sum) = (0.0f64, 0.0f64)
+            for i in 0..order.len() {
+                let y = labels[order[i].to_u64()].to_f64()
+                hits += y
+                if i < n { sum += hits / (i + 1).to_f64() * y }
+            }
+            if hits > 0.0 { sum / std.f64.min(hits, m.top.to_f64()) } else { empty }
+        }
+    }
+}
+
+priv fn significance(s: f64, b: f64) -> f64 { std.f64.sqrt(2.0 * ((s + b + 10.0) * std.f64.ln(1.0 + s / (b + 10.0)) - s)) }
+
+// The approximate median significance of the best (or a fixed) share of the rows.
+priv fn Metric.ams(m: Metric, preds: [f32], d: orge.data.Meta) -> f64 {
+    let order = orge.rank.order_desc(preds)
+    let n = order.len()
+    let top = (m.param.to_f32() * n.to_f32()).to_u64()
+    if top == 0 { top = n }
+    let (s, b, best) = (0.0f64, 0.0f64, 0.0f64)
+    for i in 0..n - 1 {
+        if i >= top { break }
+        let k = order[i].to_u64()
+        let w = if d.weights.len() == 0 { 1.0 } else { d.weights[k].to_f64() }
+        if d.labels[k] > 0.5f32 { s += w } else { b += w }
+        if preds[k] != preds[order[i + 1].to_u64()] { best = std.f64.max(best, significance(s, b)) }
+    }
+    (if top == n { best } else { significance(s, b) }).to_f32().to_f64()
+}
+
+// Minus the partial log-likelihood of the proportional hazards model, per event. A negative label is a censored time.
+priv fn cox(preds: [f32], d: orge.data.Meta) -> f64 {
+    let order = orge.obj.order_by_time(d.labels)
+    let left: f64 = 0.0
+    for p in preds { left += p.to_f64() }
+    let (out, gone, events) = (0.0f64, 0.0f64, 0u64)
+    for i in 0..order.len() {
+        let k = order[i].to_u64()
+        let y = d.labels[k]
+        if y > 0.0f32 {
+            out -= orge.num.ln(preds[k]).to_f64() - std.f64.ln(left)
+            events += 1
+        }
+        gone += preds[k].to_f64()
+        if i + 1 == order.len() || y.abs() < d.labels[order[i + 1].to_u64()].abs() {
+            left -= gone
+            gone = 0.0
+        }
+    }
+    out / events.to_f64()
+}

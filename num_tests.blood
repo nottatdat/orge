@@ -1,0 +1,36 @@
+namespace orge.num
+
+test "mt19937 matches the C++ standard" {
+    // The standard requires the 10000th output of a default-seeded engine to be this value.
+    let r = Mt19937.new(5489)
+    let x: u32 = 0
+    for _i in 0..10000 { x = r.next() }
+    assert x == 4123659995
+}
+
+test "lgamma at known points" {
+    assert (lgamma(1.0)).abs() < 1.0e-13
+    assert (lgamma(5.0) - std.f64.ln(24.0)).abs() < 1.0e-13
+    assert (lgamma(0.5) - 0.57236494292470008707).abs() < 1.0e-13
+    assert (lgamma(100.5) - 361.4355404678).abs() < 1.0e-6
+}
+
+test "sigmoid stays finite at the ends" {
+    assert sigmoid(-1000.0) > 0.0f32
+    assert sigmoid(1000.0) == 1.0f32
+    assert sigmoid(0.0) == 0.5f32
+}
+
+test "shuffle and uniform draws match libstdc++" {
+    // Values printed by a C++ program that uses std::shuffle and the uniform distributions.
+    let r = Mt19937.new(0)
+    let v: Vec<u64> = [i for i in 0u64..10]
+    r.shuffle(mut v)
+    assert v == [0, 2, 1, 5, 9, 8, 4, 7, 6, 3]
+    assert r.unit_f64() == 0.5448831775826275
+    assert r.unit_f32() == 0.847251713f32
+    let q = Mt19937.new(7)
+    let w: Vec<u64> = [i for i in 0u64..11]
+    q.shuffle(mut w)
+    assert w == [3, 0, 7, 2, 10, 4, 5, 1, 6, 8, 9]
+}

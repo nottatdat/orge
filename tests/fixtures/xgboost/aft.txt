@@ -1,0 +1,9 @@
+max_depth=3
+seed=1
+nthread=1
+objective=survival:aft
+aft_loss_distribution=logistic
+label_lower_bound=pos
+label_upper_bound=up
+=1.6990670221745434
+json

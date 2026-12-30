@@ -1,0 +1,7 @@
+max_depth=3
+seed=1
+nthread=1
+objective=reg:absoluteerror
+label=real
+=0.6391755969477041
+json

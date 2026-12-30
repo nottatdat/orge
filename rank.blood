@@ -1,0 +1,298 @@
+/// LambdaMART gradients for learning to rank.
+namespace orge.rank
+
+pub struct Options {
+    topk: bool
+    /// Pairs per sample, or the truncation level with `topk`.
+    pairs: u64
+    unbiased: bool
+    normalize: bool
+    normalize_scores: bool
+    bias_norm: f64
+    exp_gain: bool
+    /// [[discount]] of the first ranks.
+    discounts: Vec<f64>
+}
+
+pub fn Options.of(p: orge.param.Params) -> Options {
+    let pairs = p.lambdarank_num_pair_per_sample
+    if pairs == 0 { pairs = if p.lambdarank_topk { 32 } else { 1 } }
+    Options {
+        topk: p.lambdarank_topk, pairs, unbiased: p.lambdarank_unbiased, normalize: p.lambdarank_normalization,
+        normalize_scores: p.lambdarank_score_normalization, bias_norm: p.lambdarank_bias_norm, exp_gain: p.ndcg_exp_gain,
+        discounts: [discount(i) for i in 0..2048u64],
+    }
+}
+
+@inline
+priv fn Options.discount(o: Options, rank: u64) -> f64 { if rank < o.discounts.len() { o.discounts[rank] } else { discount(rank) } }
+
+/// Position bias learned by unbiased LambdaMART: click propensities by position.
+pub struct Bias { plus: Vec<f64>, minus: Vec<f64> }
+
+pub fn Bias.new() -> Bias { Bias { plus: [], minus: [] } }
+
+@derive(Copy, Eq)
+pub enum Target { Ndcg, Pairwise, Map }
+
+const EPS: f64 = 1.0e-16
+
+pub fn gain(y: f32, exp: bool) -> f64 {
+    if exp { ((1u64 << y.to_u64()) - 1).to_f64() } else { y.to_f64() }
+}
+
+pub fn discount(rank: u64) -> f64 { 1.0 / std.f64.log2(rank.to_f64() + 2.0) }
+
+/// Indices of `xs` from the largest to the smallest value; equal values keep their order.
+pub fn order_desc(xs: [f32]) -> Vec<u32> {
+    // Sorts one integer per value: the value, made comparable as an unsigned number and inverted, and then the index.
+    let keys: Vec<u64> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        let b = if xs[i] == 0.0f32 { 0u32 } else { xs[i].to_bits() }
+        let up = if (b >> 31) == 1 { ~b } else { b | 0x8000_0000 }
+        keys.push(((~up).to_u64() << 32) | i)
+    }
+    keys.sort()
+    [(k & 0xffff_ffff).to_u32() for k in keys]
+}
+
+// One query group while its gradients are computed.
+priv struct Group {
+    labels: Vec<f32>
+    scores: Vec<f32>
+    // Rows by descending score.
+    order: Vec<u32>
+    inv_idcg: f64
+    // For MAP: relevant rows and precision sums up to each rank.
+    relevant: Vec<f64>
+    precision: Vec<f64>
+    gh: Vec<f32>
+    cost_plus: Vec<f64>
+    cost_minus: Vec<f64>
+    sum: f64
+}
+
+priv fn Group.delta(g: Group, t: Target, o: Options, high: u64, low: u64) -> f64 {
+    let y_high = g.labels[g.order[high].to_u64()]
+    let y_low = g.labels[g.order[low].to_u64()]
+    match t {
+        .Pairwise => 1.0
+        .Ndcg => {
+            let (gh, gl) = (gain(y_high, o.exp_gain), gain(y_low, o.exp_gain))
+            let (dh, dl) = (o.discount(high), o.discount(low))
+            ((gh * dh + gl * dl) - (gl * dh + gh * dl)) * g.inv_idcg
+        }
+        .Map => {
+            let (a, b, ya, yb) = if high > low { (low, high, y_low, y_high) } else { (high, low, y_high, y_low) }
+            let (ra, rb) = (a.to_f64() + 1.0, b.to_f64() + 1.0)
+            let total = g.relevant[g.relevant.len() - 1]
+            let (n, m) = (g.relevant[a], g.relevant[b])
+            let between = g.precision[b - 1] - g.precision[a]
+            if ya < yb { (m / rb - (n + 1.0) / ra - between) / total } else { (n / ra - m / rb + between) / total }
+        }
+    }
+}
+
+priv fn Group.pair(mut g: Group, t: Target, o: Options, bias: Bias, i: u64, j: u64) {
+    let (yi, yj) = (g.labels[g.order[i].to_u64()], g.labels[g.order[j].to_u64()])
+    if yi == yj { return }
+    let (high, low) = if yi < yj { (j, i) } else { (i, j) }
+    let ih = g.order[high].to_u64()
+    let il = g.order[low].to_u64()
+    let best = g.scores[g.order[0].to_u64()]
+    let worst = g.scores[g.order[g.order.len() - 1].to_u64()]
+    let diff = g.scores[ih] - g.scores[il]
+    let p = orge.num.sigmoid(diff).to_f64()
+    let d = g.delta(t, o, high, low).abs()
+    if o.normalize_scores && best != worst { d /= diff.abs().to_f64() + 0.01 }
+    let lambda = (p - 1.0) * d
+    let hess = std.f64.max(p * (1.0 - p), EPS) * d * 2.0
+    let k = bias.plus.len()
+    if o.unbiased && ih < k && il < k {
+        let cost = std.f64.ln(1.0 / (1.0 - p)) * d
+        let (tp, tm) = (bias.plus[ih], bias.minus[il])
+        if tm >= EPS && tp >= EPS {
+            lambda /= tp * tm
+            hess /= tp * tm
+        }
+        if tm >= EPS { g.cost_plus[ih] += cost / tm }
+        if tp >= EPS { g.cost_minus[il] += cost / tp }
+    }
+    let (gx, hx) = (lambda.to_f32(), hess.to_f32())
+    g.gh[2 * ih] += gx
+    g.gh[2 * ih + 1] += hx
+    g.gh[2 * il] -= gx
+    g.gh[2 * il + 1] += hx
+    g.sum += -2.0 * gx.to_f64()
+}
+
+// [[Group.pair]] for all pairs of the first `o.pairs` ranks with lower ones, for NDCG without position bias. It reads arrays in the order
+// of the ranks, and adds in the same order as the general code, so the sums are the same.
+@overflow(wrap)
+priv fn Group.top_pairs(mut g: Group, o: Options) {
+    let n = g.order.len()
+    if n == 0 { return }
+    let labels: Vec<f32> = [g.labels[x.to_u64()] for x in g.order]
+    let scores: Vec<f32> = [g.scores[x.to_u64()] for x in g.order]
+    let gains: Vec<f64> = [gain(y, o.exp_gain) for y in labels]
+    let discounts: Vec<f64> = [o.discount(i) for i in 0..n]
+    let gh = Vec.filled<f32>(2 * n, 0.0f32)
+    let scaled = o.normalize_scores && scores[0] != scores[n - 1]
+    let sum = 0.0
+    for i in 0..(if n < o.pairs { n } else { o.pairs }) {
+        let (yi, si, gi, di) = (labels[i], scores[i], gains[i], discounts[i])
+        for j in i + 1..n {
+            let yj = labels[j]
+            if yi == yj { continue }
+            // The more relevant row comes first.
+            let up = yi > yj
+            let diff = if up { si - scores[j] } else { scores[j] - si }
+            let p = orge.num.sigmoid(diff).to_f64()
+            let (gj, dj) = (gains[j], discounts[j])
+            let d = if up { ((gi * di + gj * dj) - (gj * di + gi * dj)) * g.inv_idcg } else { ((gj * dj + gi * di) - (gi * dj + gj * di)) * g.inv_idcg }
+            d = d.abs()
+            if scaled { d /= diff.abs().to_f64() + 0.01 }
+            let gx = ((p - 1.0) * d).to_f32()
+            let hx = (std.f64.max(p * (1.0 - p), EPS) * d * 2.0).to_f32()
+            if up {
+                gh[2 * i] += gx
+                gh[2 * j] -= gx
+            } else {
+                gh[2 * j] += gx
+                gh[2 * i] -= gx
+            }
+            gh[2 * i + 1] += hx
+            gh[2 * j + 1] += hx
+            sum += -2.0 * gx.to_f64()
+        }
+    }
+    for i in 0..n {
+        let r = g.order[i].to_u64()
+        g.gh[2 * r] += gh[2 * i]
+        g.gh[2 * r + 1] += gh[2 * i + 1]
+    }
+    g.sum += sum
+}
+
+// C++'s `std::minstd_rand` with libstdc++'s `uniform_int_distribution`.
+priv struct MinStd { x: u64 }
+
+priv fn MinStd.new(seed: u32) -> MinStd {
+    let x = seed.to_u64() % 2147483647
+    MinStd { x: if x == 0 { 1 } else { x } }
+}
+
+priv fn MinStd.below(mut r: MinStd, n: u64) -> u64 {
+    let scale = 2147483645 / n
+    loop {
+        r.x = r.x * 48271 % 2147483647
+        let v = r.x - 1
+        if v < n * scale { break v / scale }
+        continue()
+    }
+}
+
+priv fn Group.run(mut g: Group, t: Target, o: Options, bias: Bias, seed: u32) {
+    let n = g.labels.len()
+    if n == 0 { return }
+    if t == .Ndcg {
+        let ideal = 0.0
+        let by_label = order_desc(g.labels)
+        let top = if o.topk && o.pairs < n { o.pairs } else { n }
+        for i in 0..top { ideal += discount(i) * gain(g.labels[by_label[i].to_u64()], o.exp_gain) }
+        g.inv_idcg = if ideal == 0.0 { 0.0 } else { 1.0 / ideal }
+    }
+    if t == .Map {
+        let (rel, prec) = (0.0f64, 0.0f64)
+        for k in 0..n {
+            let y = g.labels[g.order[k].to_u64()].to_f64()
+            rel += y
+            prec += y / (k + 1).to_f64()
+            g.relevant.push(rel)
+            g.precision.push(prec)
+        }
+    }
+    if o.topk && t == .Ndcg && !o.unbiased {
+        g.top_pairs(o)
+    } else if o.topk {
+        for i in 0..(if n < o.pairs { n } else { o.pairs }) { for j in i + 1..n { g.pair(t, o, bias, i, j) } }
+    } else {
+        let rng = MinStd.new(seed)
+        let ranked: Vec<f32> = [g.labels[x.to_u64()] for x in g.order]
+        let by_label = order_desc(ranked)
+        let i: u64 = 0
+        while i < n {
+            let j = i + 1
+            while j < n && ranked[by_label[i].to_u64()] == ranked[by_label[j].to_u64()] { j += 1 }
+            let others = i + (n - j)
+            if others > 0 {
+                for _s in 0..o.pairs {
+                    for a in i..j {
+                        let b = rng.below(others)
+                        if b >= i { b = b - i + j }
+                        g.pair(t, o, bias, by_label[a].to_u64(), by_label[b].to_u64())
+                    }
+                }
+            }
+            i = j
+        }
+    }
+    if o.normalize {
+        let norm = if !o.topk { 1.0 / o.pairs.to_f64() } else if g.sum > 0.0 { std.f64.log2(1.0 + g.sum) / g.sum } else { 1.0 }
+        if norm != 1.0 { for k in 0..g.gh.len() { g.gh[k] *= norm.to_f32() } }
+    }
+}
+
+/// Computes the gradients of all rows into `out`.
+pub fn gradients(t: Target, o: Options, mut bias: Bias, margins: [f32], m: orge.data.Meta, rows: u64, mut rng: orge.num.Mt19937, mut out: [f32]) needs { std.tasks.Tasks } {
+    let ptr: Vec<u32> = if m.group_ptr.len() == 0 { [0, rows.to_u32()] } else { m.group_ptr.clone() }
+    let groups = ptr.len() - 1
+    let seed = if o.topk { 0u32 } else { rng.next() }
+    if o.unbiased && bias.plus.len() == 0 {
+        let widest: u64 = 0
+        for g in 0..groups { if (ptr[g + 1] - ptr[g]).to_u64() > widest { widest = (ptr[g + 1] - ptr[g]).to_u64() } }
+        let size = if o.topk { o.pairs } else if widest < 32 { widest } else { 32 }
+        bias.plus = Vec.filled<f64>(size, 1.0)
+        bias.minus = Vec.filled<f64>(size, 1.0)
+    }
+    let total = 0.0
+    for g in 0..groups { total += if m.weights.len() == 0 { 1.0 } else { m.weights[g].to_f64() } }
+    let norm = (groups.to_f64() / total).to_f32()
+
+    let work: Vec<Group> = []
+    for g in 0..groups {
+        let (a, b) = (ptr[g].to_u64(), ptr[g + 1].to_u64())
+        let costs = if o.unbiased { b - a } else { 0u64 }
+        work.push(Group {
+            labels: std.slice.to_vec(m.labels[a..b]), scores: std.slice.to_vec(margins[a..b]), order: [], inv_idcg: 0.0, relevant: [], precision: [],
+            gh: Vec.filled<f32>(2 * (b - a), 0.0f32), cost_plus: Vec.filled<f64>(costs, 0.0), cost_minus: Vec.filled<f64>(costs, 0.0), sum: 0.0,
+        })
+    }
+    std.tasks.par_for_chunks_mut(mut work, 8) { c, mut some =>
+        for i in 0..some.len() {
+            some[i].order = order_desc(some[i].scores)
+            some[i].run(t, o, bias, seed.wrapping_add((c * 8 + i).to_u32()))
+        }
+    }
+    for g in 0..groups {
+        let w = if m.weights.len() == 0 { 1.0f32 } else { m.weights[g] }
+        let at = 2 * ptr[g].to_u64()
+        for k in 0..work[g].gh.len() { out[at + k] = work[g].gh[k] * w * norm }
+    }
+    if o.unbiased {
+        let k = bias.plus.len()
+        let plus = Vec.filled<f64>(k, 0.0)
+        let minus = Vec.filled<f64>(k, 0.0)
+        for g in work {
+            for i in 0..(if g.cost_plus.len() < k { g.cost_plus.len() } else { k }) {
+                plus[i] += g.cost_plus[i]
+                minus[i] += g.cost_minus[i]
+            }
+        }
+        let power = 1.0 / (1.0 + o.bias_norm)
+        for i in 0..k {
+            if plus[0] >= EPS { bias.plus[i] = std.f64.pow(plus[i] / plus[0], power) }
+            if minus[0] >= EPS { bias.minus[i] = std.f64.pow(minus[i] / minus[0], power) }
+        }
+    }
+}

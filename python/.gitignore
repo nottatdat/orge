@@ -1,0 +1,12 @@
+.venv*/
+.build/
+.data/
+.probe/
+.cmd.sh
+.src.tgz
+.pytest_cache/
+__pycache__/
+*.egg-info/
+build/
+dist/
+src/orge/liborge.so

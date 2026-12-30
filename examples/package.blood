@@ -1,0 +1,6 @@
+Package {
+    name: "orge-examples"
+    version: "0.1.0"
+    entry: "orge_examples.main"
+    deps: [Dep { name: "orge" }]
+}

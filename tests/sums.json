@@ -1,0 +1,98 @@
+{
+ "adult objective=binary:logistic grow_policy=symmetric learning_rate=0.05 depth=6 rounds=250": [
+  "b23fafc80f5c68d5",
+  "ba5ab9a91f2152d9"
+ ],
+ "kick objective=binary:logistic grow_policy=symmetric learning_rate=0.05 depth=6 rounds=60": [
+  "5f57fb9ff8837961",
+  "13eee8919c401d74"
+ ],
+ "amazon objective=binary:logistic grow_policy=symmetric learning_rate=0.05 depth=6 rounds=60": [
+  "4eefd955c0e176b8",
+  "e94db2b4ddf40af7"
+ ],
+ "churn objective=binary:logistic grow_policy=symmetric learning_rate=0.05 depth=6 rounds=15": [
+  "92922146631fb71f",
+  "b2d176fbd3bc1ce4"
+ ],
+ "adult objective=binary:logistic grow_policy=symmetric learning_rate=0.05 depth=6 rounds=60 boosting_type=Ordered": [
+  "7721a72049b8a0a9",
+  "437d5dc4ee36ae68"
+ ],
+ "kick objective=binary:logistic grow_policy=symmetric learning_rate=0.05 depth=6 rounds=40 bootstrap_type=Bayesian rsm=0.6": [
+  "c546c18d22242d19",
+  "1063d8717c243e03"
+ ],
+ "adult objective=binary:logistic cat_encoding=ctr rounds=60": [
+  "56ac51043801f8d1",
+  "323e9314e562f489"
+ ],
+ "amazon objective=binary:logistic rounds=40": [
+  "d5acd7cf69fad8ed",
+  "a06c2984d22f9577"
+ ],
+ "covertype objective=multi:softprob num_class=7 max_depth=6 rounds=5": [
+  "2b7dbc4e8b7c0e80",
+  "4f663b05b925168b"
+ ],
+ "letters objective=multi:softprob num_class=26 rounds=10": [
+  "a21c07ea67273ac2",
+  "79ea14206ce9898a"
+ ],
+ "letters objective=multi:softprob num_class=26 multi_strategy=multi_output_tree rounds=5": [
+  "2d073cb75f49ba63",
+  "60c53168bb38f842"
+ ],
+ "higgs1m objective=binary:logistic max_depth=8 rounds=10": [
+  "2255794778122da7",
+  "a7419a7e9a3d5f16"
+ ],
+ "higgs1m objective=binary:logistic grow_policy=lossguide max_leaves=255 max_depth=0 min_child_weight=100 rounds=10": [
+  "b145112a45d03c1d",
+  "f0ce34bc654a2a2e"
+ ],
+ "higgs1m objective=binary:logistic grow_policy=lossguide max_leaves=255 max_depth=0 colsample_bytree=0.3 rounds=10": [
+  "78e3dc24f140b190",
+  "3dca4dd7718c3760"
+ ],
+ "higgs1m objective=binary:logistic grow_policy=lossguide max_leaves=255 max_depth=0 subsample=0.7 colsample_bytree=0.5 colsample_bynode=0.7 rounds=5": [
+  "cd41e91112604da9",
+  "09e9d2f6bee39fe1"
+ ],
+ "mq2008 objective=rank:ndcg rounds=40": [
+  "13a95435cd473119",
+  "7827e916c571c830"
+ ],
+ "california objective=reg:squarederror rounds=100": [
+  "08ed72d1b37f4f24",
+  "b5141e2013f345fa"
+ ],
+ "california objective=reg:absoluteerror rounds=30": [
+  "e32771fe7c7f247d",
+  "d0213935e6ec9a37"
+ ],
+ "california objective=reg:squarederror tree_method=exact rounds=20": [
+  "46c6ece83f36f40d",
+  "dc1aa34a62d37233"
+ ],
+ "california objective=reg:squarederror tree_method=approx rounds=20": [
+  "b8d6f4cad96d6ba0",
+  "9a4aab5eb7928515"
+ ],
+ "california objective=reg:squarederror booster=dart rate_drop=0.2 rounds=30": [
+  "25fafebbe30eb31b",
+  "ab47d953f20ed0e4"
+ ],
+ "california objective=reg:squarederror booster=gblinear rounds=30": [
+  "440be062f3afd672",
+  "78ec396e7521e078"
+ ],
+ "california objective=reg:squarederror monotone_constraints=(1,0,0,0,0,0,0,0) rounds=30": [
+  "b7bf7c3ad85e2104",
+  "a79830fd60868a45"
+ ],
+ "abalone objective=count:poisson rounds=30": [
+  "561cdf74b0f15a38",
+  "55a4dfbff584e0c6"
+ ]
+}

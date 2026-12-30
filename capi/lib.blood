@@ -1,0 +1,523 @@
+/// The C interface of orge. Build it with
+/// `blood build orge_c --release --emit cdylib --emit-header .build/orge.h -o .build/liborge.so`.
+///
+/// Conventions:
+/// - Data, models, trainers and predictors are handles; 0 is never a valid one. Free each with its `_free` function.
+/// - Functions that can fail return 0 on failure (a handle, or 1 for success otherwise) and write a message that ends with a
+///   zero byte to `error`, which may be empty. After a 0 without a message, look at `blood_last_trap_code()`.
+/// - An array is a pointer and a length in elements. Handles may move between threads. A model or a predictor serves any number of
+///   threads at once; data, trainers and watches serve one call at a time.
+namespace orge_c
+
+priv struct Data { set: orge.data.Dataset }
+
+priv fn say(message: str, mut error: [u8]) {
+    if error.len() == 0 { return }
+    let n = if message.len() < error.len() - 1 { message.len() } else { error.len() - 1 }
+    for i in 0..n { error[i] = message.byte(i) }
+    error[n] = 0
+}
+
+priv fn text_of(x: [u8]) -> str fails { orge.Error } { std.slice.to_vec(x).to_str() catch { _ => fail orge.error("the text is not UTF-8") } }
+
+priv fn keep<T: std.Portable + std.Storable>(move x: T, mut error: [u8]) -> u64 {
+    match move std.hot.try_box_new_shared(move x) {
+        .Ok(h) => h
+        .Err(_) => {
+            say("too many handles", mut error)
+            0
+        }
+    }
+}
+
+const GONE: str = "invalid handle, or in use by another call"
+
+// ---- Handles that several threads use at once ----
+
+/// A model, and its trees packed for the rounds that [[model_predict_on]] was last asked for.
+priv linear struct Held { model: std.sync.Shared<orge.model.Model>, first: u64, last: u64, packed: Option<std.sync.Shared<orge.predict.Predictor>> }
+
+// A thousandth of a millisecond without a service: a wait for a flag that nobody raises.
+priv fn pause() {
+    let never = std.sync.WaitFlag.new()
+    let _ = never.wait_timeout(1000)
+    std.sync.WaitFlag.close(move never)
+}
+
+// Takes what a handle holds for a moment, waiting for others that do the same. Nothing long may happen until it is put back.
+priv fn take<T: std.Storable + ?Discard>(handle: u64) -> Option<T> {
+    let tries: u64 = 0
+    loop {
+        match move std.hot.try_box_claim<T>(handle) {
+            .Claimed(x) => return .Some(move x)
+            .Invalid => return .None
+            .Busy => if tries > 100 { pause() }
+        }
+        tries += 1
+    }
+}
+
+// Ends a handle, also while other threads take it for a moment.
+priv fn remove<T: std.Storable + ?Discard>(handle: u64) -> Option<T> {
+    loop {
+        if move std.hot.try_box_into_inner<T>(handle) is .Some(x) { return .Some(move x) }
+        let .Some(x) = take<T>(handle) else { return .None }
+        if move std.hot.try_box_put(handle, move x) is .Some(lost) { return .Some(move lost) }
+    }
+}
+
+// The model behind a handle, to be read without holding the handle.
+priv fn model_of(handle: u64) -> Option<std.sync.Shared<orge.model.Model>> {
+    let .Some(h) = take<Held>(handle) else { return .None }
+    let m = h.model.share()
+    put(handle, move h)
+    .Some(move m)
+}
+
+// What `f` makes of a model, `.None` for an invalid handle.
+priv fn with_model<R>(handle: u64, f: |orge.model.Model| -> R from { f }) -> Option<R> {
+    let .Some(m) = model_of(handle) else { return .None }
+    let r = m.with(f)
+    std.sync.Shared.release(move m)
+    .Some(move r)
+}
+
+priv fn put(handle: u64, move h: Held) { if move std.hot.try_box_put(handle, move h) is .Some(lost) { drop_held(move lost) } }
+
+priv fn drop_held(move h: Held) {
+    let Held { model, packed, .. } = move h
+    std.sync.Shared.release(move model)
+    if move packed is .Some(p) { std.sync.Shared.release(move p) }
+}
+
+priv fn keep_model(move m: orge.model.Model, mut error: [u8]) -> u64 {
+    match move std.hot.try_box_new_shared(Held { model: std.sync.Shared.new(move m), first: 0, last: 0, packed: .None }) {
+        .Ok(h) => h
+        .Err(h) => {
+            drop_held(move h)
+            say("too many handles", mut error)
+            0
+        }
+    }
+}
+
+// ---- Data ----
+
+/// `rows * cols` values, row by row. NaN and `missing` (which may be NaN) mean no value.
+@export("orge_data_dense")
+pub fn data_dense(values: [f32], rows: u64, cols: u64, missing: f32, mut error: [u8]) -> u64 {
+    let d = make_dense(values, rows, cols, missing) catch { e => {
+        say(e.message, mut error)
+        return 0
+    } }
+    keep(Data { set: move d }, mut error)
+}
+
+priv fn make_dense(values: [f32], rows: u64, cols: u64, missing: f32) -> orge.data.Dataset fails { orge.Error } {
+    orge.data.Dataset.new(orge.data.Matrix.dense(std.slice.to_vec(values), rows, cols, missing)?, orge.data.Meta {})?
+}
+
+/// Compressed sparse rows: row `i` has the entries `indptr[i]` to `indptr[i + 1]`. Entries that are absent are missing.
+@export("orge_data_csr")
+pub fn data_csr(indptr: [u64], indices: [u32], values: [f32], cols: u64, missing: f32, mut error: [u8]) -> u64 {
+    let d = make_csr(indptr, indices, values, cols, missing) catch { e => {
+        say(e.message, mut error)
+        return 0
+    } }
+    keep(Data { set: move d }, mut error)
+}
+
+priv fn make_csr(indptr: [u64], indices: [u32], values: [f32], cols: u64, missing: f32) -> orge.data.Dataset fails { orge.Error } {
+    orge.data.Dataset.new(orge.data.Matrix.csr(indptr, indices, values, cols, missing)?, orge.data.Meta {})?
+}
+
+/// Sets `label`, `weight`, `base_margin`, `label_lower_bound`, `label_upper_bound` or `feature_weights`.
+/// `cols` is the number of label columns, 1 for everything else.
+@export("orge_data_set_floats")
+pub fn data_set_floats(data: u64, name: [u8], values: [f32], cols: u64, mut error: [u8]) -> i32 {
+    let d = std.hot.try_box_take<Data>(data) ?? {
+        say(GONE, mut error)
+        return 0
+    }
+    let r = set_floats(mut d.set, name, values, cols) catch { e => {
+        say(e.message, mut error)
+        0
+    } }
+    let _ = std.hot.try_box_put(data, move d)
+    r
+}
+
+priv fn set_floats(mut d: orge.data.Dataset, name: [u8], values: [f32], cols: u64) -> i32 fails { orge.Error } {
+    let v = std.slice.to_vec(values)
+    let meta = d.meta.clone()
+    match text_of(name)? {
+        "label" => {
+            meta.labels = v
+            meta.label_cols = cols
+        }
+        "weight" => meta.weights = v
+        "base_margin" => meta.base_margin = v
+        "label_lower_bound" => meta.lower_bound = v
+        "label_upper_bound" => meta.upper_bound = v
+        "feature_weights" => meta.feature_weights = v
+        _ => fail orge.error("unknown field `${text_of(name)?}`")
+    }
+    meta.check(d.x.rows(), d.x.cols())?
+    d.meta = meta
+    1
+}
+
+/// Sets the sizes of the query groups.
+@export("orge_data_set_groups")
+pub fn data_set_groups(data: u64, sizes: [u32], mut error: [u8]) -> i32 {
+    let d = std.hot.try_box_take<Data>(data) ?? {
+        say(GONE, mut error)
+        return 0
+    }
+    let r = set_groups(mut d.set, sizes) catch { e => {
+        say(e.message, mut error)
+        0
+    } }
+    let _ = std.hot.try_box_put(data, move d)
+    r
+}
+
+priv fn set_groups(mut d: orge.data.Dataset, sizes: [u32]) -> i32 fails { orge.Error } {
+    let meta = d.meta.clone()
+    meta.group_ptr = orge.data.groups_from_sizes(sizes)?
+    meta.check(d.x.rows(), d.x.cols())?
+    d.meta = meta
+    1
+}
+
+/// Sets `feature_names` or `feature_types` (q, c, int, float, i) from comma-separated text.
+@export("orge_data_set_text")
+pub fn data_set_text(data: u64, name: [u8], value: [u8], mut error: [u8]) -> i32 {
+    let d = std.hot.try_box_take<Data>(data) ?? {
+        say(GONE, mut error)
+        return 0
+    }
+    let r = set_text(mut d.set, name, value) catch { e => {
+        say(e.message, mut error)
+        0
+    } }
+    let _ = std.hot.try_box_put(data, move d)
+    r
+}
+
+/// Makes a feature categorical, with one text per row: text `i` is the bytes `offsets[i]` to `offsets[i + 1]` of `bytes`, in UTF-8.
+/// An empty text is a missing value. The data must be dense.
+@export("orge_data_set_strings")
+pub fn data_set_strings(data: u64, feature: u64, offsets: [u64], bytes: [u8], mut error: [u8]) -> i32 {
+    let d = std.hot.try_box_take<Data>(data) ?? {
+        say(GONE, mut error)
+        return 0
+    }
+    let r = set_strings(mut d.set, feature, offsets, bytes) catch { e => {
+        say(e.message, mut error)
+        0
+    } }
+    let _ = std.hot.try_box_put(data, move d)
+    r
+}
+
+priv fn set_strings(mut d: orge.data.Dataset, feature: u64, offsets: [u64], bytes: [u8]) -> i32 fails { orge.Error } {
+    d.set_strings(feature, unpack(offsets, bytes)?)?
+    1
+}
+
+priv fn set_text(mut d: orge.data.Dataset, name: [u8], value: [u8]) -> i32 fails { orge.Error } {
+    let meta = d.meta.clone()
+    let parts: Vec<str> = [s.clone() for s in text_of(value)?.split(",")]
+    match text_of(name)? {
+        "feature_names" => meta.feature_names = parts
+        "feature_types" => meta.feature_types = [orge.data.FeatureType.parse(s)? for s in parts]
+        _ => fail orge.error("unknown field `${text_of(name)?}`")
+    }
+    meta.check(d.x.rows(), d.x.cols())?
+    d.meta = meta
+    1
+}
+
+@export("orge_data_free")
+pub fn data_free(data: u64) { let _ = std.hot.try_box_drop<Data>(data) }
+
+// ---- Training ----
+
+/// Prepares training. `params` has one `name=value` per line, with XGBoost's parameter names.
+/// `model` is a model to continue, or 0.
+@export("orge_trainer_new")
+pub fn trainer_new(params: [u8], data: u64, model: u64, mut error: [u8]) -> u64 {
+    let from: Option<orge.model.Model> = .None
+    if model != 0 {
+        let m = with_model(model, { m => m.clone() }) ?? {
+            say(GONE, mut error)
+            return 0
+        }
+        from = .Some(move m)
+    }
+    let d = std.hot.try_box_take<Data>(data) ?? {
+        say(GONE, mut error)
+        return 0
+    }
+    let made: Option<orge.train.Trainer> = .None
+    provide { std.tasks.PoolTasks } { made = prepare(params, d.set, move from) catch { e => {
+        say(e.message, mut error)
+        .None
+    } } }
+    let _ = std.hot.try_box_put(data, move d)
+    if move made is .Some(t) { keep(move t, mut error) } else { 0 }
+}
+
+priv fn prepare(params: [u8], d: orge.data.Dataset, move from: Option<orge.model.Model>) -> Option<orge.train.Trainer> needs { std.tasks.Tasks } fails { orge.Error } {
+    let p = orge.param.Params {}
+    for line in text_of(params)?.split("\n") {
+        if line.len() == 0 { continue }
+        let at = line.find("=") ?? fail orge.error("expected name=value, found `$line`")
+        p.set(line[0..at].clone(), line[at + 1..line.len()].clone())?
+    }
+    .Some(orge.train.Trainer.new(p, d, move from)?)
+}
+
+/// Trains one more round. Pass the data that the trainer was made with.
+/// `gradients` is empty, or your own gradient and hessian for each row and output.
+@export("orge_trainer_update")
+pub fn trainer_update(trainer: u64, data: u64, gradients: [f32], mut error: [u8]) -> i32 {
+    let t = std.hot.try_box_take<orge.train.Trainer>(trainer) ?? {
+        say(GONE, mut error)
+        return 0
+    }
+    let r: i32 = 0
+    if move std.hot.try_box_take<Data>(data) is .Some(d) {
+        provide { std.tasks.PoolTasks } { r = update(mut t, d.set, gradients) catch { e => {
+            say(e.message, mut error)
+            0
+        } } }
+        let _ = std.hot.try_box_put(data, move d)
+    } else { say(GONE, mut error) }
+    let _ = std.hot.try_box_put(trainer, move t)
+    r
+}
+
+priv fn update(mut t: orge.train.Trainer, d: orge.data.Dataset, gradients: [f32]) -> i32 needs { std.tasks.Tasks } fails { orge.Error } {
+    if d.x.rows() * t.model.outputs() != t.margins.len() || d.x.cols() != t.model.features { fail orge.error("this is not the data that the trainer was made with") }
+    if gradients.len() == 0 { t.update(d)? } else { t.update_with(d, std.slice.to_vec(gradients))? }
+    1
+}
+
+/// Copies the current margins of the training data to `out` and returns their number; too small an `out` is left as it is.
+@export("orge_trainer_margins")
+pub fn trainer_margins(trainer: u64, mut out: [f32]) -> u64 {
+    let v = std.hot.try_with_box<orge.train.Trainer, Vec<f32>>(trainer, { t => t.margins.clone() }) ?? return 0
+    if out.len() >= v.len() { for i in 0..v.len() { out[i] = v[i] } }
+    v.len()
+}
+
+/// A copy of the model as trained so far.
+@export("orge_trainer_model")
+pub fn trainer_model(trainer: u64, mut error: [u8]) -> u64 {
+    let m = std.hot.try_with_box<orge.train.Trainer, orge.model.Model>(trainer, { t => t.model.clone() }) ?? {
+        say(GONE, mut error)
+        return 0
+    }
+    keep_model(move m, mut error)
+}
+
+@export("orge_trainer_free")
+pub fn trainer_free(trainer: u64) { let _ = std.hot.try_box_drop<orge.train.Trainer>(trainer) }
+
+// ---- Models ----
+
+/// Reads a model file's bytes: XGBoost JSON or UBJSON.
+@export("orge_model_load")
+pub fn model_load(bytes: [u8], mut error: [u8]) -> u64 {
+    let m = orge.model.load(std.slice.to_vec(bytes)) catch { e => {
+        say(e.message, mut error)
+        return 0
+    } }
+    keep_model(move m, mut error)
+}
+
+priv fn saved(m: orge.model.Model, json: i32) -> Vec<u8> {
+    let none: Vec<u8> = []
+    if json == 2 { return m.to_native() }
+    if json == 0 { return m.to_ubjson() catch { _ => none } }
+    let text = m.to_json() catch { _ => return none }
+    std.bytes.of_str(text)
+}
+
+/// Writes the model as XGBoost JSON (`json` 1), XGBoost UBJSON (0) or an orge file (2) and returns the size in bytes, or 0 if the
+/// format cannot hold the model: only an orge file takes target statistics. Too small an `out` is left as it is,
+/// so call once with an empty one to learn the size.
+@export("orge_model_save")
+pub fn model_save(model: u64, json: i32, mut out: [u8]) -> u64 {
+    let v = with_model(model, { m => saved(m, json) }) ?? return 0
+    if out.len() >= v.len() { for i in 0..v.len() { out[i] = v[i] } }
+    v.len()
+}
+
+/// The number of outputs for each row, 0 for an invalid handle.
+@export("orge_model_outputs")
+pub fn model_outputs(model: u64) -> u64 { with_model(model, { m => m.outputs() }) ?? 0 }
+
+@export("orge_model_rounds")
+pub fn model_rounds(model: u64) -> u64 { with_model(model, { m => m.boosted_rounds() }) ?? 0 }
+
+@export("orge_model_free")
+pub fn model_free(model: u64) { if move remove<Held>(model) is .Some(h) { drop_held(move h) } }
+
+/// Predicts all rows with the rounds `first..last` (`last` 0 means all) and returns the number of values, 0 on failure.
+/// `kind`: 0 value, 1 margin, 2 contributions, 3 approximate contributions, 4 interactions, 5 leaves. Too small an `out` fails.
+@export("orge_model_predict")
+pub fn model_predict(model: u64, data: u64, kind: i32, first: u64, last: u64, mut out: [f32], mut error: [u8]) -> u64 {
+    provide { std.tasks.PoolTasks } { predict_into(model, data, kind, first, last, false, mut out, mut error) }
+}
+
+/// `orge_model_predict` with a limit on the number of threads (0 means all), for many calls: the model keeps its trees packed for the rounds
+/// last asked for, so later calls for values and margins do not prepare them again.
+@export("orge_model_predict_on")
+pub fn model_predict_on(model: u64, data: u64, kind: i32, first: u64, last: u64, threads: u64, mut out: [f32], mut error: [u8]) -> u64 {
+    provide { std.tasks.PoolTasks, orge.Threads(threads) } { predict_into(model, data, kind, first, last, true, mut out, mut error) }
+}
+
+priv fn predict_into(model: u64, data: u64, kind: i32, first: u64, last: u64, keep: bool, mut out: [f32], mut error: [u8]) -> u64 needs { std.tasks.Tasks } {
+    let .Some(m) = model_of(model) else {
+        say(GONE, mut error)
+        return 0
+    }
+    defer std.sync.Shared.release(move m)
+    let d = std.hot.try_box_take<Data>(data) ?? {
+        say(GONE, mut error)
+        return 0
+    }
+    let linear = m.with { m => m.booster == .GbLinear }
+    let r = if keep && !linear && (kind == 0 || kind == 1) { try predict_packed(model, m, d.set, kind, first, last) } else { m.with { m => try predict(m, d.set, kind, first, last) } }
+    let _ = std.hot.try_box_put(data, move d)
+    match r {
+        .Ok(v) => {
+            if v.len() > out.len() {
+                say("the result needs room for ${v.len()} values", mut error)
+                return 0
+            }
+            for i in 0..v.len() { out[i] = v[i] }
+            v.len()
+        }
+        .Err(e) => {
+            say(e.message, mut error)
+            0
+        }
+    }
+}
+
+// Values or margins with the trees that the model behind `handle` keeps packed, which are made if need be.
+priv fn predict_packed(handle: u64, m: std.sync.Shared<orge.model.Model>, d: orge.data.Dataset, kind: i32, first: u64, last: u64) -> Vec<f32> needs { std.tasks.Tasks } fails { orge.Error } {
+    let p = if move packed_of(handle, first, last) is .Some(p) { move p } else {
+        let p = std.sync.Shared.new((m.with { m => try orge.predict.Predictor.new(m, first, last) })?)
+        if move take<Held>(handle) is .Some(h) {
+            let old = std.mem.replace(mut h.packed, .Some(p.share()))
+            h.first = first
+            h.last = last
+            put(handle, move h)
+            if move old is .Some(o) { std.sync.Shared.release(move o) }
+        }
+        move p
+    }
+    let r = p.with { p => if kind == 0 { try p.batch(d) } else { try p.batch_margins(d) } }
+    std.sync.Shared.release(move p)
+    r?
+}
+
+priv fn packed_of(handle: u64, first: u64, last: u64) -> Option<std.sync.Shared<orge.predict.Predictor>> {
+    let .Some(h) = take<Held>(handle) else { return .None }
+    let p = if h.first == first && h.last == last && h.packed is .Some(p) { Option.Some(p.share()) } else { Option<std.sync.Shared<orge.predict.Predictor>>.None }
+    put(handle, move h)
+    move p
+}
+
+priv fn predict(m: orge.model.Model, d: orge.data.Dataset, kind: i32, first: u64, last: u64) -> Vec<f32> needs { std.tasks.Tasks } fails { orge.Error } {
+    match kind {
+        0 => orge.predict.predict(m, d, first, last)?
+        1 => orge.predict.margins(m, d, first, last)?
+        2 => orge.explain.contributions(m, d, false, first, last)?
+        3 => orge.explain.contributions(m, d, true, first, last)?
+        4 => orge.explain.interactions(m, d, first, last)?
+        5 => [n.to_f32() for n in orge.explain.leaves(m, d, first, last)?]
+        _ => fail orge.error("unknown kind of prediction: $kind")
+    }
+}
+
+// ---- Rows without a dataset ----
+
+/// Packs a tree model for predicting single rows and small batches quickly.
+@export("orge_predictor_new")
+pub fn predictor_new(model: u64, mut error: [u8]) -> u64 {
+    let made = with_model(model, { m => try orge.predict.Predictor.new(m) }) ?? {
+        say(GONE, mut error)
+        return 0
+    }
+    match move made {
+        .Ok(p) => match move std.hot.try_box_new_shared(std.sync.Shared.new(move p)) {
+            .Ok(h) => h
+            .Err(p) => {
+                std.sync.Shared.release(move p)
+                say("too many handles", mut error)
+                0
+            }
+        }
+        .Err(e) => {
+            say(e.message, mut error)
+            0
+        }
+    }
+}
+
+// The predictor behind a handle, as [[model_of]].
+priv fn predictor_of(handle: u64) -> Option<std.sync.Shared<orge.predict.Predictor>> {
+    let .Some(kept) = take<std.sync.Shared<orge.predict.Predictor>>(handle) else { return .None }
+    let p = kept.share()
+    if move std.hot.try_box_put(handle, move kept) is .Some(lost) { std.sync.Shared.release(move lost) }
+    .Some(move p)
+}
+
+/// Predicts one row. `out` has exactly one slot per output. With `margin` 1 the objective's transform is left out.
+/// Returns 1 on success.
+@export("orge_predictor_row")
+pub fn predictor_row(predictor: u64, row: [f32], margin: i32, mut out: [f32]) -> i32 {
+    let .Some(p) = predictor_of(predictor) else { return 0 }
+    let r = p.with { p => try { if margin != 0 { p.margin(row, mut out)? } else { p.value(row, mut out)? } } }
+    std.sync.Shared.release(move p)
+    if r is .Ok(_) { 1 } else { 0 }
+}
+
+/// Predicts a dense batch, row by row in `values`; NaN is a missing value. `out` has one slot per row and output, and says how many
+/// rows there are. `threads` 0 means all; few rows never use more than one. Returns 1 on success.
+@export("orge_predictor_rows")
+pub fn predictor_rows(predictor: u64, values: [f32], margin: i32, threads: u64, mut out: [f32]) -> i32 {
+    let none: [u8; 1] = [0]
+    provide { std.tasks.PoolTasks, orge.Threads(threads) } { predict_rows(predictor, values, margin, mut out, mut none) }
+}
+
+/// `orge_predictor_rows` with a message on failure.
+@export("orge_predictor_batch")
+pub fn predictor_batch(predictor: u64, values: [f32], margin: i32, threads: u64, mut out: [f32], mut error: [u8]) -> i32 {
+    provide { std.tasks.PoolTasks, orge.Threads(threads) } { predict_rows(predictor, values, margin, mut out, mut error) }
+}
+
+priv fn predict_rows(predictor: u64, values: [f32], margin: i32, mut out: [f32], mut error: [u8]) -> i32 needs { std.tasks.Tasks } {
+    let .Some(p) = predictor_of(predictor) else {
+        say(GONE, mut error)
+        return 0
+    }
+    let r = p.with { p => try { if margin != 0 { p.margins_of(values, mut out)? } else { p.values_of(values, mut out)? } } }
+    std.sync.Shared.release(move p)
+    if r is .Err(e) {
+        say(e.message, mut error)
+        return 0
+    }
+    1
+}
+
+@export("orge_predictor_free")
+pub fn predictor_free(predictor: u64) {
+    if move remove<std.sync.Shared<orge.predict.Predictor>>(predictor) is .Some(p) { std.sync.Shared.release(move p) }
+}

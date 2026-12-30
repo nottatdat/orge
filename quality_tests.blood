@@ -1,0 +1,79 @@
+/// Accuracy on small parts of public datasets, against the scores of XGBoost 3.5.0 and CatBoost 1.2.10 with the same settings
+/// (tests/fixtures/make_quality.py). Means over five seeds; orge may be at most a little worse; `compare` has the bounds.
+namespace orge.quality_tests
+
+const DIR: str = "tests/fixtures/quality/"
+
+priv fn floats(name: str) -> orge.io.Array needs { std.sys.Fs } fails { orge.Error } {
+    orge.io.parse_npy(std.sys.Fs.read("$DIR$name.npy") catch { _ => fail orge.error("cannot read the fixture $name") })?
+}
+
+// The words after a set's name in scores.txt: the reference scores, or the parameters.
+priv fn words(name: str, settings: bool) -> Vec<(str, str)> needs { std.sys.Fs } fails { orge.Error } {
+    let bytes = std.sys.Fs.read("${DIR}scores.txt") catch { _ => fail orge.error("cannot read the scores") }
+    let text = bytes.to_str() catch { _ => fail orge.error("not text") }
+    let out: Vec<(str, str)> = []
+    for l in text.split("\n") {
+        if !l.starts_with("$name ") { continue }
+        let after = false
+        for w in l.split(" ") {
+            if w == "|" { after = true }
+            let at = w.find("=") ?? continue
+            if after == settings { out.push((w[0..at].clone(), w[at + 1..w.len()].clone())) }
+        }
+    }
+    out
+}
+
+priv fn load(name: str, part: str, groups: str) -> orge.data.Dataset needs { std.sys.Fs } fails { orge.Error } {
+    let meta = orge.data.Meta { labels: floats("$name.y$part")?.values }
+    if groups.len() != 0 {
+        meta.group_ptr = [0u32]
+        let end: u32 = 0
+        for g in floats(groups)?.values {
+            end += g.to_u32()
+            meta.group_ptr.push(end)
+        }
+    }
+    orge.data.Dataset.new(floats("$name.x$part")?.to_matrix()?, meta)?
+}
+
+// Trains with five seeds and compares each mean score with the reference.
+priv fn compare(name: str, ranked: bool) needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } fails { orge.Error } {
+    let (d, t) = (load(name, "", if ranked { "$name.g" } else { "" })?, load(name, "t", if ranked { "$name.gt" } else { "" })?)
+    let want = words(name, false)?
+    assert want.len() > 0
+    let sums = Vec.filled<f64>(want.len(), 0.0)
+    for seed in 0..5u64 {
+        let p = orge.param.Params {}
+        let rounds: u64 = 0
+        for w in words(name, true)? {
+            if w.0 == "rounds" { rounds = std.num.parse_u64(w.1) catch { _ => fail orge.error("bad number of rounds") } } else { if w.0 != "nthread" && w.0 != "feature_types" { p.set(w.0, w.1)? } }
+            if w.0 == "feature_types" {
+                let types: Vec<orge.data.FeatureType> = [if c == "c" { .Categorical } else { .Quantitative } for c in w.1.split(",")]
+                d.meta.feature_types = types.clone()
+                t.meta.feature_types = types
+            }
+        }
+        p.set("seed", "$seed")?
+        let m = orge.train.train(p, d, rounds)?
+        let out = orge.predict.predict(m, t)?
+        for i in 0..want.len() {
+            sums[i] += orge.metric.Metric.parse(want[i].0, p)?.eval(out, t.meta, t.x.rows(), out.len() / t.x.rows())? / 5.0
+        }
+    }
+    for i in 0..want.len() {
+        let reference = std.num.parse_f64(want[i].1) catch { _ => fail orge.error("bad reference score") }
+        let ok = match want[i].0 {
+            "auc" => sums[i] >= reference - 0.002
+            "ndcg@10" => sums[i] >= reference - 0.003
+            _ => sums[i] <= reference * 1.01
+        }
+        if !ok { std.test.fail_msg("$name ${want[i].0}: ${sums[i]}, the reference has $reference") }
+    }
+}
+
+test "regression is as accurate as XGBoost" { provide { std.sys.Host, std.tasks.PoolTasks } { compare("abalone", false)? } }
+test "classification with many classes is as accurate as XGBoost" { provide { std.sys.Host, std.tasks.PoolTasks } { compare("letters", false)? } }
+test "ranking is as accurate as XGBoost" { provide { std.sys.Host, std.tasks.PoolTasks } { compare("ranking", true)? } }
+test "binary classification with categories is as accurate as CatBoost" { provide { std.sys.Host, std.tasks.PoolTasks } { compare("adult", false)? } }

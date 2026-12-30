@@ -1,0 +1,47 @@
+/// Trains on text categories and a number, stops early, saves the model, and predicts one row: `blood run orge_examples.main`.
+namespace orge_examples
+
+const TOWNS: [str; 4] = ["Hanoi", "Hue", "Oslo", "Lima"]
+
+// Rows whose label depends on the town and on the number.
+priv fn data(rows: u64, seed: u64) -> orge.data.Dataset fails { orge.Error } {
+    let r = orge.symmetric.Rng { state: seed }
+    let (values, towns, labels): (Vec<f32>, Vec<str>, Vec<f32>) = ([], [], [])
+    for _i in 0..rows {
+        let (town, x) = (r.next() % 4, r.unit())
+        values.push(0.0f32)
+        values.push(x.to_f32())
+        towns.push(TOWNS[town].clone())
+        labels.push(if (town < 2) == (x < 0.7) && r.unit() < 0.95 { 1.0f32 } else { 0.0f32 })
+    }
+    let d = orge.data.Dataset.new(orge.data.Matrix.dense(values, rows, 2)?, orge.data.Meta { labels })?
+    d.set_strings(0, towns)?
+    d
+}
+
+priv fn example() needs { std.tasks.Tasks, std.sys.Stdio } fails { orge.Error } {
+    let p = orge.param.Params {}
+    for (key, value) in [("objective", "binary:logistic"), ("grow_policy", "symmetric"), ("depth", "4"), ("learning_rate", "0.1"), ("eval_metric", "auc")] { p.set(key, value)? }
+
+    // A run does one round at a time, so the caller can look at the scores or stop whenever it wants.
+    let run = orge.fit.Run.new(p, data(5000, 1)?, orge.fit.Options { rounds: 200, early_stop: .Some(orge.fit.EarlyStop { rounds: 20 }) })?
+    run.watch("valid", data(2000, 2)?)?
+    while run.next()? {}
+    let last = run.history.len() - 1
+    std.sys.Stdio.eprintln("rounds ${last + 1}, last AUC ${run.history[last][0].value}")
+    let model = run.finish()?
+
+    let copy = orge.model.load(model.to_native())?
+    let test_data = data(1000, 3)?
+    assert orge.predict.predict(copy, test_data)? == orge.predict.predict(model, test_data)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        example() catch { e => {
+            std.sys.Stdio.eprintln("example: ${e.message}")
+            return 1
+        } }
+        0
+    }
+}

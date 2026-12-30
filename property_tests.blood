@@ -1,0 +1,615 @@
+/// Properties that must hold for any data: optimal splits, exact statistics, sums of contributions, independence from threads
+/// and storage, gradients against numeric derivatives.
+namespace orge.properties
+
+priv fn normal(mut r: orge.num.Mt19937) -> f32 {
+    let u = 1.0 - r.unit_f64()
+    ((-2.0 * std.f64.ln(u)).sqrt() * std.f64.cos(6.283185307179586 * r.unit_f64())).to_f32()
+}
+
+// Random data with missing values; the last column is categorical.
+priv fn data(seed: u64, rows: u64, classes: u64 = 2) -> orge.data.Dataset fails { orge.Error } {
+    let r = orge.num.Mt19937.new(seed.to_u32() + 77)
+    let x: Vec<f32> = []
+    let meta = orge.data.Meta { feature_types: [.Quantitative, .Quantitative, .Quantitative, .Categorical] }
+    for _i in 0..rows {
+        let a = normal(mut r)
+        let b = (normal(mut r) * 4.0f32).round()
+        let c = r.below_eq(9).to_f32()
+        x.push(if r.unit_f64() < 0.1 { std.f32.NAN } else { a })
+        x.push(if r.unit_f64() < 0.2 { std.f32.NAN } else { b })
+        x.push(normal(mut r))
+        x.push(c)
+        let s = a + b * 0.3f32 + (if c % 3.0f32 == 1.0f32 { 1.5f32 } else { 0.0f32 }) + normal(mut r) * 0.5f32
+        meta.labels.push(if classes == 0 { s } else { orge.num.sigmoid(s) * classes.to_f32() }.min(if classes == 0 { 1.0e9f32 } else { classes.to_f32() - 0.5f32 }))
+        if classes > 0 { meta.labels[meta.labels.len() - 1] = meta.labels[meta.labels.len() - 1].floor() }
+        meta.weights.push(0.5f32 + r.unit_f32())
+    }
+    orge.data.Dataset.new(orge.data.Matrix.dense(x, rows, 4)?, meta)?
+}
+
+priv fn params(text: str) -> orge.param.Params fails { orge.Error } {
+    let p = orge.param.Params {}
+    for t in text.split(" ") {
+        let at = t.find("=") ?? continue
+        p.set(t[0..at].clone(), t[at + 1..t.len()].clone())?
+    }
+    p
+}
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol * (1.0 + b.abs()) }
+
+test "every node holds the sums of its rows and the best split" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        // Growing builds one child's histogram and gets the other by subtraction, so this checks both.
+        let d = data(seed, 400)?
+        let grow = if seed % 2 == 0 { "max_depth=5" } else { "grow_policy=lossguide max_depth=0 max_leaves=20" }
+        let p = params("objective=binary:logistic lambda=0.7 min_child_weight=2 max_cat_to_onehot=20 $grow")?
+        let t = orge.train.Trainer.new(p, d)?
+        t.update(d)?
+        let g = Vec.filled<f32>(800, 0.0f32)
+        let start = orge.predict.starting_margins(t.model, d)?
+        let o = t.model.objective.clone()
+        let rng = orge.num.Mt19937.new(0)
+        o.gradients(start, d.meta, 400, mut rng, mut g)
+        let tree = t.model.trees[0].clone()
+        let bins = orge.bins.build(d.x, d.meta, 256)?
+        let row = Vec.filled<f32>(4, 0.0f32)
+        for n in 0..tree.nodes() {
+            // The rows that reach the node.
+            let own: Vec<u64> = []
+            let (sg, sh) = (0.0f64, 0.0f64)
+            for r in 0..400u64 {
+                d.x.fill_row(r, mut row)
+                let at: u64 = 0
+                while at != n && !tree.is_leaf(at) { at = tree.next(at, row[tree.feature[at].to_u64()]) }
+                if at == n {
+                    own.push(r)
+                    sg += g[2 * r].to_f64()
+                    sh += g[2 * r + 1].to_f64()
+                }
+            }
+            assert near(tree.cover[n].to_f64(), sh, 1.0e-5)
+            assert near(tree.weight[n].to_f64(), -sg / (sh + 0.7), 1.0e-5)
+            if tree.is_leaf(n) {
+                assert near(tree.cond[n].to_f64(), -0.3 * sg / (sh + 0.7), 1.0e-5)
+                continue
+            }
+            // Every other split of these rows is at most as good.
+            let best: f64 = 0.0
+            for f in 0..4u64 {
+                for c in bins.cuts.of(f) {
+                    for missing_left in [false, true] {
+                        let (lg, lh) = (0.0f64, 0.0f64)
+                        for r in own {
+                            let v = d.x.at(r, f)
+                            let left = if v.is_nan() { missing_left } else if f == 3 { v != c } else { v < c }
+                            if left {
+                                lg += g[2 * r].to_f64()
+                                lh += g[2 * r + 1].to_f64()
+                            }
+                        }
+                        if lh < 2.0 || sh - lh < 2.0 { continue }
+                        let gain = lg * lg / (lh + 0.7) + (sg - lg) * (sg - lg) / (sh - lh + 0.7) - sg * sg / (sh + 0.7)
+                        if gain > best { best = gain }
+                    }
+                }
+            }
+            assert near(tree.gain[n].to_f64(), best, 1.0e-4)
+        }
+    }
+}
+
+test "contributions add up to the margins" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let kinds = [
+            "objective=binary:logistic max_depth=5", "objective=multi:softprob num_class=3 max_depth=3", "booster=dart rate_drop=0.5 max_depth=4",
+            "booster=gblinear", "tree_method=approx max_depth=4", "objective=multi:softprob num_class=3 multi_strategy=multi_output_tree max_depth=3",
+            "grow_policy=lossguide max_leaves=25 max_depth=0 subsample=0.5", "num_parallel_tree=3 max_depth=3",
+        ]
+        let d = data(seed, 300, if seed == 1 || seed == 5 { 3 } else { 2 })?
+        if seed == 3 { d.meta.feature_types = [] }
+        let m = orge.train.train(params(kinds[seed % 8])?, d, 5)?
+        let margins = orge.predict.margins(m, d)?
+        let k = m.outputs()
+        let c = orge.explain.contributions(m, d)?
+        for i in 0..300 * k {
+            let sum: f64 = 0.0
+            for f in 0..5u64 { sum += c[i * 5 + f].to_f64() }
+            assert near(sum, margins[i].to_f64(), 2.0e-5)
+        }
+        // Vector leaves have no approximate contributions, and linear models no interactions.
+        if seed == 3 || seed == 5 { return }
+        let a = orge.explain.contributions(m, d, true)?
+        let x = orge.explain.interactions(m, d)?
+        for i in 0..300 * k {
+            let sum: f64 = 0.0
+            for f in 0..5u64 {
+                sum += a[i * 5 + f].to_f64()
+                let line: f64 = 0.0
+                for j in 0..5u64 {
+                    line += x[(i * 5 + f) * 5 + j].to_f64()
+                    assert near(x[(i * 5 + f) * 5 + j].to_f64(), x[(i * 5 + j) * 5 + f].to_f64(), 1.0e-5)
+                }
+                assert near(line, c[i * 5 + f].to_f64(), 2.0e-5)
+            }
+            assert near(sum, margins[i].to_f64(), 2.0e-5)
+        }
+    }
+}
+
+test "models do not depend on the number of threads" {
+    provide { std.tasks.PoolTasks } {
+        let d = data(3, 20000)?
+        for text in ["max_depth=6 subsample=0.8", "tree_method=approx max_depth=4", "tree_method=exact max_depth=4", "booster=gblinear updater=coord_descent", "objective=multi:softprob num_class=2 multi_strategy=multi_output_tree max_depth=4"] {
+            let first = ""
+            for n in [1u64, 2, 3, 4] {
+                let e = d.clone()
+                if text.starts_with("tree_method=exact") || text.starts_with("booster") { e.meta.feature_types = [] }
+                let got = orge.train.train(params("$text nthread=$n")?, e, 3)?.to_json()?
+                if n == 1 { first = move got } else { assert got == first }
+            }
+        }
+    }
+}
+
+test "batches, sparse storage and single rows agree with the dense matrix" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let d = data(seed, 1000)?
+        let p = params("objective=binary:logistic max_depth=5")?
+        let m = orge.train.train(p, d, 4)?
+        // The same data as sparse rows.
+        let (ptr, idx, val): (Vec<u64>, Vec<u32>, Vec<f32>) = ([0], [], [])
+        for r in 0..1000u64 {
+            for c in 0..4u64 { if !d.x.at(r, c).is_nan() {
+                idx.push(c.to_u32())
+                val.push(d.x.at(r, c))
+            } }
+            ptr.push(idx.len())
+        }
+        let s = orge.data.Dataset.new(orge.data.Matrix.csr(ptr, idx, val, 4)?, d.meta.clone())?
+        assert orge.train.train(p, s, 4)?.to_json()? == m.to_json()?
+        for threshold in [0.2f64, 1.0] {
+            // In batches of uneven size.
+            let b = orge.batches.Builder.new(256, threshold)
+            while b.next_pass() {
+                let at: u32 = 0
+                while at < 1000 {
+                    let end = if at + 130 + 7 * seed.to_u32() < 1000 { at + 130 + 7 * seed.to_u32() } else { 1000 }
+                    b.add(d.select([i for i in at..end])?)?
+                    at = end
+                }
+            }
+            let q = b.finish()?
+            let t = orge.train.Trainer.quantized(p, q.data, move q.bins)?
+            for _i in 0..4 { t.update(q.data)? }
+            assert t.model.to_json()? == m.to_json()?
+        }
+        let want = orge.predict.predict(m, d)?
+        assert orge.predict.predict(m, s)? == want
+        let one = orge.predict.Predictor.new(m)?
+        // A kept predictor answers batches the same way, every time, and refuses the wrong width.
+        assert one.batch(d)? == want
+        assert one.batch(s)? == want
+        assert one.batch_margins(d)? == orge.predict.margins(m, d)?
+        assert orge.predict.Predictor.new(m, 1, 3)?.batch(d)? == orge.predict.predict(m, d, 1, 3)?
+        let narrow = orge.data.Dataset.new(orge.data.Matrix.csr([0, 1], [0], [1.0], 3)?, orge.data.Meta {})?
+        assert (one.batch(narrow) catch { _ => [] }).len() == 0
+        let row = Vec.filled<f32>(4, 0.0f32)
+        let out: Vec<f32> = [0.0]
+        for r in 0..1000u64 {
+            d.x.fill_row(r, mut row)
+            one.value(row, mut out)?
+            assert out[0] == want[r]
+        }
+        assert (one.value(row[0..3], mut out) catch { _ => { out[0] = 7.0 } }) == ()
+        assert out[0] == 7.0f32
+    }
+}
+
+test "any batch size gives a row the same bits" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        // With a categorical feature and without one; a categorical split takes another walk.
+        for text in ["max_depth=4", "max_depth=7", "max_depth=0 max_leaves=40 grow_policy=lossguide", "max_depth=4 objective=multi:softprob num_class=3"] { for numeric in [false, true] {
+            let d = data(seed, 700, if text.contains("num_class") { 3 } else { 0 })?
+            if numeric { d.meta.feature_types = [] }
+            let m = orge.train.train(params(text)?, d, 21)?
+            let p = orge.predict.Predictor.new(m)?
+            let k = p.outputs()
+            // Infinite values are not missing ones.
+            let x = Vec.filled<f32>(2800, 0.0f32)
+            for r in 0..700u64 { d.x.fill_row(r, mut x[r * 4..r * 4 + 4]) }
+            for i in 0..90u64 { x[i * 31] = if i % 2 == 0 { std.f32.INFINITY } else { -std.f32.INFINITY } }
+            let want = Vec.filled<f32>(700 * k, 0.0f32)
+            for r in 0..700u64 { p.margin(x[r * 4..r * 4 + 4], mut want[r * k..(r + 1) * k])? }
+            // One row alone, by the plain definition of a tree.
+            for r in 0..60u64 { for g in 0..k {
+                let sum = m.base_margin()?[g]
+                for t in 0..m.trees.len() { if m.groups[t].to_u64() == g { sum += m.trees[t].cond[m.trees[t].find_leaf(x[r * 4..r * 4 + 4])] } }
+                assert want[r * k + g] == sum
+            } }
+            for size in [1u64, 2, 7, 8, 9, 16, 23, 24, 31, 64, 65, 200, 700] {
+                let got = Vec.filled<f32>(700 * k, 0.0f32)
+                let at: u64 = 0
+                while at < 700 {
+                    let end = if at + size < 700 { at + size } else { 700 }
+                    p.margins_of(x[at * 4..end * 4], mut got[at * k..end * k])?
+                    at = end
+                }
+                assert got == want
+            }
+        } }
+    }
+}
+
+test "slices, continued training and your own gradients" {
+    provide { std.tasks.PoolTasks } {
+        let d = data(1, 500, 0)?
+        let p = params("max_depth=4 base_score=0.25")?
+        let m = orge.train.train(p, d, 6)?
+        assert orge.predict.margins(m.slice(1, 4)?, d)? == orge.predict.margins(m, d, 1, 4)?
+        assert m.slice(0, 6, 2)?.boosted_rounds() == 3
+        assert (m.slice(2, 9) catch { _ => m.slice(0, 0) catch { _ => m.clone() } }).boosted_rounds() != 7
+        // Three rounds, then three more from the saved model.
+        let t = orge.train.Trainer.new(p, d, .Some(orge.model.load(orge.train.train(p, d, 3)?.to_ubjson()?)?))?
+        for _i in 0..3 { t.update(d)? }
+        assert t.model.to_json()? == m.to_json()?
+        // Squared error by hand.
+        let r = orge.fit.Run.new(p, d.clone(), orge.fit.Options { rounds: 50, early_stop: .Some(orge.fit.EarlyStop { rounds: 2 }) })?
+        let n: u64 = 0
+        while n < 6 {
+            let g: Vec<f32> = []
+            for i in 0..500u64 {
+                g.push((r.trainer.margins[i] - d.meta.labels[i]) * d.meta.weights[i])
+                g.push(d.meta.weights[i])
+            }
+            assert r.next_with(move g)?
+            n += 1
+            // A score of our own that is best in the fourth round.
+            r.add_score("mine", "distance", if n < 4 { 10.0 - n.to_f64() } else { n.to_f64() })
+        }
+        let mine = r.trainer.model.clone()
+        for key in ["best_score", "best_iteration"] { mine.set_attribute(key, .None) }
+        assert mine.to_json()? == m.to_json()?
+        assert !r.next()?
+        assert (r.best() ?? (9u64, 9.0f64)) == (3u64, 4.0f64)
+        assert (t.update_with(d, [1.0, 2.0]) catch { _ => { n = 99 } }) == () && n == 99
+    }
+}
+
+// Losses in plain f64, to differentiate numerically.
+priv fn loss(name: str, x: f64, y: f64) -> f64 {
+    let p = 1.0 / (1.0 + std.f64.exp(-x))
+    match name {
+        "reg:squarederror" => 0.5 * (x - y) * (x - y)
+        "reg:squaredlogerror" => 0.5 * (std.f64.ln(x + 1.0) - std.f64.ln(y + 1.0)) * (std.f64.ln(x + 1.0) - std.f64.ln(y + 1.0))
+        "binary:logistic" | "reg:logistic" | "binary:logitraw" => -(y * std.f64.ln(p) + (1.0 - y) * std.f64.ln(1.0 - p))
+        "reg:pseudohubererror" => (1.0 + (x - y) * (x - y)).sqrt() - 1.0
+        "count:poisson" => std.f64.exp(x) - y * x
+        "reg:gamma" => y * std.f64.exp(-x) + x
+        "reg:tweedie" => -y * std.f64.exp(-0.5 * x) / -0.5 + std.f64.exp(0.5 * x) / 0.5
+        "reg:expectileerror" => (if y >= x { 0.3 } else { 0.7 }) * (x - y) * (x - y) / 2.0
+        _ => 0.0
+    }
+}
+
+test "gradients are the derivatives of the losses" {
+    provide { std.tasks.PoolTasks } {
+        for name in ["reg:squarederror", "reg:squaredlogerror", "binary:logistic", "reg:logistic", "binary:logitraw", "reg:pseudohubererror", "count:poisson", "reg:gamma", "reg:tweedie", "reg:expectileerror"] {
+            // (Absolute and quantile error are smoothed by a scale taken from the data; the fixtures cover them.)
+            let o = orge.obj.Objective.of(params("objective=$name expectile_alpha=0.3")?)?
+            let (xs, ys, ws): (Vec<f32>, Vec<f32>, Vec<f32>) = ([], [], [])
+            for i in 0..60 {
+                xs.push(i.to_f32() / 20.0f32 - (if name == "reg:squaredlogerror" { 0.5f32 } else { 1.52f32 }))
+                ys.push(if name.starts_with("binary") { (i % 2).to_f32() } else { (i * 7 % 10).to_f32() / 10.0f32 + 0.03f32 })
+                ws.push(1.0f32 + (i % 3).to_f32())
+            }
+            let meta = orge.data.Meta { labels: ys.clone(), weights: ws.clone() }
+            let g = Vec.filled<f32>(120, 0.0f32)
+            let rng = orge.num.Mt19937.new(0)
+            o.gradients(xs, meta, 60, mut rng, mut g)
+            for i in 0..60u64 {
+                let (x, y, w) = (xs[i].to_f64(), ys[i].to_f64(), ws[i].to_f64())
+                let e: f64 = 1.0e-4
+                // No derivative at a corner.
+                if (x - y).abs() < 2.0 * e { continue }
+                let slope = w * (loss(name, x + e, y) - loss(name, x - e, y)) / (2.0 * e)
+                if !near(g[2 * i].to_f64(), slope, 1.0e-4) { std.test.fail_msg("$name at $x, $y: gradient ${g[2 * i]}, slope $slope") }
+                // XGBoost uses other hessians for the losses with a corner, for pseudo-Huber (an upper bound), for Poisson (a margin of safety) and squared log error (a floor).
+                if name == "reg:pseudohubererror" || name == "count:poisson" || name == "reg:squaredlogerror" || name == "reg:gamma" { continue }
+                let bend = w * (loss(name, x + e, y) + loss(name, x - e, y) - 2.0 * loss(name, x, y)) / (e * e)
+                if !near(g[2 * i + 1].to_f64(), bend, 1.0e-3) { std.test.fail_msg("$name at $x, $y: hessian ${g[2 * i + 1]}, curvature $bend") }
+            }
+        }
+    }
+}
+
+test "text formats" {
+    let c = orge.io.parse_csv(std.bytes.of_str("1,2.5,\n0,-1,3\r\n\n1,nan,4"))?
+    assert c.x.rows() == 3 && c.x.cols() == 2 && c.meta.labels == [1.0f32, 0.0, 1.0]
+    assert c.x.at(0, 1).is_nan() && c.x.at(1, 1) == 3.0f32 && c.x.at(2, 0).is_nan()
+    let l = orge.io.parse_libsvm(std.bytes.of_str("1:0.5 qid:3 0:1.5 4:2 # note\n0:2 qid:3 2:-1\n1:1 qid:7\n"))?
+    assert l.x.rows() == 3 && l.x.cols() == 5 && l.meta.group_ptr == [0u32, 2, 3] && l.meta.weights == [0.5f32, 2.0, 1.0]
+    assert l.x.at(0, 4) == 2.0f32 && l.x.at(1, 0).is_nan()
+    for bad in ["1,2\n1,2,3", "1,x", "a"] { assert refused(orge.io.parse_csv(std.bytes.of_str(bad)) catch { _ => null_set() }) }
+    for bad in ["1 3", "1 x:1", "1 99999999999:1", "1 0:1 0:2", "1 qid:3\n1", "1 qid:3\n1 qid:2", "1 0:1e99"] { assert refused(orge.io.parse_libsvm(std.bytes.of_str(bad)) catch { _ => null_set() }) }
+}
+
+priv fn null_set() -> orge.data.Dataset { orge.data.Dataset { x: orge.data.Matrix.shape(0, 1), meta: orge.data.Meta {} } }
+priv fn refused(d: orge.data.Dataset) -> bool { d.x.is_hollow() }
+
+test "very deep trees" {
+    provide { std.tasks.PoolTasks } {
+        // Every split takes one row off, which gives a chain.
+        let n: u64 = 6000
+        let x: Vec<f32> = [i.to_f32() for i in 0..n]
+        let y: Vec<f32> = [std.f64.exp(i.to_f64() * 0.006).to_f32() for i in 0..n]
+        let d = orge.data.Dataset.new(orge.data.Matrix.dense(x, n, 1)?, orge.data.Meta { labels: y })?
+        let m = orge.train.train(params("grow_policy=lossguide max_depth=0 max_leaves=0 max_bin=8000 min_child_weight=0 lambda=0")?, d, 1)?
+        let deep = m.trees[0].max_depth()
+        assert deep > 20
+        // A chain of 20000 splits, as a file.
+        let j = m.slice(0, 1)?
+        let t = orge.tree.Tree.new(1, 1)
+        let at: u64 = 0
+        for i in 0..20000 { at = t.split(at, orge.tree.Split { feature: 0, cond: i.to_f32(), default_left: true, is_cat: false, categories: [], gain: 1.0 }) + 1 }
+        j.trees = [t]
+        let k = orge.model.load(j.to_ubjson()?)?
+        assert k.trees[0].max_depth() == 20000
+        assert orge.predict.margins(k, d)?.len() == n
+        assert orge.explain.leaves(k, d)?.len() == n
+        // Contributions need recursion, so they refuse such depths; the text dump must not overflow the stack either.
+        let refused = false
+        let _ = orge.explain.contributions(k, d) catch { _ => {
+            refused = true
+            Vec.filled<f32>(0, 0.0f32)
+        } }
+        assert refused
+        for f in [orge.dump.Format.Text, orge.dump.Format.Json, orge.dump.Format.Dot] {
+            let _ = orge.dump.file(k, orge.dump.FeatureMap.of(k), f) catch { _ => "" }
+        }
+    }
+}
+
+test "categories in another order, and your own folds" {
+    provide { std.tasks.PoolTasks } {
+        // The same rows with the texts numbered in another order must be recoded, for all tree types.
+        let names = ["b", "d", "a", "e", "c"]
+        let rows: Vec<u64> = [(i * 7 + i / 3) % 5 for i in 0..200u64]
+        let x: Vec<f32> = Vec.filled<f32>(400, 0.0f32)
+        for i in 0..200u64 { x[2 * i + 1] = (i % 13).to_f32() }
+        let back: Vec<f32> = Vec.filled<f32>(400, 0.0f32)
+        for i in 0..200u64 { back[2 * i + 1] = x[2 * (199 - i) + 1] }
+        let d = orge.data.Dataset.new(orge.data.Matrix.dense(x, 200, 2)?, orge.data.Meta { labels: [if r % 2 == 0 { 1.0f32 } else { 0.0f32 } for r in rows] })?
+        d.set_strings(0, [names[r].clone() for r in rows])?
+        let e = orge.data.Dataset.new(orge.data.Matrix.dense(back, 200, 2)?, orge.data.Meta {})?
+        e.set_strings(0, [names[rows[199 - i]].clone() for i in 0..200u64])?
+        for kind in ["max_depth=4", "tree_method=approx max_depth=3", "grow_policy=symmetric one_hot_max_size=10"] {
+            let m = orge.train.train(params("objective=binary:logistic $kind")?, d, 5)?
+            let (a, b) = (orge.predict.margins(m, d)?, orge.predict.margins(m, e)?)
+            for i in 0..200u64 { assert a[i] == b[199 - i] }
+            assert orge.explain.leaves(m, d)?[0] == orge.explain.leaves(m, e)?[199 * 5]
+        }
+        // Folds given by the caller are used as they are.
+        let train: Vec<u32> = [i for i in 0..150u32]
+        let test_rows: Vec<u32> = [i for i in 150..200u32]
+        let p = params("objective=binary:logistic max_depth=3")?
+        let all = orge.fit.cross_validate(p, d, orge.fit.CvOptions { run: orge.fit.Options { rounds: 4 }, own: [(train.clone(), test_rows.clone())] })?
+        let run = orge.fit.Run.new(p, d.select(train)?, orge.fit.Options { rounds: 4 })?
+        run.watch("test", d.select(test_rows)?)?
+        while run.next()? {}
+        for s in all { if s.data == "test" { for r in 0..4u64 { assert near(s.mean[r], run.history[r][0].value, 1.0e-6) } } }
+    }
+}
+
+test "dumps keep feature names in any language" {
+    provide { std.tasks.PoolTasks } {
+        let x: Vec<f32> = [i.to_f32() for i in 0..40u64]
+        let name = "tuổi \"x\""
+        let d = orge.data.Dataset.new(orge.data.Matrix.dense(x, 40, 1)?, orge.data.Meta { labels: [if i < 20 { 0.0f32 } else { 1.0f32 } for i in 0..40u64], feature_names: [name] })?
+        let m = orge.train.train(params("max_depth=2")?, d, 1)?
+        let text = orge.dump.file(m, orge.dump.FeatureMap.of(m), .Json, false)?
+        assert text.contains("tuổi \\\"x\\\"")
+    }
+}
+
+test "approximate contributions of trees with empty leaves" {
+    provide { std.tasks.PoolTasks } {
+        // All nodes of a level of a symmetric tree split alike, so many leaves get no row.
+        let x: Vec<f32> = [((i * 7919) % 101).to_f32() for i in 0..600u64]
+        let y: Vec<f32> = [x[3 * i] + x[3 * i + 1] * 0.5f32 for i in 0..200u64]
+        let d = orge.data.Dataset.new(orge.data.Matrix.dense(x, 200, 3)?, orge.data.Meta { labels: y })?
+        let m = orge.train.train(params("grow_policy=symmetric depth=6 learning_rate=0.3")?, d, 5)?
+        let empty: u64 = 0
+        for t in m.trees { for n in 0..t.nodes() { if t.cover[n] == 0.0f32 { empty += 1 } } }
+        assert empty > 0
+        let margins = orge.predict.margins(m, d)?
+        let (exact, fast) = (orge.explain.contributions(m, d)?, orge.explain.contributions(m, d, true)?)
+        for r in 0..200u64 {
+            let sum: f64 = 0.0
+            for f in 0..4u64 { sum += fast[4 * r + f].to_f64() }
+            assert near(sum, margins[r].to_f64(), 1.0e-3)
+            assert near(fast[4 * r + 3].to_f64(), exact[4 * r + 3].to_f64(), 1.0e-3)
+        }
+    }
+}
+
+test "text for a numeric feature, and numbers for a text feature, are errors" {
+    provide { std.tasks.PoolTasks } {
+        let x: Vec<f32> = [(i % 7).to_f32() for i in 0..80u64]
+        let y: Vec<f32> = [(i % 2).to_f32() for i in 0..40u64]
+        let texts: Vec<str> = ["t${i % 3}" for i in 0..40u64]
+        let numeric = orge.data.Dataset.new(orge.data.Matrix.dense(x.clone(), 40, 2)?, orge.data.Meta { labels: y.clone() })?
+        let text = orge.data.Dataset.new(orge.data.Matrix.dense(x.clone(), 40, 2)?, orge.data.Meta { labels: y.clone() })?
+        text.set_strings(1, texts)?
+        let typed = orge.data.Dataset.new(orge.data.Matrix.dense(x.clone(), 40, 2)?, orge.data.Meta { labels: y, feature_types: [.Quantitative, .Quantitative] })?
+        let absent = orge.data.Dataset.new(orge.data.Matrix.dense(x, 40, 2)?, orge.data.Meta {})?
+        absent.set_strings(1, ["" for _i in 0..40u64])?
+        for kind in ["max_depth=3", "grow_policy=symmetric depth=3"] {
+            let p = params("objective=binary:logistic $kind")?
+            let (a, b) = (orge.train.train(p, numeric, 3)?, orge.train.train(p, text, 3)?)
+            let message = ""
+            let _ = orge.predict.margins(a, text) catch { e => {
+                message = e.message.clone()
+                Vec.filled<f32>(0, 0.0f32)
+            } }
+            assert message.contains("feature 1") && message.contains("not in the model")
+            message = ""
+            let _ = orge.predict.margins(b, typed) catch { e => {
+                message = e.message.clone()
+                Vec.filled<f32>(0, 0.0f32)
+            } }
+            assert message.contains("feature 1") && message.contains("not in the data")
+            // Bare numbers without types are the model's own codes, and texts that are all missing fit any model.
+            assert orge.predict.margins(b, numeric)?.len() == 40
+            assert orge.predict.margins(a, absent)?.len() == 40
+        }
+    }
+}
+
+// Two categorical columns with texts or bare codes and one number; labels are whole numbers, so that sums do not depend on the order.
+priv fn towns(rows: [u64], text: bool) -> orge.data.Dataset fails { orge.Error } {
+    let x: Vec<f32> = []
+    let (a, b): (Vec<str>, Vec<str>) = ([], [])
+    let y: Vec<f32> = []
+    for i in rows {
+        // Category k has about 1/k of the rows; 11 and 12 come equally often; the last column has a single category.
+        let k = if i % 40 < 2 { 11 + i % 2 } else { 240 / (1 + i * 7 % 60) % 30 }
+        let gone = i % 9 == 4
+        a.push(if gone { "" } else { "t${100 + k}" })
+        b.push(if i % 3 == 0 { "" } else { "one" })
+        x.push(if gone { std.f32.NAN } else { (100 + k).to_f32() })
+        x.push((i * 31 % 17).to_f32())
+        x.push(if i % 3 == 0 { std.f32.NAN } else { 1.0f32 })
+        y.push(((k * 5 % 7) + i % 4 + i % 3 * 2).to_f32())
+    }
+    let d = orge.data.Dataset.new(orge.data.Matrix.dense(x, rows.len(), 3)?, orge.data.Meta { labels: y, feature_types: [.Categorical, .Quantitative, .Categorical] })?
+    if text {
+        d.set_strings(0, a)?
+        d.set_strings(2, b)?
+    }
+    d
+}
+
+test "a limit on categories depends neither on the order of the rows nor on threads" {
+    provide { std.tasks.PoolTasks } {
+        let some: Vec<u64> = [i for i in 0..900u64]
+        let back: Vec<u64> = [(899 - i) * 7 % 900 for i in 0..900u64]
+        for text in [false, true] { for most in [1u64, 5u64, 12u64, 13u64, 1000u64] { for more in ["max_cat_to_onehot=2", "max_cat_to_onehot=100"] {
+            let p = params("max_categories=$most max_depth=5 base_score=0 learning_rate=0.5 lambda=0 nthread=1 $more")?
+            let q = params("max_categories=$most max_depth=5 base_score=0 learning_rate=0.5 lambda=0 nthread=7 $more")?
+            let m = orge.train.train(p, towns(some, text)?, 1)?
+            assert orge.train.train(q, towns(some, text)?, 1)?.to_json()? == m.to_json()?
+            assert orge.train.train(p, towns(back, text)?, 1)?.to_json()? == m.to_json()?
+            assert m.limit.known.len() == 2 && m.limit.known[0].1.len() <= most && m.limit.known[1].1.len() == 1
+            // Weights change the trees, but not the choice.
+            let d = towns(some, text)?
+            d.meta.weights = [(1 + i % 5).to_f32() for i in 0..900u64]
+            assert orge.train.train(p, d, 1)?.limit.to_text(orge.codes.Codes.none()) == m.limit.to_text(orge.codes.Codes.none())
+        } } }
+    }
+}
+
+test "of equally frequent categories the smaller label stays" {
+    provide { std.tasks.PoolTasks } {
+        let codes: Vec<f32> = [9.0f32, 4.0f32, 7.0f32, 4.0f32, 9.0f32, 7.0f32, 2.0f32, std.f32.NAN]
+        let names: Vec<str> = ["d", "b", "c", "b", "d", "c", "a", ""]
+        let y: Vec<f32> = [i.to_f32() for i in 0..8u64]
+        let d = orge.data.Dataset.new(orge.data.Matrix.dense(codes, 8, 1)?, orge.data.Meta { labels: y, feature_types: [.Categorical] })?
+        assert orge.train.train(params("max_categories=2")?, d, 1)?.limit.to_text(orge.codes.Codes.none()) == "2;0:2:4,7"
+        assert orge.train.train(params("max_categories=4")?, d, 1)?.limit.to_text(orge.codes.Codes.none()) == "4;0:4:2,4,7,9"
+        d.set_strings(0, names)?
+        let m = orge.train.train(params("max_categories=2")?, d, 1)?
+        assert if m.categories.columns[0] is .Strings(x) { x.len() == 2 && x[0] == "b" && x[1] == "c" } else { false }
+    }
+}
+
+test "rare and unseen categories predict like missing values in every way" {
+    provide { std.tasks.PoolTasks } {
+        let rows: Vec<u64> = [i for i in 0..400u64]
+        for text in [false, true] { for most in [1u64, 4u64, 50u64] {
+            let d = towns(rows, text)?
+            let m = orge.train.train(params("max_categories=$most max_depth=4 objective=multi:softprob num_class=20 max_cat_to_onehot=3")?, d, 3)?
+            let kept = m.limit.known[0].1.clone()
+            // The same rows with unseen categories, and once more with NaN for whatever the model does not know.
+            let (n, k) = (60u64, m.outputs())
+            let (raw, hand): (Vec<f32>, Vec<f32>) = ([], [])
+            let (seen, clean): (Vec<str>, Vec<str>) = ([], [])
+            for i in 0..n {
+                let c = 98 + i % 40
+                let known = if text { if m.categories.columns[0] is .Strings(x) { x.contains("t$c") } else { false } } else { kept.contains(c.to_u32()) }
+                seen.push("t$c")
+                clean.push(if known { "t$c" } else { "" })
+                for (to, v) in [(0u64, c.to_f32()), (1u64, if known { c.to_f32() } else { std.f32.NAN })] {
+                    let row: [f32; 3] = [v, (i % 17).to_f32(), if i % 2 == 0 { 1.0f32 } else if to == 0 { 6.0f32 } else { std.f32.NAN }]
+                    if to == 0 { raw.append_copy(std.slice.to_vec(row)) } else { hand.append_copy(std.slice.to_vec(row)) }
+                }
+            }
+            let a = orge.data.Dataset.new(orge.data.Matrix.dense(raw.clone(), n, 3)?, orge.data.Meta { feature_types: [.Categorical, .Quantitative, .Categorical] })?
+            let b = orge.data.Dataset.new(orge.data.Matrix.dense(hand.clone(), n, 3)?, orge.data.Meta { feature_types: [.Categorical, .Quantitative, .Categorical] })?
+            if text {
+                a.set_strings(0, seen)?
+                b.set_strings(0, clean)?
+                a.set_strings(2, [if i % 2 == 0 { "one" } else { "two" } for i in 0..n])?
+                b.set_strings(2, [if i % 2 == 0 { "one" } else { "" } for i in 0..n])?
+            }
+            for x in [m.clone(), orge.model.load(m.to_ubjson()?)?, orge.model.load(m.to_native())?] {
+                let want = orge.predict.margins(x, b)?
+                assert orge.predict.margins(x, a)? == want
+                assert orge.explain.leaves(x, a)? == orge.explain.leaves(x, b)?
+                assert orge.explain.contributions(x, a)? == orge.explain.contributions(x, b)?
+                assert orge.explain.contributions(x, a, true)? == orge.explain.contributions(x, b, true)?
+                assert orge.explain.interactions(x, a)? == orge.explain.interactions(x, b)?
+                let p = orge.predict.Predictor.new(x)?
+                assert p.batch_margins(a)? == want
+                // Bare values are codes, here of a model without labels.
+                if text { continue }
+                let all = Vec.filled<f32>(n * k, 0.0f32)
+                p.margins_of(raw, mut all)?
+                assert all == want
+                for i in 0..n {
+                    let one = Vec.filled<f32>(k, 0.0f32)
+                    p.margin(raw[3 * i..3 * i + 3], mut one)?
+                    assert one == std.slice.to_vec(want[i * k..(i + 1) * k])
+                }
+            }
+        } }
+    }
+}
+
+test "a column without any value in training, and codes that are none" {
+    provide { std.tasks.PoolTasks } {
+        let y: Vec<f32> = [(i % 5).to_f32() for i in 0..50u64]
+        let x: Vec<f32> = []
+        for i in 0..50u64 {
+            x.push(std.f32.NAN)
+            x.push((i % 5).to_f32())
+        }
+        let d = orge.data.Dataset.new(orge.data.Matrix.dense(x.clone(), 50, 2)?, orge.data.Meta { labels: y, feature_types: [.Categorical, .Categorical] })?
+        let p = params("max_categories=3")?
+        let m = orge.model.load(orge.train.train(p, d, 2)?.to_ubjson()?)?
+        let want = orge.predict.margins(m, d)?
+        for bad in [-1.0f32, 0.5f32, 3.0f32, 16777215.0f32, 1.0e30f32] {
+            let z = x.clone()
+            for i in 0..50u64 { z[2 * i] = bad }
+            assert orge.predict.margins(m, orge.data.Dataset.new(orge.data.Matrix.dense(z, 50, 2)?, orge.data.Meta {})?)? == want
+        }
+        // In training such a code stays an error.
+        x[0] = -1.0
+        d.x = orge.data.Matrix.dense(x, 50, 2)?
+        let failed = false
+        let _ = orge.train.train(p, d, 1) catch { e => {
+            failed = e.message.contains("feature 0")
+            m
+        } }
+        assert failed
+        // Texts for a column that had none in training.
+        d.set_strings(0, ["" for _i in 0..50u64])?
+        d.set_strings(1, ["v${i % 5}" for i in 0..50u64])?
+        let t = orge.train.train(p, d, 2)?
+        let want = orge.predict.margins(t, d)?
+        d.set_strings(0, ["new" for _i in 0..50u64])?
+        assert orge.predict.margins(t, d)? == want
+        assert orge.predict.margins(orge.model.load(t.to_ubjson()?)?, d)? == want
+    }
+}

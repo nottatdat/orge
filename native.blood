@@ -1,0 +1,128 @@
+/// orge's own model files, for models that XGBoost's format cannot hold: those with target statistics.
+///
+/// A file is one UBJSON object: `format` is "orge", `version` a number, `model` the document that XGBoost would get, and
+/// `encoder` the statistics.
+namespace orge.native
+
+pub const VERSION: i64 = 1
+
+const MAX_CLASSES: u64 = 255
+const MAX_ENTRIES: u64 = 0x7fff_ffff
+
+/// The model as an orge file. Works for every model.
+pub fn to_bytes(m: orge.model.Model) -> Vec<u8> {
+    orge.doc.to_ubjson(.Object([
+        orge.doc.field("format", orge.doc.text("orge"))
+        orge.doc.field("version", .Int(VERSION))
+        orge.doc.field("model", m.to_doc())
+        orge.doc.field("encoder", encoder_doc(m.encoder))
+    ]))
+}
+
+priv fn encoder_doc(e: orge.ctr.Encoder) -> orge.doc.Value {
+    .Object([
+        orge.doc.field("tables", .List([table_doc(t) for t in e.tables]))
+        orge.doc.field("table", .Ints([c.table.to_i64() for c in e.ctrs]))
+        orge.doc.field("kind", .List([orge.doc.text(c.kind.name()) for c in e.ctrs]))
+        orge.doc.field("target", .Ints([c.target.to_i64() for c in e.ctrs]))
+        orge.doc.field("prior", .Floats([c.prior for c in e.ctrs]))
+        orge.doc.field("borders", .Ints([c.borders.to_i64() for c in e.ctrs]))
+    ])
+}
+
+priv fn table_doc(t: orge.ctr.Table) -> orge.doc.Value {
+    let p = t.projection
+    .Object([
+        orge.doc.field("cats", .Ints([f.to_i64() for f in p.cats]))
+        orge.doc.field("split_features", .Ints([s.feature.to_i64() for s in p.splits]))
+        orge.doc.field("split_conditions", .Floats([s.cond for s in p.splits]))
+        orge.doc.field("split_missing_left", .Ints([if s.default_left { 1i64 } else { 0i64 } for s in p.splits]))
+        orge.doc.field("value_features", .Ints([v.feature.to_i64() for v in p.values]))
+        orge.doc.field("value_bits", .Longs([v.bits.to_i64() for v in p.values]))
+        orge.doc.field("classes", .Int(t.classes.to_i64()))
+        orge.doc.field("target_borders", .Floats(t.borders.clone()))
+        orge.doc.field("keys", .Longs([k.cast_signed() for k in t.index.keys]))
+        orge.doc.field("counts", .Ints([c.to_i64() for c in t.counts]))
+        orge.doc.field("largest", .Int(t.largest.to_i64()))
+    ])
+}
+
+/// Whether a document is an orge file.
+pub fn is_native(d: orge.doc.Value) -> bool { d.find("format") is .Some(_) }
+
+/// Checks the parts around the model.
+pub fn check(d: orge.doc.Value) fails { orge.Error } {
+    if d.at("format")?.string()? != "orge" { fail orge.error("this is not an orge model file") }
+    let v = d.at("version")?.int()?
+    if v != VERSION { fail orge.error("the model file has version $v; this orge reads version $VERSION") }
+}
+
+priv fn numbers(d: orge.doc.Value, key: str, max: u64) -> Vec<u32> fails { orge.Error } {
+    let v = d.at(key)?.ints()?
+    let out: Vec<u32> = Vec.with_capacity(v.len())
+    for x in v {
+        if x < 0 || x.to_u64() > max { fail orge.error("`$key` has the entry $x, which is out of range") }
+        out.push(x.to_u32())
+    }
+    out
+}
+
+priv fn same_size(a: u64, b: u64, what: str) fails { orge.Error } { if a != b { fail orge.error("the $what have different sizes") } }
+
+/// Reads the statistics of a model with `features` original features and checks everything that prediction relies on.
+pub fn encoder_from(d: orge.doc.Value, features: u64) -> orge.ctr.Encoder fails { orge.Error } {
+    let e = orge.ctr.Encoder { base: features }
+    let tables = d.at("tables")?
+    for i in 0..tables.len() { e.tables.push(table_from(tables.items()?[i], features)?) }
+    let table = numbers(d, "table", MAX_ENTRIES)?
+    let kinds = d.at("kind")?
+    let target = numbers(d, "target", MAX_CLASSES)?
+    let priors = d.at("prior")?.floats()?
+    let borders = numbers(d, "borders", 255)?
+    for n in [kinds.len(), target.len(), priors.len(), borders.len()] { same_size(n, table.len(), "lists of statistics")? }
+    for i in 0..table.len() {
+        if table[i].to_u64() >= e.tables.len() { fail orge.error("statistic $i uses table ${table[i]}, but there are ${e.tables.len()}") }
+        let kind = orge.ctr.Kind.parse(kinds.items()?[i].string()?)?
+        let classes = e.tables[table[i].to_u64()].classes
+        if (kind == .Counter) != (classes == 0) { fail orge.error("statistic $i does not fit its table") }
+        if target[i].to_u64() >= (if classes == 0 { 1u64 } else { kind.variants(classes) }) { fail orge.error("statistic $i has the target ${target[i]}, which is out of range") }
+        if !priors[i].is_finite() || priors[i].abs() > 1.0e30f32 { fail orge.error("statistic $i has an invalid prior") }
+        if borders[i] == 0 { fail orge.error("statistic $i has no borders") }
+        e.ctrs.push(orge.ctr.Ctr { table: table[i], kind, target: target[i], prior: priors[i], borders: borders[i] })
+    }
+    e
+}
+
+priv fn table_from(d: orge.doc.Value, features: u64) -> orge.ctr.Table fails { orge.Error } {
+    if features == 0 { fail orge.error("a table of categories needs features") }
+    let p = orge.ctr.Projection {}
+    for f in numbers(d, "cats", features - 1)? { if !p.add_cat(f) { fail orge.error("a table of categories names feature $f twice") } }
+    if p.cats.len() == 0 { fail orge.error("a table of categories has no categorical feature") }
+    let on = numbers(d, "split_features", features - 1)?
+    let conds = d.at("split_conditions")?.floats()?
+    let left = numbers(d, "split_missing_left", 1)?
+    same_size(conds.len(), on.len(), "splits of a table")?
+    same_size(left.len(), on.len(), "splits of a table")?
+    for i in 0..on.len() {
+        if conds[i].is_nan() { fail orge.error("a split of a table has no threshold") }
+        p.splits.push(orge.ctr.Side { feature: on[i], cond: conds[i], default_left: left[i] == 1 })
+    }
+    let of = numbers(d, "value_features", features - 1)?
+    let bits = numbers(d, "value_bits", 0xffff_ffff)?
+    same_size(bits.len(), of.len(), "categories of a table")?
+    for i in 0..of.len() { p.values.push(orge.ctr.Value { feature: of[i], bits: bits[i] }) }
+    let classes = d.at("classes")?.count(MAX_CLASSES)?
+    if classes == 1 { fail orge.error("a table of categories needs at least two target classes") }
+    let index = orge.ctr.Index.from_keys([k.cast_unsigned() for k in d.at("keys")?.ints()?])?
+    let counts = numbers(d, "counts", 0xffff_ffff)?
+    let per = if classes == 0 { 1 } else { classes }
+    if counts.len() % per != 0 || counts.len() / per != index.len() { fail orge.error("a table has ${counts.len()} counts for ${index.len()} categories") }
+    // Sums of counts must fit.
+    for i in 0..index.len() {
+        let sum: u64 = 0
+        for j in 0..per { sum += counts[i * per + j].to_u64() }
+        if sum > 0xffff_ffff { fail orge.error("the counts of a table are too large") }
+    }
+    let largest = d.at("largest")?.count(0xffff_ffff)?.to_u32()
+    orge.ctr.Table { projection: p, classes, borders: d.at("target_borders")?.floats()?, index, counts, largest }
+}

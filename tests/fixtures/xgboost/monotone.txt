@@ -1,0 +1,7 @@
+max_depth=3
+seed=1
+nthread=1
+monotone_constraints=(1,0,-1,0,0)
+label=real
+=0.7600710267993647
+ubj

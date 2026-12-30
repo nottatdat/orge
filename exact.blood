@@ -1,0 +1,182 @@
+/// Exact greedy tree growth over sorted columns (`tree_method=exact`).
+namespace orge.exact
+
+/// Every feature's values in ascending order, with their rows.
+pub struct Sorted { columns: Vec<Column>, rows: u64 }
+
+priv struct Column { rows: Vec<u32>, values: Vec<f32>, density: f32 }
+
+pub fn Sorted.new(m: orge.data.Matrix) -> Sorted needs { std.tasks.Tasks } {
+    let c = orge.bins.Columns.of(m)
+    let rows = m.rows()
+    let features: Vec<u64> = [f for f in 0..m.cols()]
+    let columns: Vec<Column> = std.tasks.par_map_dynamic(features, 1, { f =>
+        let (vals, idx) = (c.values_of(f), c.rows_of(f))
+        // Descending order, read backwards, gives ascending order.
+        let order = orge.rank.order_desc(vals)
+        let n = order.len()
+        Column {
+            rows: [idx[order[n - 1 - i].to_u64()] for i in 0..n], values: [vals[order[n - 1 - i].to_u64()] for i in 0..n],
+            density: 1.0f32 - (rows - n).to_f32() / rows.to_f32(),
+        }
+    })
+    Sorted { columns, rows }
+}
+
+/// The sorted columns in the layout that the quantile sketch reads.
+pub fn Sorted.to_columns(move s: Sorted) -> orge.bins.Columns {
+    let out = orge.bins.Columns { ptrs: [0], rows: [], values: [] }
+    for c in s.columns {
+        out.rows.append_copy(c.rows)
+        out.values.append_copy(c.values)
+        out.ptrs.push(out.rows.len())
+    }
+    out
+}
+
+priv struct Open { id: u64, sum: orge.split.Stat, gain: f32, weight: f32, bounds: orge.split.Bounds, path: Vec<u32>, mask: Vec<bool>, best: orge.split.Candidate }
+
+// The part of a node's rows that a scan has passed.
+@derive(Copy)
+priv struct Scan { sum: orge.split.Stat, last: f32 }
+
+priv struct Search { reg: orge.split.Reg, open: Vec<Open>, slot: Vec<i32>, monotone: Vec<i32> }
+
+priv fn Search.offer(s: Search, k: u64, f: u64, passed: orge.split.Stat, cond: f32, backward: bool, mut best: orge.split.Candidate) {
+    let n = s.open[k]
+    let rest = n.sum.minus(passed)
+    if passed.h < s.reg.min_child_weight.to_f64() || rest.h < s.reg.min_child_weight.to_f64() { return }
+    let (l, r) = if backward { (rest, passed) } else { (passed, rest) }
+    let c = if f < s.monotone.len() { s.monotone[f] } else { 0i32 }
+    let gain = (s.reg.split_gain(n.bounds, c, l, r) - n.gain.to_f64()).to_f32()
+    if best.beaten_by(gain, f.to_u32()) {
+        best = orge.split.Candidate { gain, feature: f.to_u32(), default_left: backward, cond, left: l, right: r }
+    }
+}
+
+// Scans one column in one direction for all open nodes.
+priv fn Search.scan(s: Search, col: Column, f: u64, gpair: [f32], backward: bool, mut best: Vec<orge.split.Candidate>) {
+    let at = Vec.filled<Scan>(s.open.len(), Scan { sum: orge.split.Stat { g: 0.0, h: 0.0 }, last: 0.0 })
+    let n = col.rows.len()
+    for j in 0..n {
+        let i = if backward { n - 1 - j } else { j }
+        let r = col.rows[i].to_u64()
+        if s.slot[r] < 0 { continue }
+        let k = s.slot[r].to_u64()
+        if s.open[k].mask.len() != 0 && !s.open[k].mask[f] { continue }
+        let v = col.values[i]
+        let one = orge.split.Stat { g: gpair[2 * r].to_f64(), h: gpair[2 * r + 1].to_f64() }
+        let e = at[k]
+        // XGBoost treats a sum without hessian as empty and starts over.
+        if e.sum.h == 0.0 {
+            at[k] = Scan { sum: e.sum.plus(one), last: v }
+            continue
+        }
+        if v != e.last && e.sum.h >= s.reg.min_child_weight.to_f64() {
+            let mid = (v + e.last) * 0.5f32
+            s.offer(k, f, e.sum, if mid == v { e.last } else { mid }, backward, mut best[k])
+        }
+        at[k] = Scan { sum: e.sum.plus(one), last: v }
+    }
+    for k in 0..s.open.len() {
+        if s.open[k].mask.len() != 0 && !s.open[k].mask[f] { continue }
+        let e = at[k]
+        let gap = e.last.abs() + orge.num.RT_EPS
+        s.offer(k, f, e.sum, if backward { e.last - gap } else { e.last + gap }, backward, mut best[k])
+    }
+}
+
+/// Grows one tree to `max_depth` without looking at gamma; pruning comes afterwards.
+pub fn grow(d: orge.data.Dataset, x: Sorted, gpair: [f32], p: orge.param.Params, rate: f32, mut rng: orge.num.Mt19937) -> orge.tree.Tree needs { std.tasks.Tasks } fails { orge.Error } {
+    if p.max_depth == 0 { fail orge.error("tree_method=exact needs a positive max_depth") }
+    if p.colsample_bynode != 1.0f32 { fail orge.error("tree_method=exact does not support colsample_bynode") }
+    if p.sampling_method != .Uniform { fail orge.error("tree_method=exact supports uniform sampling only") }
+    let cols = d.x.cols()
+    let tree = orge.tree.Tree.new(cols, 1)
+    let s = Search { reg: orge.split.Reg.of(p), open: [], slot: Vec.filled<i32>(x.rows, 0i32), monotone: p.monotone_constraints.clone() }
+    let kept: Vec<bool> = Vec.with_capacity(x.rows)
+    for r in 0..x.rows {
+        let ok = !(gpair[2 * r + 1] < 0.0f32)
+        if ok && p.subsample < 1.0f32 { ok = rng.unit_f64() < p.subsample.to_f64() }
+        kept.push(ok)
+        if !ok { s.slot[r] = -1 }
+    }
+    let columns = orge.sample.Columns.new(cols, d.meta.feature_weights, p, mut rng)
+    let everything = columns.all(cols) && p.interaction_constraints.len() == 0
+    let sum = orge.split.Stat { g: 0.0, h: 0.0 }
+    for r in 0..x.rows { if kept[r] { sum = sum.plus(orge.split.Stat { g: gpair[2 * r].to_f64(), h: gpair[2 * r + 1].to_f64() }) } }
+    let wide = orge.split.Bounds {}
+    s.open.push(Open { id: 0, sum, gain: s.reg.node_gain(wide, sum).to_f32(), weight: s.reg.bounded_weight(wide, sum), bounds: wide, path: [], mask: [], best: orge.split.Candidate {} })
+    tree.weight[0] = s.open[0].weight
+    tree.cover[0] = sum.h.to_f32()
+
+    for depth in 0..p.max_depth {
+        let allowed = columns.at_depth(depth, mut rng)
+        if !everything { for n in mut s.open { n.mask = orge.grow.mask_of(allowed, cols, n.path, p.interaction_constraints, depth) } }
+        let found: Vec<Vec<orge.split.Candidate>> = std.tasks.par_map_dynamic(allowed, 1, { fx =>
+            let f = fx.to_u64()
+            let col = x.columns[f]
+            let best = Vec.filled<orge.split.Candidate>(s.open.len(), orge.split.Candidate {})
+            let n = col.values.len()
+            let constant = n > 0 && col.values[0] == col.values[n - 1]
+            if p.default_direction == .Right || (p.default_direction == .Learn && col.density < p.opt_dense_col && !constant) {
+                s.scan(col, f, gpair, false, mut best)
+            }
+            if p.default_direction != .Right { s.scan(col, f, gpair, true, mut best) }
+            best
+        })
+        for list in found { for k in 0..list.len() { s.open[k].best.offer(list[k]) } }
+
+        // Split, then route the rows. `next[k]` is the slot of node k's left child.
+        let next: Vec<i32> = []
+        let made: u64 = 0
+        for n in s.open {
+            tree.gain[n.id] = n.best.gain
+            if !(orge.split.threshold_gain(n.best.gain, n.gain.to_f64()) > 0.0f32) {
+                next.push(-1)
+                continue
+            }
+            let _ = tree.split(n.id, orge.tree.Split { feature: n.best.feature, cond: n.best.cond, default_left: n.best.default_left, is_cat: false, categories: [], gain: n.best.gain })
+            next.push(made.to_i32())
+            made += 2
+        }
+        if made == 0 { break }
+        let sums = Vec.filled<orge.split.Stat>(made, orge.split.Stat { g: 0.0, h: 0.0 })
+        for r in 0..x.rows {
+            if s.slot[r] < 0 { continue }
+            let k = s.slot[r].to_u64()
+            if next[k] < 0 {
+                s.slot[r] = -1
+                continue
+            }
+            let id = s.open[k].id
+            let v = d.x.at(r, s.open[k].best.feature.to_u64())
+            let c = next[k] + if tree.next(id, v) == tree.left[id].to_u64() { 0i32 } else { 1i32 }
+            s.slot[r] = c
+            sums[c.to_u64()] = sums[c.to_u64()].plus(orge.split.Stat { g: gpair[2 * r].to_f64(), h: gpair[2 * r + 1].to_f64() })
+        }
+        let children: Vec<Open> = []
+        for k in 0..s.open.len() {
+            if next[k] < 0 { continue }
+            let n = s.open[k]
+            let f = n.best.feature.to_u64()
+            let c = if f < s.monotone.len() { s.monotone[f] } else { 0i32 }
+            let path = n.path.clone()
+            if p.interaction_constraints.len() != 0 && !path.contains(n.best.feature) { path.push(n.best.feature) }
+            let l = tree.left[n.id].to_u64()
+            let (a, b) = (sums[next[k].to_u64()], sums[next[k].to_u64() + 1])
+            // The children's own weights still use the parent's bounds; only their splits use the new ones.
+            let (wa, wb) = (s.reg.bounded_weight(n.bounds, a), s.reg.bounded_weight(n.bounds, b))
+            let (ba, bb) = if s.reg.monotone { n.bounds.children(c, wa, wb) } else { (n.bounds, n.bounds) }
+            let parts: [(u64, orge.split.Stat, f32, orge.split.Bounds); 2] = [(l, a, wa, ba), (l + 1, b, wb, bb)]
+            for q in parts {
+                tree.weight[q.0] = q.2
+                tree.cover[q.0] = q.1.h.to_f32()
+                children.push(Open { id: q.0, sum: q.1, gain: s.reg.node_gain(n.bounds, q.1).to_f32(), weight: q.2, bounds: q.3, path: path.clone(), mask: [], best: orge.split.Candidate {} })
+            }
+        }
+        s.open = children
+    }
+    for n in 0..tree.nodes() { if tree.is_leaf(n) { tree.cond[n] = tree.weight[n] * rate } }
+    tree
+}

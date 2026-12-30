@@ -1,0 +1,11 @@
+max_depth=3
+seed=1
+nthread=1
+alpha=0.5
+lambda=3
+gamma=0.5
+min_child_weight=4
+max_delta_step=0.3
+label=real
+=0.9930318727330041
+ubj

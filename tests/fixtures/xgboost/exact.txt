@@ -1,0 +1,7 @@
+max_depth=3
+seed=1
+nthread=1
+tree_method=exact
+label=real
+=0.7407592166425923
+ubj

@@ -1,0 +1,473 @@
+/// Prediction with trees.
+namespace orge.predict
+
+// A node in evaluation order: the right child follows the left one. A leaf points to itself and its threshold is NaN,
+// so that rows which have arrived stay where they are. A missing value goes left there, for the same reason.
+@derive(Copy)
+priv struct Node {
+    cond: f32
+    left: u32
+    // Twice the feature, plus 1 when missing values go right. CATEGORICAL is on top.
+    feature: u32
+    // The leaf value, or for a categorical split the index of its set.
+    value: f32
+}
+
+const CATEGORICAL: u32 = 0x8000_0000
+const RIGHT: u32 = 1
+
+@inline(always)
+priv fn Node.column(x: Node) -> u64 { ((x.feature & 0x7fff_ffff) >> 1).to_u64() }
+
+/// Trees packed for fast evaluation.
+pub struct Forest {
+    priv nodes: Vec<Node>
+    priv roots: Vec<u32>
+    priv depths: Vec<u32>
+    priv groups: Vec<u32>
+    priv weights: Vec<f32>
+    // Category sets: words `set_ptr[i]..set_ptr[i + 1]`.
+    priv set_ptr: Vec<u32>
+    priv set_words: Vec<u32>
+    priv sets: Vec<u32>
+    // Vector leaves: the row of each leaf node in `leaf_table`.
+    priv leaf_table: Vec<f32>
+    priv has_cat: Vec<bool>
+    outputs: u64
+    features: u64
+    // Whether a threshold is not a finite number, so that infinity cannot stand for a missing value.
+    priv odd: bool
+    // About how many levels a row walks in all trees together.
+    priv levels: u64
+}
+
+/// Packs the trees `from..to` of a model.
+pub fn Forest.new(m: orge.model.Model, from: u64, to: u64) -> Forest {
+    let f = Forest {
+        nodes: [], roots: [], depths: [], groups: [], weights: [], set_ptr: [0], set_words: [], sets: [], leaf_table: [], has_cat: [],
+        outputs: m.outputs(), features: m.features, odd: false, levels: 0,
+    }
+    for t in from..to { f.add(m.trees[t], m.groups[t], m.tree_weight(t)) }
+    f
+}
+
+/// Packs one more tree.
+pub fn Forest.add(mut f: Forest, t: orge.tree.Tree, group: u32, weight: f32) {
+    let base = f.nodes.len()
+    f.roots.push(base.to_u32())
+    f.groups.push(group)
+    f.weights.push(weight)
+    f.has_cat.push(t.has_categorical())
+    // Depth-first with the likelier child first, whose children then follow at once: most steps stay near in memory.
+    let todo: Vec<(u64, u64, u32)> = [(0u64, base, 0u32)]
+    let deepest: u32 = 0
+    f.nodes.push(Node { cond: 0.0, left: 0, feature: 0, value: 0.0 })
+    while todo.len() > 0 {
+        let (n, at, level) = todo.pop() catch { _ => (0u64, base, 0u32) }
+        if level > deepest { deepest = level }
+        if t.is_leaf(n) {
+            let value = if t.targets == 1 { t.cond[n] } else {
+                let row = f.leaf_table.len() / t.targets
+                for k in 0..t.targets { f.leaf_table.push(t.leaf_values[n * t.targets + k]) }
+                std.f32.from_bits(row.to_u32())
+            }
+            f.nodes[at] = Node { cond: std.f32.NAN, left: at.to_u32(), feature: 0, value }
+        } else {
+            let flags = t.feature[n] << 1
+            if !t.default_left[n] { flags = flags | RIGHT }
+            if !t.is_cat[n] && !t.cond[n].is_finite() { f.odd = true }
+            let value = 0.0f32
+            if t.is_cat[n] {
+                flags = flags | CATEGORICAL
+                value = std.f32.from_bits((f.set_ptr.len() - 1).to_u32())
+                for w in t.categories(n) { f.set_words.push(w) }
+                f.set_ptr.push(f.set_words.len().to_u32())
+            }
+            let left = f.nodes.len()
+            f.nodes[at] = Node { cond: t.cond[n], left: left.to_u32(), feature: flags, value }
+            f.nodes.push(Node { cond: 0.0, left: 0, feature: 0, value: 0.0 })
+            f.nodes.push(Node { cond: 0.0, left: 0, feature: 0, value: 0.0 })
+            let (l, r) = (t.left[n].to_u64(), t.right[n].to_u64())
+            if t.cover[r] > t.cover[l] {
+                todo.push((l, left, level + 1))
+                todo.push((r, left + 1, level + 1))
+            } else {
+                todo.push((r, left + 1, level + 1))
+                todo.push((l, left, level + 1))
+            }
+        }
+    }
+    f.depths.push(deepest)
+    f.levels += (if deepest < 16 { deepest } else { 16 }).to_u64() + 1
+}
+
+pub fn Forest.trees(f: Forest) -> u64 { f.roots.len() }
+
+// Walks one row, which may have missing values.
+priv fn Forest.walk(f: Forest, root: u32, row: [f32]) -> u32 {
+    let n = root
+    loop {
+        let x = f.nodes[n.to_u64()]
+        if x.left == n { break n }
+        let v = row[x.column()]
+        let right = if v.is_nan() { x.feature & RIGHT != 0 } else if x.feature & CATEGORICAL != 0 {
+            let s = x.value.to_bits().to_u64()
+            orge.tree.in_set(f.set_words[f.set_ptr[s].to_u64()..f.set_ptr[s + 1].to_u64()], v)
+        } else { v >= x.cond }
+        n = if right { x.left + 1 } else { x.left }
+        continue()
+    }
+}
+
+// Below, rows come in one of two forms: as they are (`shift` 1), if no value is missing, or as pairs (`shift` 0, see [[spread]]).
+// No branch depends on the data, and the loads of different rows or trees overlap.
+
+// Every value twice, a missing one as minus infinity and infinity. A node looks at the one that goes where it wants missing values.
+@overflow(wrap)
+priv fn spread(row: [f32], mut out: [f32]) {
+    for i in 0..row.len() {
+        let v = row[i]
+        let gone = v.is_nan()
+        out[2 * i] = if gone { -std.f32.INFINITY } else { v }
+        out[2 * i + 1] = if gone { std.f32.INFINITY } else { v }
+    }
+}
+
+// Moves `lanes` walks on until they reach their leaves, at most `depth` levels. Lane i looks at the row that starts at `i * width`: with
+// width 0 one row goes down many trees, otherwise many rows go down one tree.
+@overflow(wrap)
+@inline(always)
+priv fn walk_lanes(nodes: [Node], depth: u32, rows: [f32], width: u64, shift: u32, lanes: u64, mut at: [u32; 16]) {
+    let left = depth
+    // In deep trees most rows arrive long before the deepest leaf, so every fourth level checks whether anything still moves.
+    while left > 8 {
+        for _d in 0..3u32 { step(nodes, rows, width, shift, lanes, mut at) }
+        if step(nodes, rows, width, shift, lanes, mut at) == 0 { return }
+        left -= 4
+    }
+    for _d in 0..left { step(nodes, rows, width, shift, lanes, mut at) }
+}
+
+// One level. The result is 0 if no lane moved.
+@overflow(wrap)
+@inline(always)
+priv fn step(nodes: [Node], rows: [f32], width: u64, shift: u32, lanes: u64, mut at: [u32; 16]) -> u32 {
+    let moved: u32 = 0
+    for i in 0..lanes {
+        let x = nodes[at[i].to_u64()]
+        let to = x.left + if rows[i * width + (x.feature >> shift).to_u64()] >= x.cond { 1u32 } else { 0u32 }
+        moved = moved | (to ^ at[i])
+        at[i] = to
+    }
+    moved
+}
+
+// Rows that go down a tree together, and trees that a single row goes down together.
+const LANES: u64 = 8
+const TREES: u64 = 16
+
+// Whether no value is missing.
+@overflow(wrap)
+pub fn complete(xs: [f32]) -> bool {
+    let missing: u32 = 0
+    for x in xs { missing = missing | if x.is_nan() { 1u32 } else { 0u32 } }
+    missing == 0
+}
+
+const BLOCK: u64 = 64
+
+// Levels to walk, over all rows and trees, from which on other threads help: about 50 microseconds of work. Below it, starting them takes
+// longer than it saves.
+const ALONE: u64 = 50000
+
+// How many rows each task gets. One task runs on the calling thread.
+priv fn Forest.share(f: Forest, rows: u64) -> u64 {
+    if rows * f.levels < ALONE { return rows }
+    let least = ALONE / 4 / f.levels + 1
+    let n = if rows / 32 > least { rows / 32 } else { least }
+    let n = (n + LANES - 1) / LANES * LANES
+    if n < BLOCK { n } else { BLOCK }
+}
+
+// Rows that are copied one at a time: a matrix, or `cols` values for each row one after the other.
+priv trait Source { fn fill(s: Self, r: u64, mut out: [f32]); }
+impl Source for orge.data.Matrix { fn fill(s: orge.data.Matrix, r: u64, mut out: [f32]) { s.fill_row(r, mut out) } }
+
+priv struct Flat { values: [f32], cols: u64 }
+impl Source for Flat { fn fill(s: Flat, r: u64, mut out: [f32]) { let _ = std.slice.copy_from(mut out, s.values[r * s.cols..(r + 1) * s.cols]) } }
+
+// Adds every tree's output for rows that are followed by the statistics in `e`. Those that are not `wanted` stay 0, which no walk sees.
+// Categories that `limit` does not know count as missing.
+priv fn Forest.add_wide<S: Source + std.Shareable>(f: Forest, x: S, e: orge.ctr.Encoder, wanted: Vec<bool>, limit: orge.limit.Limit, mut out: [f32]) needs { std.tasks.Tasks } {
+    let (k, cols) = (f.outputs, e.width())
+    if f.roots.len() == 0 || out.len() == 0 { return }
+    let share = f.share(out.len() / k)
+    std.tasks.par_for_chunks_mut(mut out, share * k) { c, mut margins =>
+        let n = margins.len() / k
+        let buffer = Vec.filled<f32>((if n < BLOCK { n } else { BLOCK }) * cols, 0.0f32)
+        let from: u64 = 0
+        while from < n {
+            let to = if from + BLOCK < n { from + BLOCK } else { n }
+            for i in from..to {
+                let at = (i - from) * cols
+                x.fill(c * share + i, mut buffer[at..at + e.base])
+                if limit.on() { limit.clean(mut buffer[at..at + e.base]) }
+                e.fill(wanted, mut buffer[at..at + cols])
+            }
+            f.block(buffer[0..(to - from) * cols], cols, mut margins[from * k..to * k])
+            from = to
+        }
+    }
+}
+
+/// Adds every tree's output to `out`, which holds `outputs` margins for each row of `x`.
+pub fn Forest.add_to(f: Forest, x: orge.data.Matrix, mut out: Vec<f32>) needs { std.tasks.Tasks } { f.add_encoded(orge.ctr.Encoder { base: x.cols() }, orge.limit.Limit {}, x, mut out) }
+
+/// Like [[Forest.add_to]], for rows of `cols` values one after the other.
+pub fn Forest.add_dense(f: Forest, values: [f32], cols: u64, mut out: [f32]) needs { std.tasks.Tasks } {
+    let k = f.outputs
+    if f.roots.len() == 0 || out.len() == 0 { return }
+    let share = f.share(out.len() / k)
+    std.tasks.par_for_chunks_mut(mut out, share * k) { c, mut margins =>
+        let n = margins.len() / k
+        let from: u64 = 0
+        while from < n {
+            let to = if from + BLOCK < n { from + BLOCK } else { n }
+            f.block(values[(c * share + from) * cols..(c * share + to) * cols], cols, mut margins[from * k..to * k])
+            from = to
+        }
+    }
+}
+
+// Which statistics the trees use.
+priv fn Forest.wanted(f: Forest, e: orge.ctr.Encoder) -> Vec<bool> {
+    let out = Vec.filled<bool>(e.ctrs.len(), false)
+    for x in f.nodes {
+        let v = x.column()
+        if v >= e.base { out[v - e.base] = true }
+    }
+    out
+}
+
+/// Like [[Forest.add_to]], for trees that may use the statistics in `e`, or whose categories have a limit.
+pub fn Forest.add_encoded(f: Forest, e: orge.ctr.Encoder, limit: orge.limit.Limit, x: orge.data.Matrix, mut out: Vec<f32>) needs { std.tasks.Tasks } {
+    if e.is_empty() && !limit.on() && !x.is_sparse() { return f.add_dense(x.dense_values(), x.cols(), mut out) }
+    f.add_wide(x, e, f.wanted(e), limit, mut out)
+}
+
+priv fn Forest.block(f: Forest, rows: [f32], cols: u64, mut margins: [f32]) {
+    let k = f.outputs
+    let n = margins.len() / k
+    // The rows after the last full group are too few to share a tree's walk; each goes down many trees at once.
+    let whole = n - n % LANES
+    if whole > 0 {
+        let full = complete(rows[0..whole * cols])
+        let pairs = Vec.filled<f32>(if full || f.odd { 0 } else { 2 * whole * cols }, 0.0f32)
+        if pairs.len() > 0 { spread(rows[0..whole * cols], mut pairs) }
+        let at: [u32; 16] = [0; 16]
+        for t in 0..f.roots.len() {
+            let w = f.weights[t]
+            let g = f.groups[t].to_u64()
+            let alone = f.has_cat[t] || (!full && f.odd)
+            let i: u64 = 0
+            while i < whole {
+                if alone { for j in 0..LANES { at[j] = f.walk(f.roots[t], rows[(i + j) * cols..(i + j + 1) * cols]) } } else {
+                    for j in 0..LANES { at[j] = f.roots[t] }
+                    if full { walk_lanes(f.nodes, f.depths[t], rows[i * cols..(i + LANES) * cols], cols, 1, LANES, mut at) }
+                    else { walk_lanes(f.nodes, f.depths[t], pairs[2 * i * cols..2 * (i + LANES) * cols], 2 * cols, 0, LANES, mut at) }
+                }
+                for j in 0..LANES { f.credit(at[j], w, g, mut margins[(i + j) * k..(i + j + 1) * k]) }
+                i += LANES
+            }
+        }
+    }
+    for i in whole..n { f.add_row(rows[i * cols..(i + 1) * cols], mut margins[i * k..(i + 1) * k]) }
+}
+
+@inline(always)
+priv fn Forest.credit(f: Forest, leaf: u32, w: f32, g: u64, mut margins: [f32]) {
+    let v = f.nodes[leaf.to_u64()].value
+    if f.leaf_table.len() == 0 { margins[g] += v * w } else {
+        let row = v.to_bits().to_u64() * margins.len()
+        for j in 0..margins.len() { margins[j] += f.leaf_table[row + j] * w }
+    }
+}
+
+/// Adds the output for one row of feature values to `margins`, without using other threads.
+pub fn Forest.add_row(f: Forest, row: [f32], mut margins: [f32]) {
+    let full = complete(row)
+    let pairs = Vec.filled<f32>(if full || f.odd { 0 } else { 2 * row.len() }, 0.0f32)
+    if pairs.len() > 0 { spread(row, mut pairs) }
+    let at: [u32; 16] = [0; 16]
+    let trees = f.roots.len()
+    let t: u64 = 0
+    while t < trees {
+        let n = if trees - t < TREES { trees - t } else { TREES }
+        let depth: u32 = 0
+        for i in 0..n {
+            // A tree with categorical splits is walked alone; its lane then stays at the leaf.
+            if f.has_cat[t + i] || (!full && f.odd) { at[i] = f.walk(f.roots[t + i], row) } else {
+                at[i] = f.roots[t + i]
+                if f.depths[t + i] > depth { depth = f.depths[t + i] }
+            }
+        }
+        // Lanes without a tree repeat the first one.
+        for i in n..TREES { at[i] = at[0] }
+        if full { walk_lanes(f.nodes, depth, row, 0, 1, TREES, mut at) } else if !f.odd { walk_lanes(f.nodes, depth, pairs, 0, 0, TREES, mut at) }
+        for i in 0..n { f.credit(at[i], f.weights[t + i], f.groups[t + i].to_u64(), mut margins) }
+        t += n
+    }
+}
+
+/// The rounds a prediction uses; `end` 0 means all.
+pub fn tree_range(m: orge.model.Model, begin: u64, end: u64) -> (u64, u64) fails { orge.Error } {
+    if m.booster == .GbLinear { fail orge.error("a linear model has no trees") }
+    let last = if end == 0 { m.boosted_rounds() } else { end }
+    if begin > last || last > m.boosted_rounds() { fail orge.error("invalid round range $begin..$last: the model has ${m.boosted_rounds()} rounds") }
+    // A packed node has 30 bits for the feature.
+    if m.features + m.encoder.ctrs.len() > 0x4000_0000 { fail orge.error("the model has too many features") }
+    (m.rounds[begin], m.rounds[last])
+}
+
+/// Every row's starting margins: the data's own base margin or the model's.
+pub fn starting_margins(m: orge.model.Model, d: orge.data.Dataset) -> Vec<f32> fails { orge.Error } {
+    if d.meta.base_margin.len() != 0 { return start(d, m.outputs(), [])? }
+    let base = m.base_margin()?
+    // XGBoost's linear booster uses the first base score for every output.
+    if m.booster == .GbLinear { for i in 1..base.len() { base[i] = base[0] } }
+    start(d, m.outputs(), base)?
+}
+
+priv fn start(d: orge.data.Dataset, k: u64, base: Vec<f32>) -> Vec<f32> fails { orge.Error } {
+    let rows = d.x.rows()
+    if d.meta.base_margin.len() != 0 {
+        if d.meta.base_margin.len() != rows * k { fail orge.error("base_margin has ${d.meta.base_margin.len()} values, expected $rows x $k") }
+        return d.meta.base_margin.clone()
+    }
+    let out: Vec<f32> = Vec.with_capacity(rows * k)
+    for _i in 0..rows { for b in base { out.push(b) } }
+    out
+}
+
+/// Checks that data fits a model. The result is a matrix with the model's category codes, where they differ from those of the data.
+/// With `max_categories` it still has the categories that the model does not know; see [[matching]].
+pub fn recoded(m: orge.model.Model, d: orge.data.Dataset) -> Option<orge.data.Matrix> fails { orge.Error } {
+    fit(d, m.features, m.feature_names, m.categories, !m.encoder.is_empty(), m.limit)?
+}
+
+/// Like [[recoded]], and categories that a model with `max_categories` does not know are missing.
+pub fn matching(m: orge.model.Model, d: orge.data.Dataset) -> Option<orge.data.Matrix> fails { orge.Error } {
+    let x = recoded(m, d)?
+    if m.limit.on() { .Some((x ?? d.x.clone()).limited(m.limit)) } else { x }
+}
+
+priv fn fit(d: orge.data.Dataset, features: u64, names: Vec<str>, categories: orge.codes.Codes, statistics: bool, limit: orge.limit.Limit) -> Option<orge.data.Matrix> fails { orge.Error } {
+    if d.x.cols() != features { fail orge.error("the data has ${d.x.cols()} features, the model $features") }
+    if d.meta.feature_names.len() != 0 && names.len() != 0 {
+        for i in 0..names.len() {
+            if names[i] != d.meta.feature_names[i] { fail orge.error("feature $i is called `${d.meta.feature_names[i]}` in the data and `${names[i]}` in the model") }
+        }
+    }
+    // Without types, bare numbers are the model's own codes.
+    if d.meta.categories.is_empty() && d.meta.feature_types.len() != 0 {
+        for f in 0..categories.columns.len() { if categories.columns[f].len() > 0 && !d.meta.is_cat(f) { fail orge.error("feature $f has categories in the model but not in the data") } }
+    }
+    // Statistics can deal with categories that training did not see.
+    let maps = orge.codes.translate(categories, d.meta.categories, if limit.on() { .Missing } else if statistics { .Own } else { .Refused })?
+    let same = true
+    for map in maps { for i in 0..map.len() { if map[i] != i { same = false } } }
+    if same { return .None }
+    .Some(d.x.recode(maps)?)
+}
+
+/// The margins of every row, before the objective's transform. Uses the rounds `begin..end`; `end` 0 means all.
+pub fn margins(m: orge.model.Model, d: orge.data.Dataset, begin: u64 = 0, end: u64 = 0) -> Vec<f32> needs { std.tasks.Tasks } fails { orge.Error } {
+    let out = starting_margins(m, d)?
+    let other = recoded(m, d)?
+    if m.booster == .GbLinear {
+        orge.linear.add_to(m, d.x, mut out)
+        return out
+    }
+    let (a, b) = tree_range(m, begin, end)?
+    let f = Forest.new(m, a, b)
+    if other is .Some(x) { f.add_encoded(m.encoder, m.limit, x, mut out) } else { f.add_encoded(m.encoder, m.limit, d.x, mut out) }
+    out
+}
+
+/// Predictions on the objective's output scale: probabilities for `binary:logistic`, classes for `multi:softmax`.
+pub fn predict(m: orge.model.Model, d: orge.data.Dataset, begin: u64 = 0, end: u64 = 0) -> Vec<f32> needs { std.tasks.Tasks } fails { orge.Error } {
+    m.objective.transform(margins(m, d, begin, end)?, m.outputs())
+}
+
+/// A tree model packed for prediction. Packing takes time, so keep the predictor when there are many calls: for single rows, which use no
+/// other threads and allocate only for missing values and target statistics, or for small batches.
+pub struct Predictor {
+    priv forest: Forest
+    priv base: Vec<f32>
+    priv objective: orge.obj.Objective
+    priv encoder: orge.ctr.Encoder
+    priv wanted: Vec<bool>
+    priv names: Vec<str>
+    priv categories: orge.codes.Codes
+    priv limit: orge.limit.Limit
+}
+
+pub fn Predictor.new(m: orge.model.Model, begin: u64 = 0, end: u64 = 0) -> Predictor fails { orge.Error } {
+    if m.booster == .GbLinear { fail orge.error("a predictor needs a tree model") }
+    let (a, b) = tree_range(m, begin, end)?
+    let forest = Forest.new(m, a, b)
+    let wanted = forest.wanted(m.encoder)
+    Predictor { forest, base: m.base_margin()?, objective: m.objective.clone(), wanted, encoder: m.encoder.clone(), names: m.feature_names.clone(), categories: m.categories.clone(), limit: m.limit.clone() }
+}
+
+pub fn Predictor.outputs(p: Predictor) -> u64 { p.base.len() }
+
+/// The same as [[margins]], for all rows of a dataset.
+pub fn Predictor.batch_margins(p: Predictor, d: orge.data.Dataset) -> Vec<f32> needs { std.tasks.Tasks } fails { orge.Error } {
+    let out = start(d, p.base.len(), p.base)?
+    if fit(d, p.forest.features, p.names, p.categories, !p.encoder.is_empty(), p.limit)? is .Some(x) { p.forest.add_encoded(p.encoder, p.limit, x, mut out) } else { p.forest.add_encoded(p.encoder, p.limit, d.x, mut out) }
+    out
+}
+
+/// The same as [[predict]], for all rows of a dataset.
+pub fn Predictor.batch(p: Predictor, d: orge.data.Dataset) -> Vec<f32> needs { std.tasks.Tasks } fails { orge.Error } {
+    p.objective.transform(p.batch_margins(d)?, p.base.len())
+}
+
+/// Writes the margins of a row, one per output, to `out`. NaN is a missing value.
+pub fn Predictor.margin(p: Predictor, row: [f32], mut out: [f32]) fails { orge.Error } {
+    if row.len() != p.forest.features { fail orge.error("the row has ${row.len()} features, the model ${p.forest.features}") }
+    if out.len() != p.base.len() { fail orge.error("the model has ${p.base.len()} outputs, but there is room for ${out.len()}") }
+    for i in 0..out.len() { out[i] = p.base[i] }
+    if p.encoder.is_empty() && !p.limit.on() { return p.forest.add_row(row, mut out) }
+    let wide = std.slice.to_vec(row)
+    if p.limit.on() {
+        p.limit.clean(mut wide)
+        return p.forest.add_row(wide, mut out)
+    }
+    while wide.len() < p.encoder.width() { wide.push(0.0) }
+    p.encoder.fill(p.wanted, mut wide)
+    p.forest.add_row(wide, mut out)
+}
+
+/// The margins of the rows in `values`, one row after the other, without a dataset. Few rows use no other threads.
+pub fn Predictor.margins_of(p: Predictor, values: [f32], mut out: [f32]) needs { std.tasks.Tasks } fails { orge.Error } {
+    let (cols, k) = (p.forest.features, p.base.len())
+    let rows = out.len() / k
+    if rows * k != out.len() || rows * cols != values.len() { fail orge.error("there are ${values.len()} values and room for ${out.len()}, but the model has $cols features and $k outputs") }
+    for i in 0..rows { for j in 0..k { out[i * k + j] = p.base[j] } }
+    if p.encoder.is_empty() && !p.limit.on() { return p.forest.add_dense(values, cols, mut out) }
+    p.forest.add_wide(Flat { values, cols }, p.encoder, p.wanted, p.limit, mut out)
+}
+
+/// Like [[Predictor.margins_of]], on the objective's output scale.
+pub fn Predictor.values_of(p: Predictor, values: [f32], mut out: [f32]) needs { std.tasks.Tasks } fails { orge.Error } {
+    p.margins_of(values, mut out)?
+    p.objective.transform_rows(p.base.len(), mut out)
+}
+
+/// Like [[Predictor.margin]], on the objective's output scale. `multi:softmax` gives the probability of every class.
+pub fn Predictor.value(p: Predictor, row: [f32], mut out: [f32]) fails { orge.Error } {
+    p.margin(row, mut out)?
+    p.objective.transform_rows(out.len(), mut out)
+}

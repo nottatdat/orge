@@ -1,0 +1,165 @@
+/// Micro-benchmarks of orge's kernels: `blood run orge_bench.main --release [-- PART_OF_A_NAME]`. One JSON report per line.
+/// This is a program and not a set of `bench_*` functions because `blood bench` allows no services, and binning needs a task pool.
+/// Each step works on ROWS rows of COLS features in one thread.
+namespace orge_bench
+
+const ROWS: u64 = 65536
+const COLS: u64 = 28
+
+priv fn matrix() -> orge.data.Matrix fails { orge.Error } {
+    let r = orge.symmetric.Rng { state: 1 }
+    orge.data.Matrix.dense([r.normal().to_f32() for _i in 0..ROWS * COLS], ROWS, COLS)?
+}
+
+priv fn labels() -> Vec<f32> {
+    let r = orge.symmetric.Rng { state: 2 }
+    [if r.unit() < 0.5 { 0.0f32 } else { 1.0f32 } for _i in 0..ROWS]
+}
+
+priv fn gradients() -> Vec<f32> {
+    let r = orge.symmetric.Rng { state: 3 }
+    let g: Vec<f32> = Vec.with_capacity(2 * ROWS)
+    for _i in 0..ROWS {
+        g.push(r.unit().to_f32() - 0.5f32)
+        g.push(0.25f32)
+    }
+    g
+}
+
+priv fn binned() -> orge.bins.Bins needs { std.tasks.Tasks } fails { orge.Error } {
+    orge.bins.build(matrix()?, orge.data.Meta {}, 256)?
+}
+
+priv fn binning(mut b: std.perf.Bencher) -> u64 needs { std.tasks.Tasks } fails { orge.Error } {
+    let (m, sum) = (matrix()?, 0u64)
+    while b.step() { sum = sum.wrapping_add(orge.bins.build(m, orge.data.Meta {}, 256)?.bytes()) }
+    sum
+}
+
+// Rows of one node: all of them, or every `every`-th.
+priv fn rows(every: u64) -> Vec<orge.grow.Segment> { [orge.grow.Segment { rows: [(i * every).to_u32() for i in 0..ROWS / every], len: ROWS / every }] }
+
+priv fn histogram(mut b: std.perf.Bencher, every: u64) -> u64 needs { std.tasks.Tasks } fails { orge.Error } {
+    let (x, g, s) = (binned()?, gradients(), rows(every))
+    let t = orge.grow.Build { pair: 0, target: 0, block: 0, lo: 0, hi: 1, out: Vec.filled<f64>(x.hist_len(0), 0.0) }
+    while b.step() { t.run(x, [], orge.grow.Used { all: true, columns: [] }, s, g) }
+    t.out[1].to_bits()
+}
+
+priv fn histogram_all_rows(mut b: std.perf.Bencher) -> u64 needs { std.tasks.Tasks } fails { orge.Error } { histogram(mut b, 1)? }
+priv fn histogram_one_row_in_32(mut b: std.perf.Bencher) -> u64 needs { std.tasks.Tasks } fails { orge.Error } { histogram(mut b, 32)? }
+
+priv fn histogram_subtraction(mut b: std.perf.Bencher) -> u64 needs { std.tasks.Tasks } fails { orge.Error } {
+    let (big, small) = (Vec.filled<f64>(COLS * 512, 1.0), Vec.filled<f64>(COLS * 512, 0.001))
+    while b.step() { orge.grow.subtract(mut big, small) }
+    big[7].to_bits()
+}
+
+priv fn split_search(mut b: std.perf.Bencher) -> u64 needs { std.tasks.Tasks } fails { orge.Error } {
+    let (x, g) = (binned()?, gradients())
+    let t = orge.grow.Build { pair: 0, target: 0, block: 0, lo: 0, hi: 1, out: Vec.filled<f64>(x.hist_len(0), 0.0) }
+    t.run(x, [], orge.grow.Used { all: true, columns: [] }, rows(1), g)
+    let sum = orge.split.Stat { g: 0.0, h: 0.0 }
+    for i in 0..ROWS { sum = sum.plus(orge.split.Stat { g: g[2 * i].to_f64(), h: g[2 * i + 1].to_f64() }) }
+    let reg = orge.split.Reg.of(orge.param.Params {})
+    let s = orge.split.Search { sum, gain: reg.node_gain(orge.split.Bounds {}, sum), bounds: orge.split.Bounds {}, reg }
+    let best = orge.split.Candidate {}
+    while b.step() {
+        best = orge.split.Candidate {}
+        for f in 0..COLS {
+            let at = x.hist_offset(f)
+            s.numeric(t.out[at..at + 2 * x.cuts.bins(f)], x.cuts.of(f), f.to_u32(), 0, false, mut best)
+        }
+    }
+    best.at.to_u64()
+}
+
+priv fn partition(mut b: std.perf.Bencher) -> u64 needs { std.tasks.Tasks } fails { orge.Error } {
+    let x = binned()?
+    let bins = x.cuts.bins(3)
+    let route = orge.grow.Route { feature: 3, lut: [if i < bins / 2 { 1u8 } else { 0u8 } for i in 0..bins + 1] }
+    let left = 0u64
+    while b.step() {
+        let t = orge.grow.Part { node: 0, seg: orge.grow.Segment { rows: [i.to_u32() for i in 0..ROWS], len: ROWS }, right: orge.grow.Segment { rows: [], len: 0 } }
+        t.run(x, [], route)
+        left = left.wrapping_add(t.seg.len)
+    }
+    left
+}
+
+priv fn target_statistics(mut b: std.perf.Bencher) -> u64 needs { std.tasks.Tasks } fails { orge.Error } {
+    let r = orge.symmetric.Rng { state: 4 }
+    let ids = orge.ctr.Ids.new([r.next() % 5000 for _i in 0..ROWS], ROWS, 0)
+    let buckets: Vec<u8> = [if y > 0.5f32 { 1u8 } else { 0u8 } for y in labels()]
+    let order: Vec<u32> = [i.to_u32() for i in 0..ROWS]
+    for i in 1..ROWS { order.swap(i, r.next() % (i + 1)) }
+    let ctrs = [orge.ctr.Ctr { table: 0, kind: .Borders, target: 0, prior: p, borders: 15 } for p in [0.0f32, 0.5f32, 1.0f32]]
+    let sum = 0u64
+    while b.step() { sum = sum.wrapping_add(ids.online(ctrs, buckets, 2, order, ROWS)[1][77].to_u64()) }
+    sum
+}
+
+priv fn model() -> orge.model.Model needs { std.tasks.Tasks } fails { orge.Error } {
+    let p = orge.param.Params {}
+    p.set("objective", "binary:logistic")?
+    let d = orge.data.Dataset.new(matrix()?, orge.data.Meta { labels: labels() })?
+    orge.train.train(p, d, 100)?
+}
+
+priv fn predict_batch(mut b: std.perf.Bencher) -> u64 needs { std.tasks.Tasks } fails { orge.Error } {
+    let (m, x) = (model()?, matrix()?)
+    let f = orge.predict.Forest.new(m, 0, 100)
+    let out = Vec.filled<f32>(ROWS, 0.0f32)
+    while b.step() { f.add_to(x, mut out) }
+    out[5].to_bits().to_u64()
+}
+
+priv fn predict_one_row(mut b: std.perf.Bencher) -> u64 needs { std.tasks.Tasks } fails { orge.Error } {
+    let r = orge.symmetric.Rng { state: 9 }
+    let p = orge.predict.Predictor.new(model()?)?
+    let many: Vec<f32> = [r.normal().to_f32() for _i in 0..1024 * COLS]
+    let out = [0.0f32].to_vec()
+    let (i, sum) = (0u64, 0u64)
+    while b.step() {
+        p.margin(many[i * COLS..(i + 1) * COLS], mut out)?
+        sum = sum.wrapping_add(out[0].to_bits().to_u64())
+        i = (i + 1) & 1023
+    }
+    sum
+}
+
+
+const NAMES: [str; 9] = ["binning", "histogram_all_rows", "histogram_one_row_in_32", "histogram_subtraction", "split_search", "partition", "target_statistics", "predict_batch", "predict_one_row"]
+
+priv fn measure(name: str) needs { std.tasks.Tasks, std.sys.Stdio } fails { orge.Error } {
+    let b = std.perf.Bencher.new(name)
+    // Keeps the results, and so the work, alive.
+    let sum = match name {
+        "binning" => binning(mut b)?
+        "histogram_all_rows" => histogram_all_rows(mut b)?
+        "histogram_one_row_in_32" => histogram_one_row_in_32(mut b)?
+        "histogram_subtraction" => histogram_subtraction(mut b)?
+        "split_search" => split_search(mut b)?
+        "partition" => partition(mut b)?
+        "target_statistics" => target_statistics(mut b)?
+        "predict_batch" => predict_batch(mut b)?
+        "predict_one_row" => predict_one_row(mut b)?
+        _ => fail orge.error("no benchmark `$name`")
+    }
+    let _ = sum.black_box()
+    std.sys.Stdio.write_out("${b.finish().to_json()}\n") catch { _ => fail orge.error("cannot write the report") }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, orge.Threads(1) } {
+        let args = std.os.args()
+        for n in NAMES {
+            if args.len() > 1 && !n.contains(args[1]) { continue }
+            measure(n) catch { e => {
+                std.sys.Stdio.eprintln("$n: ${e.message}")
+                return 1
+            } }
+        }
+        0
+    }
+}

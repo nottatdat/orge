@@ -1,0 +1,165 @@
+/// The linear booster.
+namespace orge.linear
+
+/// Adds the linear model's output to `out`. Missing values count as 0.
+pub fn add_to(m: orge.model.Model, x: orge.data.Matrix, mut out: Vec<f32>) needs { std.tasks.Tasks } {
+    let k = m.outputs()
+    if m.linear.len() == 0 { return }
+    std.tasks.par_for_chunks_mut(mut out, 1024 * k) { c, mut margins =>
+        for i in 0..margins.len() / k {
+            let r = c * 1024 + i
+            for g in 0..k {
+                let p = margins[i * k + g] + m.linear[m.features * k + g]
+                if x.is_sparse() {
+                    let (idx, val) = (x.row_indices(r), x.row_values(r))
+                    for j in 0..idx.len() { p += val[j] * m.linear[idx[j].to_u64() * k + g] }
+                } else {
+                    let row = x.dense_values()[r * m.features..(r + 1) * m.features]
+                    for j in 0..row.len() { if !row[j].is_nan() { p += row[j] * m.linear[j * k + g] } }
+                }
+                margins[i * k + g] = p
+            }
+        }
+    }
+}
+
+/// What linear training keeps between rounds.
+pub struct State {
+    priv cols: orge.bins.Columns
+    priv total_weight: f64
+    priv order: Vec<u32>
+    priv previous: Vec<f32>
+    priv converged: bool
+}
+
+pub fn State.new(p: orge.param.Params, d: orge.data.Dataset) -> State fails { orge.Error } {
+    for f in 0..d.x.cols() { if d.meta.is_cat(f) { fail orge.error("the linear booster does not support categorical features") } }
+    if p.linear_shotgun && p.feature_selector != .Cyclic && p.feature_selector != .Shuffle { fail orge.error("the shotgun updater supports only the cyclic and shuffle feature selectors") }
+    let total: f64 = 0.0
+    if d.meta.weights.len() == 0 { total = d.x.rows().to_f64() } else { for w in d.meta.row_weights(d.x.rows()) { total += w.to_f64() } }
+    State { cols: orge.bins.Columns.of(d.x), total_weight: total, order: [], previous: [], converged: false }
+}
+
+// The best change of a coefficient `w` under both penalties.
+priv fn delta(g: f64, h: f64, w: f64, alpha: f64, lambda: f64) -> f64 {
+    if h < 1.0e-5f32.to_f64() { return 0.0 }
+    let g2 = g + lambda * w
+    let h2 = h + lambda
+    if w - g2 / h2 >= 0.0 { std.f64.max(-(g2 + alpha) / h2, -w) } else { std.f64.min(-(g2 - alpha) / h2, -w) }
+}
+
+priv fn sums(c: orge.bins.Columns, f: u64, gpair: [f32], k: u64, g: u64) -> (f64, f64) {
+    let (rows, vals) = (c.rows_of(f), c.values_of(f))
+    let (sg, sh) = (0.0f64, 0.0f64)
+    for i in 0..rows.len() {
+        let at = 2 * (rows[i].to_u64() * k + g)
+        let v = vals[i]
+        if gpair[at + 1] < 0.0f32 { continue }
+        sg += (gpair[at] * v).to_f64()
+        sh += (gpair[at + 1] * v * v).to_f64()
+    }
+    (sg, sh)
+}
+
+/// One round of coordinate descent. Features are updated one after the other, so results do not depend on threads;
+/// XGBoost's `shotgun` gives the same result with one thread.
+pub fn boost(mut s: State, mut m: orge.model.Model, p: orge.param.Params, mut gpair: Vec<f32>, mut rng: orge.num.Mt19937) {
+    let k = m.outputs()
+    let n = m.features
+    if m.linear.len() == 0 { m.linear = Vec.filled<f32>((n + 1) * k, 0.0f32) }
+    m.linear_rounds += 1
+    if p.tolerance != 0.0f32 {
+        if s.converged { return }
+        if s.previous.len() == m.linear.len() {
+            let widest: f32 = 0.0
+            for i in 0..m.linear.len() { widest = std.f32.max(widest, (m.linear[i] - s.previous[i]).abs()) }
+            s.converged = widest <= p.tolerance
+        }
+        s.previous = m.linear.clone()
+        if s.converged { return }
+    }
+    let lambda = (p.linear_lambda.to_f64() * s.total_weight).to_f32().to_f64()
+    let alpha = (p.linear_alpha.to_f64() * s.total_weight).to_f32().to_f64()
+    let rows = gpair.len() / (2 * k)
+    for g in 0..k {
+        let (sg, sh) = (0.0f64, 0.0f64)
+        for r in 0..rows {
+            let at = 2 * (r * k + g)
+            if gpair[at + 1] >= 0.0f32 {
+                sg += gpair[at].to_f64()
+                sh += gpair[at + 1].to_f64()
+            }
+        }
+        let b = -sg / sh
+        let change = (p.linear_eta.to_f64() * (if b.is_finite() { b } else { 0.0 })).to_f32()
+        m.linear[n * k + g] += change
+        for r in 0..rows {
+            let at = 2 * (r * k + g)
+            if gpair[at + 1] >= 0.0f32 { gpair[at] += gpair[at + 1] * change }
+        }
+    }
+    if p.feature_selector == .Shuffle {
+        if s.order.len() == 0 { s.order = [f.to_u32() for f in 0..n] }
+        rng.shuffle(mut s.order)
+    }
+    // The thrifty selector ranks all features once per round.
+    let ranked: Vec<Vec<u32>> = []
+    if p.feature_selector == .Thrifty {
+        for g in 0..k {
+            let size: Vec<f32> = []
+            for f in 0..n {
+                let (a, b) = sums(s.cols, f, gpair, k, g)
+                size.push(delta(a, b, m.linear[f * k + g].to_f64(), alpha, lambda).to_f32().abs())
+            }
+            ranked.push(orge.rank.order_desc(size))
+        }
+    }
+    let limit = if p.top_k == 0 { std.u64.MAX } else { p.top_k }
+    if p.linear_shotgun {
+        for i in 0..n {
+            let f = if p.feature_selector == .Shuffle { s.order[i].to_u64() } else { i }
+            for g in 0..k { step(s.cols, mut m, p.linear_eta, mut gpair, k, g, f, alpha, lambda) }
+        }
+        return
+    }
+    for g in 0..k {
+        for i in 0..n {
+            let f: u64 = match p.feature_selector {
+                .Cyclic => i
+                .Shuffle => s.order[i].to_u64()
+                .Random => rng.next().to_u64() % n
+                .Thrifty | .Greedy => {
+                    // XGBoost stops one feature early.
+                    if i >= limit || i + 1 == n { break }
+                    if p.feature_selector == .Thrifty { ranked[g][i].to_u64() } else {
+                        let (best, top) = (0u64, 0.0f64)
+                        for c in 0..n {
+                            let (a, b) = sums(s.cols, c, gpair, k, g)
+                            let d = delta(a, b, m.linear[c * k + g].to_f64(), alpha, lambda).to_f32().abs().to_f64()
+                            if d > top {
+                                top = d
+                                best = c
+                            }
+                        }
+                        best
+                    }
+                }
+            }
+            step(s.cols, mut m, p.linear_eta, mut gpair, k, g, f, alpha, lambda)
+        }
+    }
+}
+
+// Updates one coefficient and the gradients that depend on it.
+priv fn step(c: orge.bins.Columns, mut m: orge.model.Model, eta: f32, mut gpair: Vec<f32>, k: u64, g: u64, f: u64, alpha: f64, lambda: f64) {
+    let (a, b) = sums(c, f, gpair, k, g)
+    let w = m.linear[f * k + g]
+    let d = (eta.to_f64() * delta(a, b, w.to_f64(), alpha, lambda)).to_f32()
+    if d == 0.0f32 { return }
+    m.linear[f * k + g] = w + d
+    let (rows, vals) = (c.rows_of(f), c.values_of(f))
+    for i in 0..rows.len() {
+        let at = 2 * (rows[i].to_u64() * k + g)
+        if gpair[at + 1] >= 0.0f32 { gpair[at] += gpair[at + 1] * vals[i] * d }
+    }
+}

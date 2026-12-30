@@ -1,0 +1,9 @@
+max_depth=3
+seed=1
+nthread=1
+objective=reg:gamma
+eval_metric=gamma-nloglik
+eval_metric=gamma-deviance
+label=pos
+=1.0880929234127203,0.13738316297531128
+ubj

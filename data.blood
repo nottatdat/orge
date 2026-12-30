@@ -1,0 +1,473 @@
+/// Feature matrices and the per-row information that goes with them.
+namespace orge.data
+
+/// How a feature's values are read.
+@derive(Copy, Eq, Show)
+pub enum FeatureType {
+    Quantitative
+    Integer
+    Float
+    Indicator
+    Categorical
+}
+
+/// XGBoost's short name for the type: `q`, `int`, `float`, `i` or `c`.
+pub fn FeatureType.name(t: FeatureType) -> str {
+    match t {
+        .Quantitative => "q"
+        .Integer => "int"
+        .Float => "float"
+        .Indicator => "i"
+        .Categorical => "c"
+    }
+}
+
+/// Parses XGBoost's short name of a feature type.
+pub fn FeatureType.parse(s: str) -> FeatureType fails { orge.Error } {
+    if s == "q" { return .Quantitative }
+    if s == "int" { return .Integer }
+    if s == "float" { return .Float }
+    if s == "i" { return .Indicator }
+    if s == "c" { return .Categorical }
+    fail orge.error("unknown feature type `$s`")
+}
+
+/// Rows and columns of `f32` features, dense (NaN means missing) or in compressed sparse rows.
+/// Build one with [[Matrix.dense]] or [[Matrix.csr]], which check it.
+pub struct Matrix {
+    priv rows: u64
+    priv cols: u64
+    priv sparse: bool
+    // Only the shape is known: the values are in a quantized matrix.
+    priv hollow: bool = false
+    // Dense: rows * cols values, row by row. Sparse: the stored values.
+    priv values: Vec<f32>
+    priv indptr: Vec<u64>
+    priv indices: Vec<u32>
+}
+
+/// A dense matrix from row-major values. Values equal to `missing` become NaN.
+pub fn Matrix.dense(move values: Vec<f32>, rows: u64, cols: u64, missing: f32 = std.f32.NAN) -> Matrix fails { orge.Error } {
+    if cols == 0 { fail orge.error("a matrix needs at least one column") }
+    if cols > 0x7fff_ffff { fail orge.error("too many columns: $cols") }
+    if rows > 0xffff_fffe { fail orge.error("too many rows: $rows") }
+    if values.len() / cols != rows || values.len() % cols != 0 {
+        fail orge.error("dense data has ${values.len()} values, expected $rows x $cols")
+    }
+    if !missing.is_nan() {
+        for i in 0..values.len() { if values[i] == missing { values[i] = std.f32.NAN } }
+    }
+    for i in 0..values.len() {
+        if values[i].is_infinite() { fail orge.error("the data contains an infinite value in row ${i / cols}") }
+    }
+    Matrix { rows, cols, sparse: false, values, indptr: [], indices: [] }
+}
+
+/// A sparse matrix from CSR arrays. Entries equal to `missing` or NaN are dropped, and each row is sorted by column.
+pub fn Matrix.csr(indptr: [u64], indices: [u32], values: [f32], cols: u64, missing: f32 = std.f32.NAN) -> Matrix fails { orge.Error } {
+    if indptr.len() == 0 || indptr[0] != 0 { fail orge.error("CSR row pointers must start with 0") }
+    let rows = indptr.len() - 1
+    if rows > 0xffff_fffe { fail orge.error("too many rows: $rows") }
+    if cols == 0 || cols > 0x7fff_ffff { fail orge.error("invalid number of columns: $cols") }
+    if indptr[rows] != indices.len() || indices.len() != values.len() {
+        fail orge.error("CSR arrays disagree: ${indptr[rows]} entries by row pointer, ${indices.len()} columns, ${values.len()} values")
+    }
+    let out_ptr: Vec<u64> = Vec.with_capacity(rows + 1)
+    let out_idx: Vec<u32> = Vec.with_capacity(indices.len())
+    let out_val: Vec<f32> = Vec.with_capacity(indices.len())
+    out_ptr.push(0)
+    for r in 0..rows {
+        let (a, b) = (indptr[r], indptr[r + 1])
+        if b < a || b > indices.len() { fail orge.error("CSR row pointers decrease at row $r") }
+        let begin = out_idx.len()
+        let sorted = true
+        for k in a..b {
+            let c = indices[k]
+            let v = values[k]
+            if c >= cols { fail orge.error("row $r has column $c, but the matrix has $cols columns") }
+            if v.is_infinite() { fail orge.error("the data contains an infinite value in row $r") }
+            if v.is_nan() || v == missing { continue }
+            if out_idx.len() > begin && out_idx[out_idx.len() - 1] >= c { sorted = false }
+            out_idx.push(c)
+            out_val.push(v)
+        }
+        if !sorted {
+            let row: Vec<(u32, f32)> = [(out_idx[k], out_val[k]) for k in begin..out_idx.len()]
+            row.sort_by { x, y => x.0.cmp(y.0) }
+            for k in 0..row.len() {
+                if k > 0 && row[k].0 == row[k - 1].0 { fail orge.error("row $r lists column ${row[k].0} twice") }
+                out_idx[begin + k] = row[k].0
+                out_val[begin + k] = row[k].1
+            }
+        }
+        out_ptr.push(out_idx.len())
+    }
+    Matrix { rows, cols, sparse: true, values: out_val, indptr: out_ptr, indices: out_idx }
+}
+
+pub fn Matrix.rows(m: Matrix) -> u64 { m.rows }
+pub fn Matrix.cols(m: Matrix) -> u64 { m.cols }
+
+/// A matrix that has a shape but no values. It stands for data that was quantized batch by batch.
+pub fn Matrix.shape(rows: u64, cols: u64) -> Matrix { Matrix { rows, cols, sparse: false, hollow: true, values: [], indptr: [], indices: [] } }
+pub fn Matrix.is_hollow(m: Matrix) -> bool { m.hollow }
+pub fn Matrix.is_sparse(m: Matrix) -> bool { m.sparse }
+
+/// The number of values that are present.
+pub fn Matrix.present(m: Matrix) -> u64 {
+    if m.sparse { return m.values.len() }
+    let n: u64 = 0
+    for v in m.values { if !v.is_nan() { n += 1 } }
+    n
+}
+
+/// All values of a dense matrix, row by row; empty for a sparse one.
+pub fn Matrix.dense_values(m: Matrix) -> [f32] {
+    if m.sparse { m.values[0..0] } else { m.values[..] }
+}
+
+/// The columns stored in row `r` of a sparse matrix.
+pub fn Matrix.row_indices(m: Matrix, r: u64) -> [u32] { m.indices[m.indptr[r]..m.indptr[r + 1]] }
+
+/// The values stored in row `r` of a sparse matrix.
+pub fn Matrix.row_values(m: Matrix, r: u64) -> [f32] { m.values[m.indptr[r]..m.indptr[r + 1]] }
+
+/// One value, NaN when it is missing.
+pub fn Matrix.at(m: Matrix, r: u64, c: u64) -> f32 {
+    if !m.sparse { return m.values[r * m.cols + c] }
+    let idx = m.row_indices(r)
+    let k = std.slice.partition_point(idx, { x => x < c })
+    if k < idx.len() && idx[k] == c { m.values[m.indptr[r] + k] } else { std.f32.NAN }
+}
+
+/// Copies row `r` into `out`, which has one slot per column; missing values become NaN.
+pub fn Matrix.fill_row(m: Matrix, r: u64, mut out: [f32]) {
+    if !m.sparse {
+        let _ = std.slice.copy_from(mut out, m.values[r * m.cols..(r + 1) * m.cols])
+        return
+    }
+    for c in 0..out.len() { out[c] = std.f32.NAN }
+    for k in m.indptr[r]..m.indptr[r + 1] { out[m.indices[k].to_u64()] = m.values[k] }
+}
+
+/// The rows named in `rows`, in that order.
+pub fn Matrix.select(m: Matrix, rows: [u32]) -> Matrix {
+    let values: Vec<f32> = []
+    let indices: Vec<u32> = []
+    let indptr: Vec<u64> = []
+    if m.sparse {
+        indptr.push(0)
+        for r in rows {
+            for k in m.indptr[r.to_u64()]..m.indptr[r.to_u64() + 1] {
+                indices.push(m.indices[k])
+                values.push(m.values[k])
+            }
+            indptr.push(values.len())
+        }
+    } else {
+        values.reserve(rows.len() * m.cols)
+        for r in rows {
+            for c in 0..m.cols { values.push(m.values[r.to_u64() * m.cols + c]) }
+        }
+    }
+    Matrix { rows: rows.len(), cols: m.cols, sparse: m.sparse, values, indptr, indices }
+}
+
+/// A copy with categorical codes replaced: the code `c` of feature `f` becomes `maps[f][c]`, NaN for [[orge.codes.MISSING]]. Features
+/// with an empty map stay.
+pub fn Matrix.recode(m: Matrix, maps: Vec<Vec<u32>>) -> Matrix fails { orge.Error } {
+    let out = m.clone()
+    for i in 0..out.values.len() {
+        let f = if m.sparse { m.indices[i].to_u64() } else { i % m.cols }
+        let v = out.values[i]
+        if f >= maps.len() || maps[f].len() == 0 || v.is_nan() { continue }
+        if !(v >= 0.0f32 && v < maps[f].len().to_f32()) { fail orge.error("feature $f has the category code $v, but there are ${maps[f].len()} labels") }
+        let c = maps[f][v.to_u64()]
+        out.values[i] = if c == orge.codes.MISSING { std.f32.NAN } else { c.to_f32() }
+    }
+    out
+}
+
+/// Makes the categories missing that `l` does not know. With `rank`, the others become their places among the known ones.
+pub fn Matrix.limited(move m: Matrix, l: orge.limit.Limit, rank: bool = false) -> Matrix {
+    let row = Vec.filled<f32>(if m.sparse { m.cols } else { 0 }, 0.0f32)
+    let (from, to) = (0u64, 0u64)
+    for r in 0..m.rows {
+        if !m.sparse {
+            if rank { l.rank(mut m.values[r * m.cols..(r + 1) * m.cols]) } else { l.clean(mut m.values[r * m.cols..(r + 1) * m.cols]) }
+            continue
+        }
+        m.fill_row(r, mut row)
+        if rank { l.rank(mut row) } else { l.clean(mut row) }
+        // What is missing now leaves the row.
+        let end = m.indptr[r + 1]
+        for k in from..end {
+            let c = m.indices[k]
+            if row[c.to_u64()].is_nan() { continue }
+            m.indices[to] = c
+            m.values[to] = row[c.to_u64()]
+            to += 1
+        }
+        from = end
+        m.indptr[r + 1] = to
+    }
+    if m.sparse {
+        m.indices.truncate(to)
+        m.values.truncate(to)
+    }
+    m
+}
+
+/// Makes feature `f` categorical with one text per row. An empty text is a missing value. The model keeps the texts, so data for
+/// prediction may number them differently.
+pub fn Dataset.set_strings(mut d: Dataset, f: u64, values: Vec<str>) fails { orge.Error } {
+    if d.x.sparse || d.x.hollow { fail orge.error("text categories need a dense matrix") }
+    if f >= d.x.cols { fail orge.error("there is no feature $f, only ${d.x.cols}") }
+    if values.len() != d.x.rows { fail orge.error("there are ${values.len()} texts for ${d.x.rows} rows") }
+    let (codes, labels) = orge.codes.encode(values)
+    for r in 0..d.x.rows { d.x.values[r * d.x.cols + f] = codes[r] }
+    while d.meta.categories.columns.len() < d.x.cols { d.meta.categories.columns.push(.Empty) }
+    d.meta.categories.columns[f] = labels
+    while d.meta.feature_types.len() < d.x.cols { d.meta.feature_types.push(.Quantitative) }
+    d.meta.feature_types[f] = .Categorical
+}
+
+/// Labels, weights and everything else that is known about rows and features.
+pub struct Meta {
+    /// `rows * label_cols` values, row by row.
+    labels: Vec<f32> = []
+    label_cols: u64 = 1
+    /// One per row, or one per group when groups are set.
+    weights: Vec<f32> = []
+    /// `rows * outputs` margins to start from.
+    base_margin: Vec<f32> = []
+    /// Row offsets of the query groups: starts with 0 and ends with the number of rows.
+    group_ptr: Vec<u32> = []
+    lower_bound: Vec<f32> = []
+    upper_bound: Vec<f32> = []
+    feature_names: Vec<str> = []
+    feature_types: Vec<FeatureType> = []
+    feature_weights: Vec<f32> = []
+    /// What the codes of categorical features stand for, if known.
+    categories: orge.codes.Codes = orge.codes.Codes { columns: [] }
+}
+
+pub fn Meta.is_cat(m: Meta, f: u64) -> bool {
+    f < m.feature_types.len() && m.feature_types[f] == .Categorical
+}
+
+/// Turns consecutive equal query ids into group offsets.
+pub fn groups_from_qid(qid: [u64]) -> Vec<u32> fails { orge.Error } {
+    let out: Vec<u32> = [0]
+    for i in 1..qid.len() {
+        if qid[i] < qid[i - 1] { fail orge.error("query ids must be sorted, but row $i has a smaller id than the row before it") }
+        if qid[i] != qid[i - 1] { out.push(i.to_u32()) }
+    }
+    if qid.len() > 0 { out.push(qid.len().to_u32()) }
+    out
+}
+
+/// Turns group sizes into group offsets.
+pub fn groups_from_sizes(sizes: [u32]) -> Vec<u32> fails { orge.Error } {
+    let out: Vec<u32> = [0]
+    let sum: u64 = 0
+    for s in sizes {
+        sum += s.to_u64()
+        if sum > 0xffff_fffe { fail orge.error("the group sizes add up to too many rows") }
+        out.push(sum.to_u32())
+    }
+    out
+}
+
+/// The weight of every row: group weights are spread over their rows. Empty when there are none.
+pub fn Meta.row_weights(m: Meta, rows: u64) -> Vec<f32> {
+    if m.weights.len() == 0 || !m.weights_by_group(rows) { return m.weights.clone() }
+    let out: Vec<f32> = Vec.with_capacity(rows)
+    for g in 0..m.group_ptr.len() - 1 {
+        for _i in m.group_ptr[g]..m.group_ptr[g + 1] { out.push(m.weights[g]) }
+    }
+    out
+}
+
+pub fn Meta.weights_by_group(m: Meta, rows: u64) -> bool {
+    m.group_ptr.len() > 1 && m.weights.len() != rows
+}
+
+priv fn check_len(name: str, got: u64, want: u64) fails { orge.Error } {
+    if got != 0 && got != want { fail orge.error("$name has $got values, expected $want") }
+}
+
+/// Checks that every part of `meta` fits a matrix of `rows` x `cols`.
+pub fn Meta.check(m: Meta, rows: u64, cols: u64) fails { orge.Error } {
+    if m.label_cols == 0 { fail orge.error("label_cols must be positive") }
+    if m.labels.len() / m.label_cols != rows && m.labels.len() != 0 || m.labels.len() % m.label_cols != 0 {
+        fail orge.error("there are ${m.labels.len()} labels for $rows rows and ${m.label_cols} label columns")
+    }
+    for x in m.labels { if !x.is_finite() { fail orge.error("a label is NaN or infinite") } }
+    for x in m.weights { if !(x >= 0.0f32) || x.is_infinite() { fail orge.error("weights must be finite and not negative") } }
+    for x in m.base_margin { if !x.is_finite() { fail orge.error("a base margin is NaN or infinite") } }
+    if rows > 0 && m.base_margin.len() % rows != 0 { fail orge.error("base_margin has ${m.base_margin.len()} values for $rows rows") }
+    if m.group_ptr.len() != 0 {
+        if m.group_ptr[0] != 0 || m.group_ptr[m.group_ptr.len() - 1] != rows {
+            fail orge.error("the groups do not cover all $rows rows")
+        }
+        for g in 1..m.group_ptr.len() {
+            if m.group_ptr[g] < m.group_ptr[g - 1] { fail orge.error("group offsets decrease") }
+        }
+        let groups = m.group_ptr.len() - 1
+        if m.weights.len() != 0 && m.weights.len() != rows && m.weights.len() != groups {
+            fail orge.error("weights must have one value per row or per group")
+        }
+    } else {
+        check_len("weights", m.weights.len(), rows)?
+    }
+    check_len("label_lower_bound", m.lower_bound.len(), rows)?
+    check_len("label_upper_bound", m.upper_bound.len(), rows)?
+    check_len("feature_names", m.feature_names.len(), cols)?
+    check_len("feature_types", m.feature_types.len(), cols)?
+    check_len("feature_weights", m.feature_weights.len(), cols)?
+    for x in m.feature_weights { if !(x >= 0.0f32) || x.is_infinite() { fail orge.error("feature weights must be finite and not negative") } }
+}
+
+/// Features together with their labels and other information: what training and evaluation take.
+pub struct Dataset { x: Matrix, meta: Meta }
+
+/// Puts a matrix and its information together after checking that they fit.
+pub fn Dataset.new(move x: Matrix, move meta: Meta) -> Dataset fails { orge.Error } {
+    meta.check(x.rows, x.cols)?
+    Dataset { x, meta }
+}
+
+priv fn pick(xs: Vec<f32>, width: u64, rows: [u32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(if xs.len() == 0 { 0 } else { rows.len() * width })
+    if xs.len() == 0 { return out }
+    for r in rows { for k in 0..width { out.push(xs[r.to_u64() * width + k]) } }
+    out
+}
+
+/// The given rows, in the given order. Data with query groups needs [[Dataset.select_groups]].
+pub fn Dataset.select(d: Dataset, rows: [u32]) -> Dataset fails { orge.Error } {
+    if d.meta.group_ptr.len() != 0 { fail orge.error("select whole groups with select_groups") }
+    d.choose(rows)?
+}
+
+priv fn Dataset.choose(d: Dataset, rows: [u32]) -> Dataset fails { orge.Error } {
+    if d.x.is_hollow() { fail orge.error("rows of quantized data cannot be selected") }
+    let n = d.x.rows()
+    for r in rows { if r.to_u64() >= n { fail orge.error("row $r does not exist: there are $n rows") } }
+    let m = d.meta
+    let meta = Meta {
+        labels: pick(m.labels, m.label_cols, rows), label_cols: m.label_cols, weights: if m.weights.len() == n { pick(m.weights, 1, rows) } else { [] },
+        base_margin: pick(m.base_margin, if n == 0 { 1 } else { m.base_margin.len() / n }, rows), lower_bound: pick(m.lower_bound, 1, rows), upper_bound: pick(m.upper_bound, 1, rows),
+        feature_names: m.feature_names.clone(), feature_types: m.feature_types.clone(), feature_weights: m.feature_weights.clone(), categories: m.categories.clone(),
+    }
+    Dataset { x: d.x.select(rows), meta }
+}
+
+/// The given query groups, in the given order.
+pub fn Dataset.select_groups(d: Dataset, groups: [u32]) -> Dataset fails { orge.Error } {
+    let ptr = d.meta.group_ptr
+    if ptr.len() == 0 { fail orge.error("the data has no query groups") }
+    let rows: Vec<u32> = []
+    let sizes: Vec<u32> = []
+    let weights: Vec<f32> = []
+    let by_group = d.meta.weights_by_group(d.x.rows()) && d.meta.weights.len() > 0
+    for g in groups {
+        let i = g.to_u64()
+        if i + 1 >= ptr.len() { fail orge.error("group $g does not exist: there are ${ptr.len() - 1} groups") }
+        for r in ptr[i]..ptr[i + 1] { rows.push(r) }
+        sizes.push(ptr[i + 1] - ptr[i])
+        if by_group { weights.push(d.meta.weights[i]) }
+    }
+    let out = d.choose(rows)?
+    out.meta.group_ptr = groups_from_sizes(sizes)?
+    if by_group { out.meta.weights = weights }
+    out
+}
+
+// ---- Binary files ----
+
+pub const FILE_VERSION: i64 = 1
+
+/// The data as one binary file, which loads faster than text: the counterpart of XGBoost's `save_binary`, in orge's own format.
+pub fn Dataset.to_bytes(d: Dataset) -> Vec<u8> fails { orge.Error } {
+    if d.x.is_hollow() { fail orge.error("quantized data cannot be saved") }
+    let labels: Vec<orge.doc.Value> = [match c {
+        .Empty => orge.doc.Value.Null
+        .Strings(s) => orge.doc.Value.List([orge.doc.text(t) for t in s])
+        .Numbers(v, kind) => orge.doc.Value.Object([orge.doc.field("type", .Int(kind)), orge.doc.field("values", .Longs(v.clone()))])
+    } for c in d.meta.categories.columns]
+    orge.doc.to_ubjson(.Object([
+        orge.doc.field("format", orge.doc.text("orge-data"))
+        orge.doc.field("version", .Int(FILE_VERSION))
+        orge.doc.field("rows", .Int(d.x.rows.to_i64()))
+        orge.doc.field("cols", .Int(d.x.cols.to_i64()))
+        orge.doc.field("sparse", .Bool(d.x.sparse))
+        orge.doc.field("values", .Floats(d.x.values.clone()))
+        orge.doc.field("indptr", .Longs([v.to_i64() for v in d.x.indptr]))
+        orge.doc.field("indices", .Ints([v.to_i64() for v in d.x.indices]))
+        orge.doc.field("labels", .Floats(d.meta.labels.clone()))
+        orge.doc.field("label_cols", .Int(d.meta.label_cols.to_i64()))
+        orge.doc.field("weights", .Floats(d.meta.weights.clone()))
+        orge.doc.field("base_margin", .Floats(d.meta.base_margin.clone()))
+        orge.doc.field("group_ptr", .Longs([v.to_i64() for v in d.meta.group_ptr]))
+        orge.doc.field("lower_bound", .Floats(d.meta.lower_bound.clone()))
+        orge.doc.field("upper_bound", .Floats(d.meta.upper_bound.clone()))
+        orge.doc.field("feature_weights", .Floats(d.meta.feature_weights.clone()))
+        orge.doc.field("feature_names", .List([orge.doc.text(s) for s in d.meta.feature_names]))
+        orge.doc.field("feature_types", .List([orge.doc.text(t.name()) for t in d.meta.feature_types]))
+        orge.doc.field("categories", .List(labels))
+    ]))
+}
+
+priv fn whole(d: orge.doc.Value, key: str, max: u64) -> Vec<u64> fails { orge.Error } {
+    let out: Vec<u64> = []
+    for v in d.at(key)?.ints()? {
+        if v < 0 || v.to_u64() > max { fail orge.error("`$key` has the entry $v, which is out of range") }
+        out.push(v.to_u64())
+    }
+    out
+}
+
+/// Reads what [[Dataset.to_bytes]] wrote, and checks it like any other data.
+pub fn from_bytes(move bytes: Vec<u8>) -> Dataset fails { orge.Error } {
+    let d = orge.doc.parse_ubjson(move bytes)?
+    if d.at("format")?.string()? != "orge-data" { fail orge.error("this is not an orge data file") }
+    let version = d.at("version")?.int()?
+    if version != FILE_VERSION { fail orge.error("the data file has version $version; this orge reads version $FILE_VERSION") }
+    let rows = d.at("rows")?.count(0xffff_fffe)?
+    let cols = d.at("cols")?.count(0x7fff_ffff)?
+    let values = d.at("values")?.floats()?
+    let x = if d.at("sparse")?.boolean()? {
+        let m = Matrix.csr(whole(d, "indptr", 0x7fff_ffff_ffff_ffff)?, [v.to_u32() for v in whole(d, "indices", 0x7fff_ffff)?], values, cols)?
+        if m.rows != rows { fail orge.error("the data file has ${m.rows} rows of values, but names $rows") }
+        m
+    } else { Matrix.dense(values, rows, cols)? }
+    let meta = Meta {
+        labels: d.at("labels")?.floats()?, label_cols: d.at("label_cols")?.count(0x7fff_ffff)?, weights: d.at("weights")?.floats()?,
+        base_margin: d.at("base_margin")?.floats()?, group_ptr: [v.to_u32() for v in whole(d, "group_ptr", 0xffff_fffe)?],
+        lower_bound: d.at("lower_bound")?.floats()?, upper_bound: d.at("upper_bound")?.floats()?, feature_weights: d.at("feature_weights")?.floats()?,
+    }
+    let names = d.at("feature_names")?
+    for i in 0..names.len() { meta.feature_names.push(names.items()?[i].string()?) }
+    let types = d.at("feature_types")?
+    for i in 0..types.len() { meta.feature_types.push(FeatureType.parse(types.items()?[i].string()?)?) }
+    let columns = d.at("categories")?
+    if columns.len() != 0 && columns.len() != cols { fail orge.error("the data file has categories for ${columns.len()} features, not $cols") }
+    for f in 0..columns.len() {
+        let c = columns.items()?[f]
+        if c is .Null {
+            meta.categories.columns.push(.Empty)
+            continue
+        }
+        let labels: orge.codes.Labels = if c.find("type") is .Some(kind) { .Numbers(c.at("values")?.ints()?, kind.int()?) } else {
+            let texts: Vec<str> = []
+            for i in 0..c.len() { texts.push(c.items()?[i].string()?) }
+            .Strings(texts)
+        }
+        // Every code needs its label.
+        if labels is .Numbers(_, kind) { if kind < 9 || kind > 16 { fail orge.error("the categories of feature $f have the unknown type $kind") } }
+        meta.categories.columns.push(labels)
+    }
+    Dataset.new(move x, move meta)?
+}

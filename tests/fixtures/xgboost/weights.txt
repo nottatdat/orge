@@ -1,0 +1,7 @@
+max_depth=3
+seed=1
+nthread=1
+label=real
+weight=w
+=0.7092280770366507
+ubj

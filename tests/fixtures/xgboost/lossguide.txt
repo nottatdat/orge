@@ -1,0 +1,8 @@
+max_depth=0
+seed=1
+nthread=1
+grow_policy=lossguide
+max_leaves=9
+label=real
+=0.7141229630991717
+ubj

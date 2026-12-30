@@ -1,0 +1,7 @@
+max_depth=3
+seed=1
+nthread=1
+multi_strategy=multi_output_tree
+label=two
+=0.8408892175863649
+json

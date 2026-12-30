@@ -1,0 +1,29 @@
+/// Target statistics as ordinary columns, for growers that know nothing about them.
+namespace orge.statistics
+
+// More columns than this are a mistake in max_ctr_complexity.
+const MOST_COLUMNS: u64 = 20000
+
+/// The data with a column for every statistic after the original ones, computed in a random order of the rows. The statistics
+/// are added to `e`, for prediction. Features that they replace are blank.
+pub fn widen(p: orge.param.Params, o: orge.obj.Objective, d: orge.data.Dataset, also: Vec<orge.data.Matrix>, mut e: orge.ctr.Encoder) -> orge.data.Dataset needs { std.tasks.Tasks } fails { orge.Error } {
+    let rows = d.x.rows()
+    if d.meta.label_cols != 1 || d.meta.labels.len() != rows { fail orge.error("target statistics need one label per row") }
+    let (columns, replaced) = orge.symmetric.fixed_columns(p, o, d, also, p.max_ctr_complexity ?? 1, MOST_COLUMNS, mut e)?
+    let width = e.width()
+    if rows > 0 && width > 0x7fff_ffff_ffff / rows { fail orge.error("the data with all statistics is too large") }
+    let values = Vec.filled<f32>(rows * width, std.f32.NAN)
+    std.tasks.par_for_chunks_mut(mut values, width) { r, mut row =>
+        d.x.fill_row(r, mut row[0..e.base])
+        for f in replaced { row[f.to_u64()] = std.f32.NAN }
+        for i in 0..columns.len() { if columns[i].len() > 0 { row[e.base + i] = columns[i][r].to_f32() } }
+    }
+    let meta = d.meta.clone()
+    meta.feature_names = []
+    meta.categories = orge.codes.Codes.none()
+    if meta.feature_types.len() == 0 { meta.feature_types = Vec.filled<orge.data.FeatureType>(e.base, .Quantitative) }
+    for f in replaced { meta.feature_types[f.to_u64()] = .Quantitative }
+    while meta.feature_types.len() < width { meta.feature_types.push(.Quantitative) }
+    if meta.feature_weights.len() > 0 { while meta.feature_weights.len() < width { meta.feature_weights.push(1.0) } }
+    orge.data.Dataset.new(orge.data.Matrix.dense(move values, rows, width)?, move meta)?
+}

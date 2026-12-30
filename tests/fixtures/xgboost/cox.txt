@@ -1,0 +1,7 @@
+max_depth=3
+seed=1
+nthread=1
+objective=survival:cox
+label=cens
+=4.070853793682333
+ubj

@@ -1,0 +1,322 @@
+/// Weighted quantile sketch and histogram cut points.
+/// Ported from XGBoost's `WQuantileSketch`: the same input order gives the same cuts, bit for bit.
+namespace orge.sketch
+
+/// A value with bounds on the total weight below it (`rmin`) and up to it (`rmax`).
+@derive(Copy)
+pub struct Entry { rmin: f32, rmax: f32, wmin: f32, value: f32 }
+
+@inline
+priv fn Entry.rmin_next(e: Entry) -> f32 { e.rmin + e.wmin }
+
+@inline
+priv fn Entry.rmax_prev(e: Entry) -> f32 { e.rmax - e.wmin }
+
+/// The number of entries a level keeps for `maxn` values and error `eps`.
+pub fn limit_size(maxn: u64, eps: f64) -> u64 {
+    if maxn == 0 { return 1 }
+    let inner = eps / 2.0
+    loop (level: u64 = 1) {
+        let want = std.f64.ceil(level.to_f64() / inner).to_u64() + 1
+        let limit = if want < maxn { want } else { maxn }
+        if (1u64 << level) * limit >= maxn { break limit }
+        continue(level + 1)
+    }
+}
+
+/// The sketch error for `max_bin` bins over `n` values.
+pub fn epsilon(max_bin: u64, n: u64) -> f64 {
+    let m = if n < 1 { 1u64 } else { n }
+    let b = if max_bin < m { max_bin } else { m }
+    1.0 / b.to_f64()
+}
+
+/// Shrinks a summary to at most `maxsize` entries.
+pub fn prune(mut s: Vec<Entry>, maxsize: u64) {
+    if maxsize == 0 { s.clear()
+        return }
+    let n_src = s.len()
+    if n_src <= maxsize { return }
+    if maxsize == 1 { s.truncate(1)
+        return }
+    let begin = s[0].rmax
+    let range = s[n_src - 1].rmin - s[0].rmax
+    let n = maxsize - 1
+    let tail = s[n_src - 1]
+    let left = s[1]
+    let right = s[2]
+    let out: u64 = 1
+    let i: u64 = 1
+    let last: u64 = 0
+    for k in 1..n {
+        let dx2 = 2.0f32 * ((k.to_f32() * range) / n.to_f32() + begin)
+        while i < n_src - 1 && dx2 >= right.rmax + right.rmin {
+            i += 1
+            left = right
+            if i < n_src - 1 { right = s[i + 1] }
+        }
+        if i == n_src - 1 { break }
+        if dx2 < left.rmin_next() + right.rmax_prev() {
+            if i != last {
+                s[out] = left
+                out += 1
+                last = i
+            }
+        } else if i + 1 != last {
+            s[out] = right
+            out += 1
+            last = i + 1
+        }
+    }
+    if last != n_src - 1 {
+        s[out] = tail
+        out += 1
+    }
+    s.truncate(out)
+}
+
+/// Merges summary `b` into `s`; `tmp` is scratch space.
+pub fn combine(mut s: Vec<Entry>, b: Vec<Entry>, mut tmp: Vec<Entry>) {
+    if b.len() == 0 { return }
+    if s.len() == 0 {
+        s.append_copy(b)
+        return
+    }
+    tmp.clear()
+    tmp.reserve(s.len() + b.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    let aprev: f32 = 0.0
+    let bprev: f32 = 0.0
+    let (na, nb) = (s.len(), b.len())
+    while i < na && j < nb {
+        let x = s[i]
+        let y = b[j]
+        if x.value == y.value {
+            tmp.push(Entry { rmin: x.rmin + y.rmin, rmax: x.rmax + y.rmax, wmin: x.wmin + y.wmin, value: x.value })
+            aprev = x.rmin_next()
+            bprev = y.rmin_next()
+            i += 1
+            j += 1
+        } else if x.value < y.value {
+            tmp.push(Entry { rmin: x.rmin + bprev, rmax: x.rmax + y.rmax_prev(), wmin: x.wmin, value: x.value })
+            aprev = x.rmin_next()
+            i += 1
+        } else {
+            tmp.push(Entry { rmin: y.rmin + aprev, rmax: y.rmax + x.rmax_prev(), wmin: y.wmin, value: y.value })
+            bprev = y.rmin_next()
+            j += 1
+        }
+    }
+    while i < na {
+        let x = s[i]
+        tmp.push(Entry { rmin: x.rmin + bprev, rmax: x.rmax + b[nb - 1].rmax, wmin: x.wmin, value: x.value })
+        i += 1
+    }
+    while j < nb {
+        let y = b[j]
+        tmp.push(Entry { rmin: y.rmin + aprev, rmax: y.rmax + s[na - 1].rmax, wmin: y.wmin, value: y.value })
+        j += 1
+    }
+    // Rounding can make the bounds decrease; push them back up.
+    let prev_rmin: f32 = 0.0
+    let prev_rmax: f32 = 0.0
+    for k in 0..tmp.len() {
+        let e = tmp[k]
+        if e.rmin < prev_rmin { e.rmin = prev_rmin } else { prev_rmin = e.rmin }
+        if e.rmax < prev_rmax { e.rmax = prev_rmax }
+        let next = e.rmin_next()
+        if e.rmax < next { e.rmax = next }
+        prev_rmax = e.rmax
+        tmp[k] = e
+    }
+    std.mem.swap(mut s, mut tmp)
+}
+
+/// A sketch of one feature.
+pub struct Sketch {
+    priv limit: u64
+    // Values sort in the high half and carry their weight in the low half.
+    priv queue: Vec<u64>
+    priv last: f32
+    priv last_weight: f32
+    priv levels: Vec<Vec<Entry>>
+    priv tmp: Vec<Entry>
+    priv work: Vec<Entry>
+    priv count: u64
+}
+
+pub fn Sketch.new(maxn: u64, eps: f64) -> Sketch {
+    Sketch { limit: limit_size(maxn, eps), queue: [], last: 0.0, last_weight: 0.0, levels: [], tmp: [], work: [], count: 0 }
+}
+
+// An order-preserving map from f32 to u32; -0 becomes +0.
+@inline
+@overflow(wrap)
+priv fn key_of(x: f32) -> u32 {
+    let b = (x + 0.0f32).to_bits()
+    if (b >> 31) == 1 { ~b } else { b | 0x8000_0000u32 }
+}
+
+@inline
+priv fn value_of(k: u32) -> f32 {
+    if (k >> 31) == 1 { std.f32.from_bits(k & 0x7fff_ffffu32) } else { std.f32.from_bits(~k) }
+}
+
+/// Adds one value. Values of weight 0 are ignored.
+@inline
+pub fn Sketch.push(mut s: Sketch, x: f32, w: f32) {
+    if w == 0.0f32 { return }
+    s.count += 1
+    let n = s.queue.len()
+    if n > 0 && s.last == x {
+        s.last_weight = s.last_weight + w
+        s.queue[n - 1] = (key_of(x).to_u64() << 32) | s.last_weight.to_bits().to_u64()
+        return
+    }
+    if n == 2 * s.limit { s.flush() }
+    s.last = x
+    s.last_weight = w
+    s.queue.push((key_of(x).to_u64() << 32) | w.to_bits().to_u64())
+}
+
+priv fn Sketch.flush(mut s: Sketch) {
+    std.slice.sort_u64(mut s.queue)
+    s.tmp.clear()
+    let sum: f32 = 0.0
+    let i: u64 = 0
+    let n = s.queue.len()
+    while i < n {
+        let k = s.queue[i] >> 32
+        let w = std.f32.from_bits((s.queue[i] & 0xffff_ffffu64).to_u32())
+        let j = i + 1
+        while j < n && (s.queue[j] >> 32) == k {
+            w += std.f32.from_bits((s.queue[j] & 0xffff_ffffu64).to_u32())
+            j += 1
+        }
+        s.tmp.push(Entry { rmin: sum, rmax: sum + w, wmin: w, value: value_of(k.to_u32()) })
+        sum += w
+        i = j
+    }
+    s.queue.clear()
+    s.push_summary()
+}
+
+// Carries `tmp` up through the levels like a binary counter.
+priv fn Sketch.push_summary(mut s: Sketch) {
+    let l: u64 = 0
+    loop {
+        if s.levels.len() <= l {
+            s.levels.clear()
+            for _k in 0..l + 1 { s.levels.push([]) }
+        }
+        prune(mut s.tmp, s.limit)
+        combine(mut s.tmp, s.levels[l], mut s.work)
+        s.levels[l].clear()
+        if s.tmp.len() <= s.limit { break }
+        l += 1
+        continue()
+    }
+    std.mem.swap(mut s.levels[l], mut s.tmp)
+}
+
+/// Adds a column that is already sorted by value; `weights[i]` belongs to `values[i]`.
+pub fn Sketch.push_sorted(mut s: Sketch, values: [f32], weights: [f32], max_size: u64) {
+    let n = values.len()
+    for w in weights { if w != 0.0f32 { s.count += 1 } }
+    s.tmp.clear()
+    if n == 0 { return }
+    let total: f64 = 0.0
+    let unique: u64 = 0
+    for i in 0..n {
+        if i == 0 || values[i - 1] != values[i] { unique += 1 }
+        total += weights[i].to_f64()
+    }
+    let rmin: f64 = 0.0
+    let wmin = weights[0].to_f64()
+    let last = values[0]
+    let next_goal: f64 = 0.0
+    let keep_all = unique <= max_size
+    for i in 1..n {
+        if last == values[i] {
+            wmin += weights[i].to_f64()
+            continue
+        }
+        let rmax = rmin + wmin
+        let size = s.tmp.len()
+        if keep_all {
+            s.tmp.push(Entry { rmin: rmin.to_f32(), rmax: rmax.to_f32(), wmin: wmin.to_f32(), value: last })
+        } else if rmax >= next_goal && size != max_size {
+            if size == 0 || last > s.tmp[size - 1].value {
+                s.tmp.push(Entry { rmin: rmin.to_f32(), rmax: rmax.to_f32(), wmin: wmin.to_f32(), value: last })
+                size += 1
+            }
+            next_goal = if size == max_size { total * 2.0 + 1.0e-5f32.to_f64() } else { (size.to_f64() * total / max_size.to_f64()).to_f32().to_f64() }
+        }
+        rmin = rmax
+        wmin = weights[i].to_f64()
+        last = values[i]
+    }
+    let rmax = rmin + wmin
+    let size = s.tmp.len()
+    if keep_all || size == 0 || last > s.tmp[size - 1].value {
+        s.tmp.push(Entry { rmin: rmin.to_f32(), rmax: rmax.to_f32(), wmin: wmin.to_f32(), value: last })
+    }
+    s.push_summary()
+}
+
+/// Finishes the sketch and returns the cut points for at most `max_bin` bins.
+pub fn Sketch.cuts(mut s: Sketch, max_bin: u64) -> Vec<f32> {
+    let budget = limit_size(s.count, epsilon(max_bin, s.count))
+    s.flush()
+    let size = if budget > s.limit { budget } else { s.limit }
+    let out: Vec<Entry> = []
+    for l in 0..s.levels.len() {
+        combine(mut out, s.levels[l], mut s.work)
+        prune(mut out, size)
+    }
+    prune(mut out, budget)
+    query_cuts(out, if out.len() < max_bin { out.len() } else { max_bin })
+}
+
+/// Upper bounds of the bins: the first value never gets a cut, and the last cut lies above the largest value.
+pub fn query_cuts(s: Vec<Entry>, max_bin: u64) -> Vec<f32> {
+    let n = s.len()
+    if n == 0 { return [1.0e-5f32] }
+    let cuts: Vec<f32> = Vec.with_capacity(max_bin + 1)
+    let last_cut = s[0].value
+    let cursor = next_distinct(s, 1, last_cut)
+    if n <= max_bin {
+        while cursor < n {
+            last_cut = s[cursor].value
+            cuts.push(last_cut)
+            cursor = next_distinct(s, cursor + 1, last_cut)
+        }
+    } else {
+        let total = s[n - 1].rmax.to_f64()
+        let q: u64 = 0
+        for i in 1..max_bin {
+            let rank2 = 2.0 * (i.to_f64() * total / max_bin.to_f64())
+            while q + 2 < n && rank2 >= (s[q + 1].rmin + s[q + 1].rmax).to_f64() { q += 1 }
+            let pick = if rank2 < (s[q].rmin_next() + s[q + 1].rmax_prev()).to_f64() { s[q].value } else { s[q + 1].value }
+            if pick <= last_cut {
+                cursor = next_distinct(s, cursor, last_cut)
+                if cursor == n { break }
+                pick = s[cursor].value
+            } else if cursor < n && s[cursor].value <= pick {
+                cursor = next_distinct(s, cursor + 1, pick)
+            }
+            cuts.push(pick)
+            last_cut = pick
+        }
+    }
+    let top = s[n - 1].value
+    cuts.push(top + (top.abs() + 1.0e-5f32))
+    cuts
+}
+
+priv fn next_distinct(s: Vec<Entry>, from: u64, value: f32) -> u64 {
+    let c = from
+    while c < s.len() && s[c].value <= value { c += 1 }
+    c
+}

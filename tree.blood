@@ -1,0 +1,193 @@
+/// Decision trees.
+namespace orge.tree
+
+pub const NONE: i32 = -1
+
+/// The `feature` of a node that pruning removed.
+pub const DELETED: u32 = 0xffff_ffff
+
+/// One regression tree, a column per field and a row per node. Node 0 is the root.
+/// A row goes left when its value is below `cond`, or, at a categorical split, when its category is not in the node's set.
+pub struct Tree {
+    /// Outputs per leaf; more than 1 for a vector-leaf tree.
+    targets: u64
+    features: u64
+    left: Vec<i32>
+    right: Vec<i32>
+    parent: Vec<i32>
+    feature: Vec<u32>
+    /// The threshold of a split. For a leaf of a scalar tree, its value.
+    cond: Vec<f32>
+    default_left: Vec<bool>
+    gain: Vec<f32>
+    cover: Vec<f32>
+    /// The best weights before shrinkage, `targets` per node, or fewer if the tree was grown on projected gradients.
+    weight: Vec<f32>
+    is_cat: Vec<bool>
+    /// The words of node `i`'s category set are `cat_words[cat_begin[i]..cat_begin[i] + cat_size[i]]`.
+    cat_begin: Vec<u32>
+    cat_size: Vec<u32>
+    cat_words: Vec<u32>
+    /// Vector-leaf trees only: `targets` values per node.
+    leaf_values: Vec<f32>
+}
+
+/// A split to apply to a leaf.
+pub struct Split {
+    feature: u32
+    cond: f32
+    default_left: bool
+    is_cat: bool
+    /// The categories that go right, as a bit set.
+    categories: Vec<u32>
+    gain: f32
+}
+
+/// A tree that is a single leaf.
+pub fn Tree.new(features: u64, targets: u64) -> Tree {
+    let t = Tree.empty(features, targets)
+    t.add_node(NONE)
+    t
+}
+
+/// A tree without any node, for loaders to fill.
+pub fn Tree.empty(features: u64, targets: u64) -> Tree {
+    Tree {
+        targets, features, left: [], right: [], parent: [], feature: [], cond: [], default_left: [], gain: [], cover: [],
+        weight: [], is_cat: [], cat_begin: [], cat_size: [], cat_words: [], leaf_values: [],
+    }
+}
+
+priv fn Tree.add_node(mut t: Tree, parent: i32) {
+    t.left.push(NONE)
+    t.right.push(NONE)
+    t.parent.push(parent)
+    t.feature.push(0)
+    t.cond.push(0.0)
+    t.default_left.push(false)
+    t.gain.push(0.0)
+    t.cover.push(0.0)
+    t.is_cat.push(false)
+    t.cat_begin.push(0)
+    t.cat_size.push(0)
+    for _k in 0..t.targets {
+        t.weight.push(0.0)
+        if t.targets > 1 { t.leaf_values.push(0.0) }
+    }
+}
+
+@inline
+pub fn Tree.nodes(t: Tree) -> u64 { t.left.len() }
+
+@inline
+pub fn Tree.is_leaf(t: Tree, n: u64) -> bool { t.left[n] == NONE }
+
+pub fn Tree.leaves(t: Tree) -> u64 {
+    let k: u64 = 0
+    for l in t.left { if l == NONE { k += 1 } }
+    k
+}
+
+pub fn Tree.depth_of(t: Tree, n: u64) -> u64 {
+    let d: u64 = 0
+    let at = t.parent[n]
+    while at != NONE {
+        d += 1
+        at = t.parent[at.to_u64()]
+    }
+    d
+}
+
+/// The length of the longest path from the root.
+pub fn Tree.max_depth(t: Tree) -> u64 {
+    let depth = Vec.filled<u64>(t.nodes(), 0u64)
+    let best: u64 = 0
+    let stack: Vec<u64> = [0]
+    while stack.try_pop() is .Some(n) {
+        if depth[n] > best { best = depth[n] }
+        if t.is_leaf(n) { continue }
+        for c in [t.left[n].to_u64(), t.right[n].to_u64()] {
+            depth[c] = depth[n] + 1
+            stack.push(c)
+        }
+    }
+    best
+}
+
+pub fn Tree.has_categorical(t: Tree) -> bool {
+    for c in t.is_cat { if c { return true } }
+    false
+}
+
+/// The value of leaf `n` for output `k`.
+@inline
+pub fn Tree.leaf_value(t: Tree, n: u64, k: u64) -> f32 {
+    if t.targets == 1 { t.cond[n] } else { t.leaf_values[n * t.targets + k] }
+}
+
+/// Splits leaf `n` and returns its left child; the right child follows it.
+pub fn Tree.split(mut t: Tree, n: u64, s: Split) -> u64 {
+    let l = t.nodes()
+    t.add_node(n.to_i32())
+    t.add_node(n.to_i32())
+    t.left[n] = l.to_i32()
+    t.right[n] = l.to_i32() + 1
+    t.feature[n] = s.feature
+    t.cond[n] = s.cond
+    t.default_left[n] = s.default_left
+    t.gain[n] = s.gain
+    if s.is_cat {
+        t.is_cat[n] = true
+        t.cat_begin[n] = t.cat_words.len().to_u32()
+        t.cat_size[n] = s.categories.len().to_u32()
+        t.cat_words.append_copy(s.categories)
+    }
+    l
+}
+
+/// Whether category value `v` is in the bit set.
+@inline
+pub fn in_set(words: [u32], v: f32) -> bool {
+    if !(v >= 0.0f32 && v < orge.bins.MAX_CATEGORY) { return false }
+    let c = v.to_u32()
+    let w = (c >> 5).to_u64()
+    w < words.len() && ((words[w] >> (31 - (c & 31))) & 1) == 1
+}
+
+/// Adds category `c` to a bit set, most significant bit first as in XGBoost's files.
+pub fn set_category(mut words: Vec<u32>, c: u32) {
+    let w = (c >> 5).to_u64()
+    while words.len() <= w { words.push(0) }
+    words[w] = words[w] | (1u32 << (31 - (c & 31)))
+}
+
+pub fn Tree.categories(t: Tree, n: u64) -> [u32] {
+    let b = t.cat_begin[n].to_u64()
+    t.cat_words[b..b + t.cat_size[n].to_u64()]
+}
+
+/// The child of split node `n` for a value; NaN means missing.
+@inline
+pub fn Tree.next(t: Tree, n: u64, v: f32) -> u64 {
+    let go_left = if v.is_nan() { t.default_left[n] } else if t.is_cat[n] { !in_set(t.categories(n), v) } else { v < t.cond[n] }
+    if go_left { t.left[n].to_u64() } else { t.right[n].to_u64() }
+}
+
+/// The leaf a full row of feature values ends in.
+pub fn Tree.find_leaf(t: Tree, row: [f32]) -> u64 {
+    let n: u64 = 0
+    while !t.is_leaf(n) { n = t.next(n, row[t.feature[n].to_u64()]) }
+    n
+}
+
+/// Turns split node `n`, whose children are leaves, back into a leaf. The children stay in the arrays, marked [[DELETED]].
+pub fn Tree.collapse(mut t: Tree, n: u64, value: f32) {
+    // The feature and default direction of `n` stay, as in XGBoost's files.
+    for c in [t.left[n].to_u64(), t.right[n].to_u64()] {
+        t.feature[c] = DELETED
+        t.default_left[c] = true
+    }
+    t.left[n] = NONE
+    t.right[n] = NONE
+    t.cond[n] = value
+}

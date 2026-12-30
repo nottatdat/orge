@@ -1,0 +1,7 @@
+max_depth=3
+seed=1
+nthread=1
+interaction_constraints=[[0,1],[2,3,4]]
+label=real
+=0.7580094689914029
+json

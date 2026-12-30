@@ -1,0 +1,9 @@
+max_depth=3
+seed=1
+nthread=1
+objective=binary:logistic
+max_cat_to_onehot=20
+label=bin
+feature_types=q,q,q,q,c
+=0.4426514945924282
+json

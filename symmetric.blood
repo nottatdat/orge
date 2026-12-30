@@ -1,0 +1,1186 @@
+/// Training of symmetric (oblivious) trees with target statistics, after CatBoost's CPU trainer (see NOTICE).
+///
+/// All nodes of a level share one split. The rows are put in several random orders; every order has its own target
+/// statistics and its own predictions. Each round picks one order to choose the splits, and the leaf values of the model
+/// come from another one.
+namespace orge.symmetric
+
+/// A small generator (SplitMix64). Its numbers differ from CatBoost's, so sampled models do too.
+@derive(Copy)
+pub struct Rng { state: u64 }
+
+@overflow(wrap)
+pub fn Rng.next(mut r: Rng) -> u64 {
+    r.state += 0x9e37_79b9_7f4a_7c15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+/// The generator after `n` more numbers.
+@overflow(wrap)
+pub fn Rng.skip(r: Rng, n: u64) -> Rng { Rng { state: r.state + n * 0x9e37_79b9_7f4a_7c15 } }
+
+/// A number from 0 to 1, without 1.
+pub fn Rng.unit(mut r: Rng) -> f64 { (r.next() >> 11).to_f64() / 9007199254740992.0 }
+
+/// A number from the standard normal distribution.
+pub fn Rng.normal(mut r: Rng) -> f64 {
+    let u = 1.0 - r.unit()
+    std.f64.sqrt(-2.0 * std.f64.ln(u)) * std.f64.cos(2.0 * std.f64.PI * r.unit())
+}
+
+fn Rng.below(mut r: Rng, n: u64) -> u64 { r.next() % n }
+
+fn Rng.shuffle(mut r: Rng, mut xs: Vec<u32>) {
+    let i = xs.len()
+    while i > 1 {
+        let j = r.below(i)
+        i -= 1
+        xs.swap(i, j)
+    }
+}
+
+// A numeric feature. A row's bin is the number of `cuts` at or below its value.
+priv struct Numeric { feature: u32, cuts: Vec<f32>, default_left: bool, bins: Vec<u8> }
+
+// A categorical feature with few categories. A row's bin is the position of its category in `values`.
+priv struct Few { feature: u32, values: Vec<u32>, bins: Vec<u8> }
+
+// A categorical feature with many categories.
+priv struct Many { feature: u32, bits: Vec<u32>, ids: orge.ctr.Ids, plans: Vec<Plan> }
+
+// A statistic to compute for a projection; `target` counts the ways of cutting the target.
+@derive(Copy)
+priv struct Plan { ctr: orge.ctr.Ctr, target: u64 }
+
+const COUNTER: u64 = 0xffff_ffff
+
+// The target cut into buckets.
+priv struct Target { borders: Vec<f32>, buckets: Vec<u8> }
+
+priv struct Fold {
+    // Ordered boosting: the row at each position. Empty: rows are in their own order.
+    order: Vec<u32>
+    // The order that the target statistics follow; empty means the rows' own.
+    ctr_order: Vec<u32>
+    // Statistics of single features, by feature and plan.
+    simple: Vec<Vec<Vec<u8>>>
+    segments: Vec<orge.leaves.Segment>
+}
+
+@derive(Copy, Eq)
+priv enum Source { Numeric(u64), Few(u64), Simple(u64, u64), Combined(u64, u64) }
+
+// A combination that this tree tries or uses. Its statistics follow the order of the fold that chooses the splits.
+priv struct Combo { projection: orge.ctr.Projection, ids: orge.ctr.Ids, columns: Vec<Vec<u8>> }
+
+// A feature that can be split, with what is known about it.
+priv struct Slot {
+    source: Source
+    bins: u64
+    // How often its histogram was brought up to date in this tree; -1 when it is stale.
+    level: i64
+    hist: Vec<f64>
+    best: f64
+    at: u64
+}
+
+@derive(Copy)
+priv struct Choice { source: Source, at: u64, gain: f64 }
+
+pub struct State {
+    priv rows: u64
+    priv outputs: u64
+    priv numeric: Vec<Numeric>
+    priv few: Vec<Few>
+    priv many: Vec<Many>
+    priv targets: Vec<Target>
+    priv combined: Vec<Plan>
+    priv folds: Vec<Fold>
+    // The number of folds that choose splits; the last fold gives the leaf values.
+    priv learning: u64
+    priv slots: Vec<Slot>
+    priv estimator: orge.leaves.Estimator
+    priv rng: Rng
+    // Statistics that a tree uses already, which are not made less attractive again. As in CatBoost, the same splits in another
+    // order do not count.
+    priv used: orge.ctr.Index
+    // Tables of the model from this one on belong to this run.
+    priv own_tables: u64
+    // Mean size of the last tree's leaf values.
+    priv magnitude: Option<f64>
+    priv round: u64
+    priv eta: f64
+    priv complexity: u64
+    priv bootstrap: orge.param.Bootstrap
+    priv subsample: f64
+    // Rows of the evaluation data at the end of every column (counter_calc_method=Full).
+    priv extra: u64
+}
+
+/// CatBoost's learning rate for when none is given.
+pub fn default_rate(o: orge.obj.Objective, p: orge.param.Params, rows: u64, evaluated: bool, averaged: bool) -> f64 {
+    if p.symmetric_lambda is .Some(_) || p.leaf_estimation_iterations > 0 || !p.leaf_estimation_newton { return 0.03 }
+    let c: [f64; 4] = if o.is_logistic() {
+        if evaluated { if averaged { [0.246, -5.127, -0.451, 0.978] } else { [0.247, -5.158, -0.435, 0.934] } }
+        else if averaged { [0.408, -7.299, -0.928, 2.701] } else { [0.427, -7.525, -0.917, 2.63] }
+    } else if o.is_multiclass() {
+        if averaged { return 0.03 }
+        if evaluated { [0.02, -2.364, -0.382, 0.924] } else { [0.051, -2.889, -0.845, 2.928] }
+    } else if o.constant_hessian() {
+        if evaluated { if averaged { [0.157, -4.062, -0.61, 1.557] } else { [0.189, -4.383, -0.623, 1.439] } }
+        else if averaged { [0.158, -4.287, -0.813, 2.571] } else { [0.178, -4.473, -0.76, 2.133] }
+    } else { return 0.03 }
+    let planned = std.f64.ln(p.planned_rounds.to_f64()) - std.f64.ln(1000.0)
+    let rate = std.f64.exp(c[0] * std.f64.ln(rows.to_f64()) + c[1] + c[2] * planned)
+    if rate > 0.5 { rate = 0.5 }
+    (rate * 1000000.0 + 0.5).floor() / 1000000.0
+}
+
+/// Whether the model starts from an estimate when the user does not say: not for classes, as in CatBoost.
+pub fn estimates_base(o: orge.obj.Objective, p: orge.param.Params) -> bool {
+    p.boost_from_average ?? (p.base_score.len() == 0 && !o.is_logistic() && !o.is_multiclass())
+}
+
+/// Refuses parameters that symmetric trees do not have.
+pub fn check(p: orge.param.Params, o: orge.obj.Objective, d: orge.data.Dataset) fails { orge.Error } {
+    if p.booster != .GbTree { fail orge.error("grow_policy=symmetric does not support booster=dart") }
+    if p.update_trees || p.updaters.len() > 0 || p.tree_method == .Exact || p.tree_method == .Approx { fail orge.error("grow_policy=symmetric does not support tree_method, updater or process_type settings other than hist") }
+    if p.num_parallel_tree > 1 { fail orge.error("grow_policy=symmetric does not support num_parallel_tree") }
+    if p.alpha != 0.0f32 || p.gamma != 0.0f32 || p.max_delta_step != 0.0f32 { fail orge.error("grow_policy=symmetric does not support alpha, gamma or max_delta_step") }
+    if p.max_leaves > 0 { fail orge.error("grow_policy=symmetric does not support max_leaves; use max_depth") }
+    for c in p.monotone_constraints { if c != 0 { fail orge.error("grow_policy=symmetric does not support monotone_constraints") } }
+    if p.interaction_constraints.len() > 0 { fail orge.error("grow_policy=symmetric does not support interaction_constraints") }
+    if p.colsample_bytree < 1.0f32 || p.colsample_bynode < 1.0f32 { fail orge.error("grow_policy=symmetric does not support colsample_bytree or colsample_bynode; use rsm") }
+    if p.max_depth == 0 || p.max_depth > 16 { fail orge.error("the depth of symmetric trees must be from 1 to 16") }
+    if (p.symmetric_max_bin ?? 254) > 254 { fail orge.error("symmetric trees need max_bin of at most 254") }
+    if p.max_ctr_complexity is .Some(c) { if c == 0 { fail orge.error("max_ctr_complexity must be at least 1 for symmetric trees") } }
+    if p.ordered_boosting && (o.is_rank() || o.kind == .Aft || o.kind == .Cox || d.meta.group_ptr.len() > 0) { fail orge.error("boosting_type=Ordered does not work with ranking or survival objectives") }
+    if d.x.is_hollow() { fail orge.error("grow_policy=symmetric needs the data itself, not quantized batches") }
+}
+
+/// A row's category code, checked.
+pub fn code(v: f32, feature: u64) -> u32 fails { orge.Error } {
+    if !v.is_nan() && !(v >= 0.0f32 && v < orge.bins.MAX_CATEGORY && v.floor() == v) { fail orge.error("feature $feature has the invalid category code $v") }
+    orge.ctr.bits_of(v)
+}
+
+/// The values of one feature, for the rows of `d` and then of all `also`.
+pub fn column(d: orge.data.Matrix, also: Vec<orge.data.Matrix>, f: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(d.rows())
+    push_column(d, f, mut out)
+    for x in also { push_column(x, f, mut out) }
+    out
+}
+
+priv fn push_column(d: orge.data.Matrix, f: u64, mut out: Vec<f32>) { for r in 0..d.rows() { out.push(d.at(r, f)) } }
+
+priv fn next_up(x: f32) -> f32 {
+    if x == 0.0f32 { return std.f32.from_bits(1) }
+    if x > 0.0f32 { std.f32.from_bits(x.to_bits() + 1) } else { std.f32.from_bits(x.to_bits() - 1) }
+}
+
+/// The statistics to compute for the target cuts in `targets`, which grows when a description needs another cut.
+fn plans_of(specs: Vec<orge.ctr.Spec>, p: orge.param.Params, o: orge.obj.Objective, labels: [f32], mut targets: Vec<Target>) -> Vec<Plan> fails { orge.Error } {
+    let out: Vec<Plan> = []
+    for s in specs {
+        let target = COUNTER
+        let classes: u64 = 0
+        if s.kind != .Counter {
+            let count = s.target_borders ?? (p.ctr_target_border_count ?? (if o.is_multiclass() && o.num_class > 1 { o.num_class - 1 } else { 1u64 }))
+            if count > 254 { fail orge.error("target statistics support at most 255 classes") }
+            let borders: Vec<f32> = if o.is_multiclass() { [i.to_f32() + 0.5f32 for i in 0..count] } else { orge.borders.select(std.slice.to_vec(labels), count, s.target_method) }
+            if borders.len() == 0 { borders = [labels[0]] }
+            target = targets.len()
+            for i in 0..targets.len() { if targets[i].borders == borders { target = i } }
+            classes = borders.len() + 1
+            if target == targets.len() {
+                let buckets: Vec<u8> = [std.slice.partition_point(borders, { b => y > b }).to_u8() for y in labels]
+                targets.push(Target { borders, buckets })
+            }
+        }
+        for t in 0..s.kind.variants(if classes == 0 { 2 } else { classes }) {
+            for prior in s.priors {
+                out.push(Plan { ctr: orge.ctr.Ctr { table: 0, kind: s.kind, target: t.to_u32(), prior, borders: s.borders.to_u32() }, target })
+            }
+        }
+    }
+    out
+}
+
+/// The statistics for the plans, in their order.
+fn compute(ids: orge.ctr.Ids, plans: Vec<Plan>, targets: Vec<Target>, rows: u64, order: Vec<u32>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = [[] for _p in plans]
+    let done = Vec.filled<bool>(plans.len(), false)
+    for i in 0..plans.len() {
+        if done[i] { continue }
+        let which: Vec<u64> = [j for j in i..plans.len() if plans[j].target == plans[i].target]
+        let ctrs: Vec<orge.ctr.Ctr> = [plans[j].ctr for j in which]
+        let made = if plans[i].target == COUNTER { ids.online(ctrs, [], 0, order, rows) } else {
+            let t = targets[plans[i].target]
+            ids.online(ctrs, t.buckets, t.borders.len() + 1, order, rows)
+        }
+        for j in 0..which.len() {
+            done[which[j]] = true
+            out[which[j]] = std.mem.take(mut made[j])
+        }
+    }
+    out
+}
+
+fn random_order(mut rng: Rng, p: orge.param.Params, rows: u64, groups: Vec<u32>) -> Vec<u32> {
+    let starts: Vec<u32> = groups.clone()
+    if groups.len() < 2 {
+        let size = if p.fold_permutation_block > 0 { p.fold_permutation_block } else if rows / 1000 + 1 < 256 { rows / 1000 + 1 } else { 256 }
+        starts = []
+        let at: u64 = 0
+        while at < rows {
+            starts.push(at.to_u32())
+            at += size
+        }
+        starts.push(rows.to_u32())
+    }
+    let blocks: Vec<u32> = [i.to_u32() for i in 0..starts.len() - 1]
+    rng.shuffle(mut blocks)
+    let out: Vec<u32> = Vec.with_capacity(rows)
+    for b in blocks { for r in starts[b.to_u64()]..starts[b.to_u64() + 1] { out.push(r) } }
+    out
+}
+
+priv fn reorder(xs: Vec<f32>, width: u64, order: Vec<u32>, count: u64) -> Vec<f32> {
+    if xs.len() == 0 { return [] }
+    let out: Vec<f32> = Vec.with_capacity(count * width)
+    for i in 0..count { for j in 0..width { out.push(xs[order[i].to_u64() * width + j]) } }
+    out
+}
+
+// Sorts out the categorical features: those with few categories, those that become statistics, and the statistics of
+// combinations.
+priv fn categorical(p: orge.param.Params, o: orge.obj.Objective, d: orge.data.Dataset, also: Vec<orge.data.Matrix>, statistics: bool, mut targets: Vec<Target>) -> (Vec<Few>, Vec<Many>, Vec<Plan>) fails { orge.Error } {
+    let rows = d.x.rows()
+    let extra: u64 = 0
+    for x in also { extra += x.rows() }
+    let labels: [f32] = d.meta.labels[..]
+    let simple = if p.simple_ctr.len() > 0 { p.simple_ctr.clone() } else { orge.ctr.default_specs() }
+    let combined = if p.combinations_ctr.len() > 0 { p.combinations_ctr.clone() } else { orge.ctr.default_specs() }
+    let (few, many): (Vec<Few>, Vec<Many>) = ([], [])
+    for x in p.per_feature_ctr { if !d.meta.is_cat(x.0.to_u64()) { fail orge.error("per_feature_ctr names feature ${x.0}, which is not categorical") } }
+    let shared = if statistics { plans_of(simple, p, o, labels, mut targets)? } else { [] }
+    let combos = if statistics { plans_of(combined, p, o, labels, mut targets)? } else { [] }
+    for f in 0..d.x.cols() {
+        if !d.meta.is_cat(f) { continue }
+        let bits: Vec<u32> = Vec.with_capacity(rows + extra)
+        for v in column(d.x, also, f) { bits.push(code(v, f)?) }
+        let ids = ids_of(bits, rows, p, true)
+        // Keys of single features number their categories; the learned ones come first.
+        let seen: u64 = 0
+        for r in 0..rows { if ids.of_row[r].to_u64() >= seen { seen = ids.of_row[r].to_u64() + 1 } }
+        if seen < 2 { continue }
+        if seen <= p.one_hot_max_size {
+            let values = Vec.filled<u32>(seen, 0u32)
+            for r in 0..rows { values[ids.of_row[r].to_u64()] = bits[r] }
+            few.push(Few { feature: f.to_u32(), values, bins: [if i < seen { i.to_u8() } else { 255u8 } for i in ids.of_row] })
+        } else if statistics {
+            let plans = shared.clone()
+            for x in p.per_feature_ctr { if x.0 == f { plans = plans_of(x.1, p, o, labels, mut targets)? } }
+            many.push(Many { feature: f.to_u32(), bits, ids, plans })
+        }
+    }
+    (few, many, combos)
+}
+
+/// Columns of statistics that do not depend on a tree: of every categorical feature with many categories and of every
+/// combination of up to `complexity` of them. They are added to `e` as features. Also gives the features they replace.
+pub fn fixed_columns(p: orge.param.Params, o: orge.obj.Objective, d: orge.data.Dataset, also: Vec<orge.data.Matrix>, complexity: u64, most: u64, mut e: orge.ctr.Encoder) -> (Vec<Vec<u8>>, Vec<u32>) needs { std.tasks.Tasks } fails { orge.Error } {
+    let rows = d.x.rows()
+    let targets: Vec<Target> = []
+    let (_few, many, combined) = categorical(p, o, d, also, true, mut targets)?
+    let rng = Rng { state: p.seed }
+    let order: Vec<u32> = if p.has_time { [] } else { random_order(mut rng, p, rows, d.meta.group_ptr) }
+    let own = e.tables.len()
+    // Statistics from an earlier run keep their places but get no values.
+    let columns: Vec<Vec<u8>> = [[] for _c in e.ctrs]
+    // Sets of positions in `many`, in increasing order.
+    let sets: Vec<Vec<u64>> = [[i] for i in 0..many.len()]
+    let from: u64 = 0
+    let count: u64 = 0
+    for m in many { count += m.plans.len() }
+    for _size in 1..complexity {
+        let end = sets.len()
+        for i in from..end { for j in sets[i][sets[i].len() - 1] + 1..many.len() {
+            let bigger = sets[i].clone()
+            bigger.push(j)
+            sets.push(bigger)
+            count += combined.len()
+            if count > most { fail orge.error("max_ctr_complexity=$complexity makes more than $most columns; use a smaller one, or grow_policy=symmetric, which builds combinations as it needs them") }
+        } }
+        from = end
+    }
+    let made: Vec<Combo> = std.tasks.par_map_dynamic(sets, 1, { x =>
+        let q = orge.ctr.Projection {}
+        let hashes = Vec.filled<u64>(many[0].bits.len(), 0u64)
+        for i in x {
+            let _ = q.add_cat(many[i].feature)
+            orge.ctr.add_codes(mut hashes, many[i].bits)
+        }
+        let ids = orge.ctr.Ids.new(hashes, rows, if x.len() == 1 && p.store_all_simple_ctr { 0xffff_ffff } else { p.ctr_leaf_count_limit })
+        let own_columns = compute(ids, if x.len() == 1 { many[x[0]].plans } else { combined }, targets, rows, order)
+        Combo { projection: q, ids, columns: own_columns }
+    })
+    for i in 0..made.len() {
+        let plans = if sets[i].len() == 1 { many[sets[i][0]].plans.clone() } else { combined.clone() }
+        for j in 0..plans.len() {
+            let at = enter(targets, own, made[i].projection, made[i].ids, plans[j], mut e)?
+            // Two equal descriptions share a place.
+            if at - e.base == columns.len() { columns.push(made[i].columns[j].clone()) }
+        }
+    }
+    (columns, [m.feature for m in many])
+}
+
+// Adds the statistic of a plan to the model and gives its feature number.
+priv fn enter(targets: Vec<Target>, own: u64, q: orge.ctr.Projection, ids: orge.ctr.Ids, plan: Plan, mut e: orge.ctr.Encoder) -> u64 fails { orge.Error } {
+    if plan.target == COUNTER { return e.add(own, q, ids, plan.ctr, [], 0, [])? }
+    let t = targets[plan.target]
+    e.add(own, q, ids, plan.ctr, t.buckets, t.borders.len() + 1, t.borders)?
+}
+
+/// Prepares training. `margins` are the predictions to start from; `also` is evaluation data that Counter statistics count.
+pub fn State.new(p: orge.param.Params, o: orge.obj.Objective, d: orge.data.Dataset, margins: Vec<f32>, also: Vec<orge.data.Matrix>, tables: u64, eta: f64) -> State needs { std.tasks.Tasks } fails { orge.Error } {
+    let rows = d.x.rows()
+    let k = o.outputs(d.meta.label_cols)
+    let rng = Rng { state: p.seed }
+    let targets: Vec<Target> = []
+    let statistics = p.uses_ctr() && d.meta.label_cols == 1 && d.meta.labels.len() == rows
+    let numeric: Vec<Numeric> = []
+    let extra: u64 = 0
+    for x in also { extra += x.rows() }
+    let features: Vec<u64> = [f for f in 0..d.x.cols() if !d.meta.is_cat(f)]
+    let made: Vec<(Numeric, bool)> = std.tasks.par_map_dynamic(features, 1, { f => numeric_of(d.x, also, f, p) })
+    for x in move made {
+        if x.1 { fail orge.error("feature ${x.0.feature} has missing values, which nan_mode=Forbidden does not allow") }
+        // A constant or empty column has no cuts.
+        if x.0.cuts.len() > 0 { numeric.push(x.0.clone()) }
+    }
+    let (few, many, combos) = categorical(p, o, d, also, statistics, mut targets)?
+    let random = !p.has_time && (many.len() > 0 || p.ordered_boosting)
+    let learning: u64 = if random && p.permutation_count > 2 { p.permutation_count - 1 } else { 1 }
+    let start: Vec<f64> = [m.to_f64() for m in margins]
+    let folds: Vec<Fold> = []
+    // Without random orders and ordered boosting, one fold can serve both purposes.
+    let shared_fold = !random && !p.ordered_boosting
+    for i in 0..if shared_fold { 1 } else { learning + 1 } {
+        let last = i == learning
+        let order: Vec<u32> = if p.has_time || !random || (last && many.len() == 0) { [] } else { random_order(mut rng, p, rows, d.meta.group_ptr) }
+        let segments: Vec<orge.leaves.Segment> = []
+        let by_rank: Vec<u32> = []
+        if p.ordered_boosting && !last {
+            by_rank = if order.len() > 0 { order.clone() } else { [r.to_u32() for r in 0..rows] }
+            let body = if rows > 500 { if rows / 50 < 100 { rows / 50 } else { 100 } } else { 1u64 }
+            while segments.len() == 0 || body < rows {
+                let tail = std.f64.ceil(body.to_f64() * p.fold_len_multiplier).to_u64()
+                if tail > rows { tail = rows }
+                let c = d.meta.label_cols
+                let meta = orge.data.Meta { labels: reorder(d.meta.labels, c, by_rank, tail), label_cols: c, weights: reorder(d.meta.weights, 1, by_rank, tail) }
+                let whole = orge.leaves.Rows.new(o, meta, tail)
+                // Leaf values come from the body, gradients are needed for the tail too.
+                whole.rows = body
+                whole.total = orge.leaves.total_of(whole.weights, body)
+                let m: Vec<f64> = Vec.with_capacity(tail * k)
+                for r in 0..tail { for j in 0..k { m.push(start[by_rank[r].to_u64() * k + j]) } }
+                segments.push(orge.leaves.Segment { rows: whole, tail, margins: m })
+                body = tail
+            }
+        } else { segments.push(orge.leaves.Segment { rows: orge.leaves.Rows.new(o, d.meta.clone(), rows), tail: rows, margins: start.clone() }) }
+        folds.push(Fold { order: by_rank, ctr_order: order, simple: [], segments })
+    }
+    for i in 0..folds.len() {
+        let order = folds[i].ctr_order.clone()
+        folds[i].simple = std.tasks.par_map_dynamic(many, 1, { m => compute(m.ids, m.plans, targets, rows, order) })
+    }
+    let slots: Vec<Slot> = []
+    for i in 0..numeric.len() { slots.push(slot(.Numeric(i), numeric[i].cuts.len() + 1)) }
+    for i in 0..few.len() { slots.push(slot(.Few(i), few[i].values.len())) }
+    for i in 0..many.len() { for j in 0..many[i].plans.len() { slots.push(slot(.Simple(i, j), many[i].plans[j].ctr.borders.to_u64() + 1)) } }
+    let plain: orge.param.Bootstrap = if o.is_multiclass() || k > 1 { .Bayesian } else { .Mvs }
+    let bootstrap = p.bootstrap ?? plain
+    if bootstrap == .Bayesian && p.symmetric_subsample is .Some(s) { if s < 1.0f32 { fail orge.error("bootstrap_type=Bayesian does not use subsample") } }
+    let fraction = p.symmetric_subsample ?? (if bootstrap == .Mvs && rows >= 100 { 0.8f32 } else if bootstrap == .Bernoulli { 0.66f32 } else { 1.0f32 })
+    if !(fraction > 0.0f32) { fail orge.error("subsample must be above 0") }
+    State {
+        rows, outputs: k, numeric, few, many, targets, combined: combos, folds, learning, slots,
+        estimator: orge.leaves.Estimator.new(o, p, d.meta.label_cols, p.planned_rounds < 200 && d.x.cols() < 20)?, rng, used: orge.ctr.Index.new(), own_tables: tables,
+        magnitude: .None, round: 0, eta, complexity: p.max_ctr_complexity ?? (if p.planned_rounds < 200 { 1u64 } else { 4u64 }), bootstrap, subsample: fraction.to_f64(), extra,
+    }
+}
+
+priv fn slot(source: Source, bins: u64) -> Slot { Slot { source, bins, level: -1, hist: [], best: 0.0, at: 0 } }
+
+// The feature's bins, and whether it has missing values that are not allowed.
+priv fn numeric_of(x: orge.data.Matrix, also: Vec<orge.data.Matrix>, f: u64, p: orge.param.Params) -> (Numeric, bool) {
+    let values = column(x, also, f)
+    let known: Vec<f32> = [values[r] for r in 0..x.rows() if !values[r].is_nan()]
+    let missing = known.len() < x.rows()
+    let cuts: Vec<f32> = [next_up(b) for b in orge.borders.select(move known, p.symmetric_max_bin ?? 254, p.feature_border_type)]
+    if missing && p.nan_mode == .Min { cuts.insert(0, -std.f32.MAX) catch { _ => {} } }
+    if missing && p.nan_mode == .Max { cuts.push(std.f32.MAX) }
+    let bins: Vec<u8> = Vec.with_capacity(values.len())
+    for v in values { bins.push(if v.is_nan() { if p.nan_mode == .Max { cuts.len().to_u8() } else { 0u8 } } else { std.slice.partition_point(cuts, { c => c <= v }).to_u8() }) }
+    (Numeric { feature: f.to_u32(), cuts, default_left: p.nan_mode != .Max, bins }, missing && p.nan_mode == .Forbidden)
+}
+
+priv fn ids_of(bits: Vec<u32>, rows: u64, p: orge.param.Params, single: bool) -> orge.ctr.Ids {
+    let hashes = Vec.filled<u64>(bits.len(), 0u64)
+    orge.ctr.add_codes(mut hashes, bits)
+    orge.ctr.Ids.new(hashes, rows, if single && p.store_all_simple_ctr { 0xffff_ffff } else { p.ctr_leaf_count_limit })
+}
+
+// The row's bins of a source, for the fold that chooses the splits.
+priv fn State.bins_of(s: State, simple: Vec<Vec<Vec<u8>>>, combos: Vec<Combo>, from: Source) -> [u8] {
+    match from {
+        .Numeric(i) => s.numeric[i].bins[..]
+        .Few(i) => s.few[i].bins[..]
+        .Simple(i, j) => simple[i][j][..]
+        .Combined(i, j) => combos[i].columns[j][..]
+    }
+}
+
+// ---- Histograms ----
+
+// Some rows gathered for histograms: positions, leaves, and `stride` numbers per row to add up.
+priv struct Gathered { rows: Vec<u32>, leaf: Vec<u16>, data: Vec<f64>, stride: u64 }
+
+// Adds the gathered rows to `hist`, which has `bins` cells of `stride` numbers per leaf.
+@overflow(wrap)
+priv fn accumulate(column: [u8], g: Gathered, bins: u64, mut hist: [f64]) {
+    let n = g.leaf.len()
+    let s = g.stride
+    if s == 2 {
+        for i in 0..n {
+            let at = (g.leaf[i].to_u64() * bins + column[g.rows[i].to_u64()].to_u64()) * 2
+            std.simd.f64x2.store_slice(std.simd.f64x2.add(std.simd.f64x2.load_slice(hist, at), std.simd.f64x2.load_slice(g.data, 2 * i)), mut hist, at)
+        }
+        return
+    }
+    for i in 0..n {
+        let r = g.rows[i].to_u64()
+        let at = (g.leaf[i].to_u64() * bins + column[r].to_u64()) * s
+        for j in 0..s { hist[at + j] += g.data[i * s + j] }
+    }
+}
+
+// ---- Scores ----
+
+// How well leaf values fit the gradients, for every way to split a feature.
+priv struct Scores { fit: Vec<f64>, size: Vec<f64>, l2_norm: bool }
+
+@inline
+priv fn Scores.add(mut s: Scores, at: u64, value: f64, first: f64, weight: f64) {
+    s.fit[at] += value * first
+    s.size[at] += value * value * weight
+}
+
+@inline
+priv fn ratio(first: f64, weight: f64, l2: f64) -> f64 { if weight > 0.0 { first / (weight + l2) } else { 0.0 } }
+
+// Adds what the leaves in `hist` say. The first `outputs` numbers of a cell are gradient sums, then comes the weight. For ordered
+// boosting the same follows for the body, which the leaf values come from.
+priv fn Scores.leaves(mut s: Scores, hist: [f64], bins: u64, k: u64, ordered: bool, one_hot: bool, l2: f64) {
+    let stride = if ordered { 2 * (k + 1) } else { k + 1 }
+    let value = if ordered { k + 1 } else { 0u64 }
+    for j in 0..k {
+        for leaf in 0..hist.len() / (bins * stride) {
+            let cells = hist[leaf * bins * stride..(leaf + 1) * bins * stride]
+            let (first, weight, vf, vw) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+            for b in 0..bins {
+                first += cells[b * stride + j]
+                weight += cells[b * stride + k]
+                vf += cells[b * stride + value + j]
+                vw += cells[b * stride + value + k]
+            }
+            let (lf, lw, lvf, lvw) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+            for b in 0..s.fit.len() {
+                let (f, w) = (cells[b * stride + j], cells[b * stride + k])
+                let (cf, cw) = (cells[b * stride + value + j], cells[b * stride + value + k])
+                if one_hot {
+                    s.add(b, ratio(cf, cw, l2), f, w)
+                    s.add(b, ratio(vf - cf, vw - cw, l2), first - f, weight - w)
+                } else {
+                    lf += f
+                    lw += w
+                    lvf += cf
+                    lvw += cw
+                    s.add(b, ratio(vf - lvf, vw - lvw, l2), first - lf, weight - lw)
+                    s.add(b, ratio(lvf, lvw, l2), lf, lw)
+                }
+            }
+        }
+    }
+}
+
+@inline
+priv fn Scores.get(s: Scores, at: u64) -> f64 { if s.l2_norm { s.fit[at] } else { s.fit[at] / std.f64.sqrt(s.size[at]) } }
+
+// ---- Sampling ----
+
+// The largest value `t` for which the sum of min(1, x / t) reaches `want`.
+priv fn threshold(move xs: Vec<f64>, want: f64) -> f64 {
+    let (sum, large) = (0.0f64, 0.0f64)
+    loop {
+        let t = xs[xs.len() / 2]
+        let (below, above): (Vec<f64>, Vec<f64>) = ([], [])
+        let (low, equal) = (0.0f64, 0.0f64)
+        for x in xs { if x < t {
+            below.push(x)
+            low += x
+        } else if x > t { above.push(x) } else { equal += 1.0 } }
+        let size = (sum + low) / t + large + above.len().to_f64() + equal
+        if size > want {
+            if above.len() == 0 { break (sum + low + equal * t) / (want - large) }
+            sum += low + equal * t
+            xs = above
+        } else {
+            large += above.len().to_f64() + equal
+            if below.len() == 0 { break sum / (want - large) }
+            xs = below
+        }
+        continue()
+    }
+}
+
+const SAMPLE_BLOCK: u64 = 8192
+
+// Draws a weight for every row; 0 leaves it out. Empty means that all rows count 1.
+priv fn State.sample(mut s: State, p: orge.param.Params, slopes: Vec<f64>) -> Vec<f64> needs { std.tasks.Tasks } {
+    let n = s.rows
+    match s.bootstrap {
+        .No => { return [] }
+        .Bayesian => {
+            if p.bagging_temperature == 0.0 { return [] }
+            return [std.f64.pow(-std.f64.ln(s.rng.unit() + 1.0e-100), p.bagging_temperature) for _i in 0..n]
+        }
+        .Bernoulli => {
+            if s.subsample >= 1.0 { return [] }
+            let out: Vec<f64> = [if s.rng.unit() < s.subsample { 1.0 } else { 0.0 } for _i in 0..n]
+            return out
+        }
+        .Mvs => {
+            if s.subsample >= 1.0 { return [] }
+            let k = s.outputs
+            let blocks: Vec<u64> = [b for b in 0..(n + SAMPLE_BLOCK - 1) / SAMPLE_BLOCK]
+            let squares: Vec<Vec<f64>> = std.tasks.par_map_dynamic(blocks, 1, { b =>
+                let to = if (b + 1) * SAMPLE_BLOCK < n { (b + 1) * SAMPLE_BLOCK } else { n }
+                let own: Vec<f64> = Vec.with_capacity(to - b * SAMPLE_BLOCK)
+                for i in b * SAMPLE_BLOCK..to {
+                    let q = 0.0
+                    for j in 0..k { q += slopes[i * k + j] * slopes[i * k + j] }
+                    own.push(q)
+                }
+                own
+            })
+            let mean = s.magnitude ?? {
+                let sum = 0.0
+                for b in squares { for q in b { sum += std.f64.sqrt(q) } }
+                sum / n.to_f64()
+            }
+            let lambda = p.mvs_reg ?? mean * mean
+            // Every row uses one random number, so each block knows where its numbers start.
+            let start = s.rng
+            let share = s.subsample
+            let parts: Vec<Vec<f64>> = std.tasks.par_map_dynamic(blocks, 1, { b =>
+                let rng = start.skip(b * SAMPLE_BLOCK)
+                let sizes: Vec<f64> = [std.f64.sqrt(q + lambda) for q in squares[b]]
+                let t = threshold(sizes.clone(), share * sizes.len().to_f64())
+                let own: Vec<f64> = Vec.with_capacity(sizes.len())
+                for x in sizes {
+                    let chance = if x > t { 1.0 } else { x / t }
+                    let u = rng.unit()
+                    own.push(if chance > 0.00000000000000022 && u < chance { 1.0 / chance } else { 0.0 })
+                }
+                own
+            })
+            s.rng = start.skip(n)
+            let out: Vec<f64> = Vec.with_capacity(n)
+            for x in parts { out.append_copy(x) }
+            return out
+        }
+    }
+}
+
+// ---- Search ----
+
+// The gradients of the rows before their weights are drawn, one segment after the other.
+priv fn root_mean_square(slopes: Vec<Vec<f64>>, f: Fold, k: u64) -> f64 {
+    let (sum, count) = (0.0f64, 0u64)
+    for i in 0..slopes.len() {
+        let from = if f.order.len() == 0 { 0 } else { f.segments[i].rows.rows }
+        for x in from * k..f.segments[i].tail * k { sum += slopes[i][x] * slopes[i][x] }
+        count += f.segments[i].tail - from
+    }
+    std.f64.sqrt(sum / count.to_f64())
+}
+
+/// The new tree and the statistics it needed, which are added to `e`.
+pub fn State.next(mut s: State, p: orge.param.Params, mut o: orge.obj.Objective, d: orge.data.Dataset, mut e: orge.ctr.Encoder, mut rng: orge.num.Mt19937) -> orge.tree.Tree needs { std.tasks.Tasks } fails { orge.Error } {
+    let k = s.outputs
+    let chosen = s.rng.below(s.learning)
+    let slopes: Vec<Vec<f64>> = [s.estimator.directions(mut o, g.rows, g.margins, g.tail, mut rng) for g in s.folds[chosen].segments]
+    let spread = 0.0
+    if p.random_strength > 0.0 {
+        let left = std.f64.exp(std.f64.ln(s.rows.to_f64()) - s.round.to_f64() * s.eta)
+        spread = p.random_strength * root_mean_square(slopes, s.folds[chosen], k) * (left / (1.0 + left))
+    }
+    let tails: Vec<f64> = if s.folds[chosen].order.len() == 0 { slopes[0].clone() } else { [] }
+    if tails.len() == 0 {
+        for i in 0..slopes.len() { for x in (if i == 0 { 0 } else { s.folds[chosen].segments[i].rows.rows * k })..s.folds[chosen].segments[i].tail * k { tails.push(slopes[i][x]) } }
+    }
+    let draw = s.sample(p, tails)
+    let combos: Vec<Combo> = []
+    let splits = s.search(p, d, chosen, slopes, draw, spread, mut combos)
+    let tree = s.finish(mut o, d, chosen, splits, mut combos, mut e, mut rng)?
+    s.round += 1
+    tree
+}
+
+// Sets a bit of the leaf numbers for the rows that go to the right.
+priv fn mark(from: Source, at: u64, column: [u8], order: Vec<u32>, bit: u64, mut leaf: Vec<u16>) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut leaf, 16384) { c, mut part =>
+        let one = from is .Few(_)
+        let to = 1u16 << bit.to_u16()
+        for i in 0..part.len() {
+            let x = c * 16384 + i
+            let b = column[if order.len() == 0 { x } else { order[x].to_u64() }].to_u64()
+            part[i] = part[i] | (if (one && b == at) || (!one && b > at) { to } else { 0u16 })
+        }
+    }
+}
+
+const GATHER_BLOCK: u64 = 8192
+
+// Numbers of all rows with a weight, or of those on one side of the last split. The parts follow each other, so that adding them up
+// in turn gives the same sums as one long list.
+priv fn gather(slopes: Vec<f64>, k: u64, weights: Vec<f32>, draw: Vec<f64>, leaf: Vec<u16>, side: Option<bool>, bit: u64) -> Vec<Gathered> needs { std.tasks.Tasks } {
+    let blocks: Vec<u64> = [b for b in 0..(leaf.len() + GATHER_BLOCK - 1) / GATHER_BLOCK]
+    std.tasks.par_map_dynamic(blocks, 1, { b =>
+        let to = if (b + 1) * GATHER_BLOCK < leaf.len() { (b + 1) * GATHER_BLOCK } else { leaf.len() }
+        gather_block(slopes, k, weights, draw, leaf, side, bit, b * GATHER_BLOCK, to)
+    })
+}
+
+@overflow(wrap)
+priv fn gather_block(slopes: [f64], k: u64, weights: [f32], draw: [f64], leaf: [u16], side: Option<bool>, bit: u64, from: u64, to: u64) -> Gathered {
+    let some = to - from
+    let g = Gathered { rows: Vec.with_capacity(some), leaf: Vec.with_capacity(some), data: Vec.with_capacity(some * (k + 1)), stride: k + 1 }
+    let mask: u16 = if bit == 0 { 0 } else { (1u16 << (bit - 1).to_u16()) }
+    let (all, right) = if side is .Some(x) { (false, x) } else { (true, false) }
+    for i in from..to {
+        let x = if draw.len() == 0 { 1.0 } else { draw[i] }
+        if x == 0.0 { continue }
+        if all { g.leaf.push(leaf[i]) } else {
+            if (leaf[i] & mask != 0) != right { continue }
+            g.leaf.push(leaf[i] & (mask - 1))
+        }
+        g.rows.push(i.to_u32())
+        for j in 0..k { g.data.push(slopes[i * k + j] * x) }
+        g.data.push(if weights.len() == 0 { x } else { weights[i].to_f64() * x })
+    }
+    g
+}
+
+// The same for ordered boosting: a tail row counts with its drawn weight, a body row without it.
+priv fn gather_segment(slopes: Vec<f64>, k: u64, g: orge.leaves.Segment, draw: Vec<f64>, order: Vec<u32>, leaf: Vec<u16>) -> Gathered {
+    let out = Gathered { rows: [], leaf: [], data: [], stride: 2 * (k + 1) }
+    for i in 0..g.tail {
+        let x = if draw.len() == 0 { 1.0 } else { draw[i] }
+        if x == 0.0 { continue }
+        let w = if g.rows.weights.len() == 0 { 1.0 } else { g.rows.weights[i].to_f64() }
+        out.rows.push(order[i])
+        out.leaf.push(leaf[i])
+        let body = i < g.rows.rows
+        for j in 0..k { out.data.push(if body { 0.0 } else { slopes[i * k + j] * x }) }
+        out.data.push(if body { 0.0 } else { w * x })
+        for j in 0..k { out.data.push(if body { slopes[i * k + j] } else { 0.0 }) }
+        out.data.push(if body { w } else { 0.0 })
+    }
+    out
+}
+
+// A task of the search: the slots of a combination that must be made first, or one slot of something that is there.
+priv struct Work { slots: Vec<Slot>, combo: Vec<Combo> }
+
+// Finds the splits of the next tree, from the top.
+priv fn State.search(mut s: State, p: orge.param.Params, d: orge.data.Dataset, chosen: u64, slopes: Vec<Vec<f64>>, draw: Vec<f64>, spread: f64, mut combos: Vec<Combo>) -> Vec<Choice> needs { std.tasks.Tasks } {
+    let k = s.outputs
+    let n = s.rows
+    let ordered = s.folds[chosen].order.len() > 0
+    let l2 = orge.leaves.lambda_of(p)
+    let leaf = Vec.filled<u16>(n, 0u16)
+    let splits: Vec<Choice> = []
+    let before: f64 = 0.0
+    let persistent = s.slots.len()
+    // The slots of every combination, with histograms from the last level it was tried on.
+    let kept: Vec<Vec<Slot>> = []
+    for i in 0..persistent { s.slots[i].level = -1 }
+    // Histograms are kept from level to level unless that takes too much memory.
+    let cells: u64 = 0
+    for x in s.slots { cells += x.bins }
+    let keep = !ordered && ((cells * (k + 1) * 8) << (p.max_depth - 1)) < 1073741824
+    for depth in 0..p.max_depth {
+        // Which features take part in this level.
+        let active = Vec.filled<bool>(persistent, true)
+        if p.colsample_bylevel < 1.0f32 {
+            for i in 0..persistent {
+                let first = if s.slots[i].source is .Simple(_, j) { j == 0 } else { true }
+                active[i] = if first { s.rng.unit() < p.colsample_bylevel.to_f64() } else { active[i - 1] }
+            }
+        }
+        let (tried, new) = s.extend(p, splits, combos)
+        let slots = std.mem.take(mut s.slots)
+        for i in 0..slots.len() { if !active[i] { slots[i].level = -1 } }
+        while kept.len() < combos.len() + new.len() { kept.push([slot(.Combined(kept.len(), j), s.combined[j].ctr.borders.to_u64() + 1) for j in 0..s.combined.len()]) }
+        for c in tried { for x in move std.mem.take(mut kept[c]) { slots.push(move x) } }
+        let sets: Vec<Vec<Gathered>> = []
+        let some: Vec<Gathered> = []
+        let side = false
+        let f = s.folds[chosen]
+        if ordered { for i in 0..slopes.len() { sets.push([gather_segment(slopes[i], k, f.segments[i], draw, f.order, leaf)]) } } else {
+            let fresh = depth == 0 || !keep
+            for i in 0..slots.len() { if (i >= persistent || active[i]) && slots[i].level != depth.to_i64() - 1 { fresh = true } }
+            sets.push(if fresh { gather(slopes[0], k, f.segments[0].rows.weights, draw, leaf, .None, depth) } else { [] })
+            if keep && depth > 0 {
+                let right: u64 = 0
+                for x in leaf { if (x >> (depth - 1).to_u16()) & 1 == 1 { right += 1 } }
+                side = 2 * right < n
+                some = gather(slopes[0], k, f.segments[0].rows.weights, draw, leaf, .Some(side), depth)
+            }
+        }
+        let scaled: Vec<f64> = [l2 * (g.rows.total / g.rows.rows.to_f64()) for g in f.segments]
+        let seed = s.rng.next()
+        // New combinations come first, because they are the longest tasks. Each is tried as soon as it is there.
+        let works: Vec<Work> = [Work { slots: [], combo: [] } for _q in new]
+        let own_from = slots.len() - new.len() * s.combined.len()
+        let place: u64 = 0
+        for x in move slots {
+            if place < own_from { works.push(Work { slots: [move x], combo: [] }) } else { works[(place - own_from) / s.combined.len()].slots.push(x) }
+            place += 1
+        }
+        let seen = new.len()
+        std.tasks.par_for_chunks_mut(mut works, 1) { i, mut one =>
+            if i < seen {
+                let ids = s.combine(p, new[i])
+                let columns = compute(ids, s.combined, s.targets, s.rows, f.ctr_order)
+                for j in 0..columns.len() { one[0].slots[j].evaluate(columns[j], sets, some, side, depth, keep, k, ordered, scaled, p.score_l2, spread, seed) }
+                one[0].combo.push(Combo { projection: new[i].clone(), ids, columns })
+            } else if i - seen >= persistent || active[i - seen] {
+                let column = s.bins_of(f.simple, combos, one[0].slots[0].source)
+                one[0].slots[0].evaluate(column, sets, some, side, depth, keep, k, ordered, scaled, p.score_l2, spread, seed)
+            }
+        }
+        // Back in the order of the search.
+        slots = []
+        let late: Vec<Slot> = []
+        for w in move works {
+            let made = w.combo.len() > 0
+            for x in move w.combo { combos.push(move x) }
+            for x in move w.slots { if made { late.push(move x) } else { slots.push(move x) } }
+        }
+        for x in move late { slots.push(move x) }
+        // Choose among the features.
+        let most: u64 = 1
+        for x in slots { if s.kinds(x.source) is .Some(_) { let u = s.keys(combos, x.source)
+            if u > most { most = u } } }
+        let best: Option<Choice> = .None
+        let (top, best_gain) = (0.0f64, -std.f64.INFINITY)
+        for i in 0..slots.len() {
+            let x = slots[i]
+            if x.bins < 2 || (i < persistent && !active[i]) { continue }
+            let score = x.best
+            if spread > 0.0 { score += spread * s.rng.normal() }
+            if s.kinds(x.source) is .Some(kind) {
+                if s.used.find(s.use_id(combos, x.source, kind)) == orge.ctr.ABSENT { score *= std.f64.pow(1.0 + s.keys(combos, x.source).to_f64() / most.to_f64(), -p.model_size_reg) }
+            }
+            let gain = (score - before) * s.feature_weight(d.meta.feature_weights, x.source)
+            if gain > best_gain {
+                best_gain = gain
+                top = score
+                best = .Some(Choice { source: x.source, at: x.at, gain })
+            }
+        }
+        for at in 0..tried.len() {
+            let c = tried[tried.len() - 1 - at]
+            let own: Vec<Slot> = []
+            for _j in 0..s.combined.len() { if slots.try_pop() is .Some(x) { own.push(x) } }
+            own.reverse()
+            kept[c] = own
+        }
+        s.slots = slots
+        let c = best ?? break
+        before = top
+        if s.kinds(c.source) is .Some(kind) { let _ = s.used.insert(s.use_id(combos, c.source, kind)) }
+        mark(c.source, c.at, s.bins_of(s.folds[chosen].simple, combos, c.source), s.folds[chosen].order, depth, mut leaf)
+        splits.push(c)
+        // A split that no pair of filled leaves needs is dropped, and the tree is done.
+        let filled = Vec.filled<bool>(1u64 << (depth + 1), false)
+        for x in leaf { filled[x.to_u64()] = true }
+        let useless: Option<u64> = .None
+        for b in 0..depth + 1 {
+            let needed = false
+            for x in 0..filled.len() { if (x >> b) & 1 == 0 && filled[x] && filled[x | (1u64 << b)] { needed = true } }
+            if !needed && useless is .None { useless = .Some(b) }
+        }
+        if useless is .Some(b) {
+            let _ = splits.remove(b) catch { _ => c }
+            break
+        }
+    }
+    splits
+}
+
+priv fn State.kinds(s: State, from: Source) -> Option<orge.ctr.Kind> {
+    match from {
+        .Simple(i, j) => .Some(s.many[i].plans[j].ctr.kind)
+        .Combined(_, j) => .Some(s.combined[j].ctr.kind)
+        _ => .None
+    }
+}
+
+// How many categories the statistic's table has.
+priv fn State.keys(s: State, combos: Vec<Combo>, from: Source) -> u64 {
+    match from {
+        .Simple(i, j) => s.many[i].ids.keys(s.many[i].plans[j].target == COUNTER)
+        .Combined(i, j) => combos[i].ids.keys(s.combined[j].target == COUNTER)
+        _ => 1
+    }
+}
+
+priv fn State.projection_of(s: State, combos: Vec<Combo>, from: Source) -> orge.ctr.Projection {
+    match from {
+        .Simple(i, _) => orge.ctr.Projection.of_cat(s.many[i].feature)
+        .Combined(i, _) => combos[i].projection.clone()
+        _ => orge.ctr.Projection {}
+    }
+}
+
+// What identifies a kind of statistic of a projection in `used`.
+priv fn State.use_id(s: State, combos: Vec<Combo>, from: Source, kind: orge.ctr.Kind) -> u64 {
+    let salt: u64 = match kind {
+        .Borders => 1
+        .Buckets => 2
+        .BinarizedTargetMeanValue => 3
+        .Counter => 4
+    }
+    match from {
+        .Simple(i, _) => orge.ctr.Projection.of_cat(s.many[i].feature).id(salt)
+        .Combined(i, _) => combos[i].projection.id(salt)
+        _ => 0
+    }
+}
+
+// The product of the weights of the features behind a split.
+priv fn State.feature_weight(s: State, weights: Vec<f32>, from: Source) -> f64 {
+    if weights.len() == 0 { return 1.0 }
+    match from {
+        .Numeric(i) => weights[s.numeric[i].feature.to_u64()].to_f64()
+        .Few(i) => weights[s.few[i].feature.to_u64()].to_f64()
+        .Simple(i, _) => weights[s.many[i].feature.to_u64()].to_f64()
+        .Combined(_, _) => 1.0
+    }
+}
+
+// Brings the histogram up to date and finds the best way to split the feature.
+priv fn Slot.evaluate(mut x: Slot, column: [u8], sets: Vec<Vec<Gathered>>, some: Vec<Gathered>, side: bool, depth: u64, keep: bool, k: u64, ordered: bool, l2: Vec<f64>, l2_norm: bool, spread: f64, seed: u64) {
+    let one_hot = x.source is .Few(_)
+    let splits = if one_hot { x.bins } else { x.bins - 1 }
+    let s = Scores { fit: Vec.filled<f64>(splits, 0.0), size: Vec.filled<f64>(splits, 1.0e-100), l2_norm }
+    let half = (x.bins * (k + 1)) << (if depth == 0 { 0 } else { depth - 1 })
+    if keep && depth > 0 && x.level == depth.to_i64() - 1 && some.len() > 0 {
+        x.hist.truncate(half)
+        x.hist.append_copy(Vec.filled<f64>(half, 0.0))
+        for part in some { accumulate(column, part, x.bins, mut x.hist[half..2 * half]) }
+        for i in 0..half {
+            let rest = x.hist[i] - x.hist[half + i]
+            if side { x.hist[i] = rest } else {
+                x.hist[i] = x.hist[half + i]
+                x.hist[half + i] = rest
+            }
+        }
+        x.level = depth.to_i64()
+        s.leaves(x.hist, x.bins, k, false, one_hot, l2[0])
+    } else {
+        for i in 0..sets.len() {
+            let hist = Vec.filled<f64>((x.bins * (if ordered { 2 * (k + 1) } else { k + 1 })) << depth, 0.0)
+            for part in sets[i] { accumulate(column, part, x.bins, mut hist) }
+            s.leaves(hist, x.bins, k, ordered, one_hot, l2[i])
+            if keep { x.hist = move hist }
+        }
+        x.level = if keep { depth.to_i64() } else { -1 }
+    }
+    let rng = Rng { state: seed ^ (hash_source(x.source)) }
+    let top = -std.f64.INFINITY
+    for b in 0..splits {
+        let score = s.get(b)
+        let shown = if spread > 0.0 { score + spread * rng.normal() } else { score }
+        if shown > top {
+            top = shown
+            x.best = score
+            x.at = b
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn hash_source(s: Source) -> u64 {
+    let (a, b, c) = match s {
+        .Numeric(i) => (1u64, i, 0u64)
+        .Few(i) => (2u64, i, 0u64)
+        .Simple(i, j) => (3u64, i, j)
+        .Combined(i, j) => (4u64, i, j)
+    }
+    ((a * 0x1_0000_0000 + b) * 0x1_0000 + c) * 0x9e37_79b9_7f4a_7c15
+}
+
+// The combinations that the splits so far make possible: the positions in `combos` of all to try now, and those that are not there yet.
+// The new ones are to be added to `combos` in their order.
+priv fn State.extend(mut s: State, p: orge.param.Params, splits: Vec<Choice>, combos: Vec<Combo>) -> (Vec<u64>, Vec<orge.ctr.Projection>) {
+    if splits.len() == 0 || s.many.len() == 0 || s.combined.len() == 0 { return ([], []) }
+    // What can be extended: all plain splits together, and every statistic in use.
+    let bases: Vec<orge.ctr.Projection> = []
+    let plain = orge.ctr.Projection {}
+    for c in splits {
+        match c.source {
+            .Numeric(i) => plain.add_split(orge.ctr.Side { feature: s.numeric[i].feature, cond: s.numeric[i].cuts[c.at], default_left: s.numeric[i].default_left })
+            .Few(i) => plain.add_value(orge.ctr.Value { feature: s.few[i].feature, bits: s.few[i].values[c.at] })
+            _ => {}
+        }
+    }
+    if !plain.is_empty() { bases.push(plain) }
+    for c in splits {
+        if s.kinds(c.source) is .None { continue }
+        let own = s.projection_of(combos, c.source)
+        let known = false
+        for b in bases { if b.identical(own) { known = true } }
+        if !known { bases.push(own) }
+    }
+    let wanted: Vec<orge.ctr.Projection> = []
+    for b in bases { for m in s.many {
+        if p.colsample_bylevel < 1.0f32 && s.rng.unit() >= p.colsample_bylevel.to_f64() { continue }
+        let q = b.clone()
+        if !q.add_cat(m.feature) || q.complexity() > s.complexity { continue }
+        let known = false
+        for w in wanted { if w.identical(q) { known = true } }
+        if !known { wanted.push(q) }
+    } }
+    let out: Vec<u64> = []
+    let new: Vec<orge.ctr.Projection> = []
+    for q in wanted {
+        let at: Option<u64> = .None
+        for i in 0..combos.len() { if combos[i].projection.identical(q) { at = .Some(i) } }
+        if at is .Some(i) { out.push(i) } else { new.push(q.clone()) }
+    }
+    for i in 0..new.len() { out.push(combos.len() + i) }
+    (out, new)
+}
+
+// What a combination asks of a row: its category of a feature in `many`, or whether its bin of another feature is in a range.
+priv enum Part { Category(u64), Above(u64, u8), Is(u64, u8) }
+
+priv fn State.parts(s: State, q: orge.ctr.Projection) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for f in q.cats { for i in 0..s.many.len() { if s.many[i].feature == f { out.push(.Category(i)) } } }
+    for x in q.splits { for i in 0..s.numeric.len() { if s.numeric[i].feature == x.feature {
+        out.push(.Above(i, (std.slice.partition_point(s.numeric[i].cuts, { c => c < x.cond }) + 1).to_u8()))
+    } } }
+    for x in q.values { for i in 0..s.few.len() { if s.few[i].feature == x.feature {
+        // 254 stands for a category that does not occur.
+        let at: u8 = 254
+        for b in 0..s.few[i].values.len() { if s.few[i].values[b] == x.bits { at = b.to_u8() } }
+        out.push(.Is(i, at))
+    } } }
+    out
+}
+
+// Numbers the rows' combinations.
+priv fn State.combine(s: State, p: orge.param.Params, q: orge.ctr.Projection) -> orge.ctr.Ids {
+    let parts = s.parts(q)
+    // The number of possible combinations. Tables larger than `most` would not stay in the cache.
+    let most: u64 = std.num.clamp(4 * s.rows, 65536, 4194304)
+    let size: u64 = 1
+    for x in parts { if size <= most { size *= if x is .Category(i) { s.many[i].ids.index.len() } else { 2 } } }
+    // A limit would merge categories, and their numbers with them.
+    if size <= most && p.ctr_leaf_count_limit >= s.rows { return s.combine_small(parts, size) }
+    let hashes = Vec.filled<u64>(s.rows + s.extra, 0u64)
+    for x in parts {
+        match x {
+            .Category(i) => orge.ctr.add_codes(mut hashes, s.many[i].bits)
+            .Above(i, from) => orge.ctr.add_flags(mut hashes, s.numeric[i].bins, from, 255)
+            .Is(i, at) => orge.ctr.add_flags(mut hashes, s.few[i].bins, at, at)
+        }
+    }
+    orge.ctr.Ids.new(hashes, s.rows, p.ctr_leaf_count_limit)
+}
+
+// [[State.combine]] without hashing the rows: every row gets the number that its categories and sides form together, as digits.
+@overflow(wrap)
+priv fn State.combine_small(s: State, parts: Vec<Part>, size: u64) -> orge.ctr.Ids {
+    let codes = Vec.filled<u32>(s.rows + s.extra, 0u32)
+    for x in parts {
+        match x {
+            .Category(i) => {
+                let (own, by) = (s.many[i].ids.of_row[..], s.many[i].ids.index.len().to_u32())
+                for r in 0..codes.len() { codes[r] = codes[r] * by + own[r] }
+            }
+            .Above(i, from) => {
+                let bins = s.numeric[i].bins[..]
+                for r in 0..codes.len() { codes[r] = codes[r] * 2 + if bins[r] >= from { 1u32 } else { 0u32 } }
+            }
+            .Is(i, at) => {
+                let bins = s.few[i].bins[..]
+                for r in 0..codes.len() { codes[r] = codes[r] * 2 + if bins[r] == at { 1u32 } else { 0u32 } }
+            }
+        }
+    }
+    orge.ctr.Ids.from_codes(codes, size, s.rows, { r =>
+        let h: u64 = 0
+        for x in parts {
+            h = orge.ctr.mix(h, match x {
+                .Category(i) => s.many[i].bits[r].to_u64()
+                .Above(i, from) => if s.numeric[i].bins[r] >= from { 1u64 } else { 0u64 }
+                .Is(i, at) => if s.few[i].bins[r] == at { 1u64 } else { 0u64 }
+            })
+        }
+        h
+    })
+}
+
+// ---- The finished tree ----
+
+// Computes the leaf values, updates every fold's predictions and builds the tree.
+priv fn State.finish(mut s: State, mut o: orge.obj.Objective, d: orge.data.Dataset, chosen: u64, splits: Vec<Choice>, mut combos: Vec<Combo>, mut e: orge.ctr.Encoder, mut rng: orge.num.Mt19937) -> orge.tree.Tree needs { std.tasks.Tasks } fails { orge.Error } {
+    let k = s.outputs
+    let leaves: u64 = 1u64 << splits.len()
+    let cover = Vec.filled<f64>(leaves, 0.0)
+    // The statistics of a combination depend on the fold's order, so the other folds need their own.
+    let missing: Vec<(u64, u64, u64)> = []
+    for f in 0..s.folds.len() { for i in 0..splits.len() { if splits[i].source is .Combined(x, _) && f != chosen { missing.push((f, i, x)) } } }
+    let made: Vec<Vec<Vec<u8>>> = std.tasks.par_map_dynamic(missing, 1, { m =>
+        let y = if splits[m.1].source is .Combined(_, j) { j } else { 0u64 }
+        compute(combos[m.2].ids, [s.combined[y]], s.targets, s.rows, s.folds[m.0].ctr_order)
+    })
+    // Every fold's leaves, and all segments in one list.
+    let leaf: Vec<Vec<u16>> = []
+    let segments: Vec<orge.leaves.Segment> = []
+    let leaf_of: Vec<u64> = []
+    for f in 0..s.folds.len() {
+        let own = Vec.filled<u16>(s.rows, 0u16)
+        for i in 0..splits.len() {
+            let column: [u8] = s.bins_of(s.folds[f].simple, combos, splits[i].source)
+            for m in 0..missing.len() { if missing[m].0 == f && missing[m].1 == i { column = made[m][0][..] } }
+            mark(splits[i].source, splits[i].at, column, s.folds[f].order, i, mut own)
+        }
+        leaf.push(own)
+        for g in move std.mem.take(mut s.folds[f].segments) {
+            segments.push(move g)
+            leaf_of.push(f)
+        }
+    }
+    let found = s.estimator.values(mut o, segments, leaf, leaf_of, leaves, mut rng)?
+    for x in 0..segments.len() {
+        for y in mut found[x] { y *= s.eta }
+        let rows = segments[x].rows.rows
+        let own = if segments[x].tail > rows { s.estimator.tail_values(segments[x].rows, segments[x].tail, segments[x].margins, leaf[leaf_of[x]], leaves) } else { [] }
+        let body = if own.len() > 0 { rows } else { segments[x].tail }
+        for y in 0..own.len() { segments[x].margins[body * k + y] += own[y] * s.eta }
+        let v = found[x]
+        let l = leaf[leaf_of[x]]
+        std.tasks.par_for_chunks_mut(mut segments[x].margins, 16384 * k) { c, mut part =>
+            for i in 0..part.len() / k { for j in 0..k { if c * 16384 + i < body { part[i * k + j] += v[l[c * 16384 + i].to_u64() * k + j] } } }
+        }
+    }
+    // The last fold has one segment, which gives the model its values.
+    let values = found[found.len() - 1].clone()
+    let end = segments.len() - 1
+    for i in 0..s.rows { cover[leaf[leaf.len() - 1][i].to_u64()] += if segments[end].rows.weights.len() == 0 { 1.0 } else { segments[end].rows.weights[i].to_f64() } }
+    let at: u64 = 0
+    for g in move segments {
+        s.folds[leaf_of[at]].segments.push(move g)
+        at += 1
+    }
+    let size = 0.0
+    for l in 0..leaves {
+        let q = 0.0
+        for j in 0..k { q += values[l * k + j] * values[l * k + j] }
+        size += std.f64.sqrt(q)
+    }
+    s.magnitude = .Some(size / leaves.to_f64())
+    let nodes: Vec<orge.tree.Split> = [s.node(c, combos, mut e)? for c in splits]
+    build(nodes, values, cover, k, e.width())
+}
+
+// The split as the model stores it.
+priv fn State.node(s: State, c: Choice, combos: Vec<Combo>, mut e: orge.ctr.Encoder) -> orge.tree.Split fails { orge.Error } {
+    let gain = c.gain.to_f32()
+    match c.source {
+        .Numeric(i) => orge.tree.Split { feature: s.numeric[i].feature, cond: s.numeric[i].cuts[c.at], default_left: s.numeric[i].default_left, is_cat: false, categories: [], gain }
+        .Few(i) => {
+            let v = std.f32.from_bits(s.few[i].values[c.at])
+            // Only missing values go right: every category is below this threshold.
+            if v.is_nan() { return orge.tree.Split { feature: s.few[i].feature, cond: std.f32.MAX, default_left: false, is_cat: false, categories: [], gain } }
+            let set: Vec<u32> = []
+            orge.tree.set_category(mut set, v.to_u32())
+            orge.tree.Split { feature: s.few[i].feature, cond: 0.0, default_left: true, is_cat: true, categories: set, gain }
+        }
+        .Simple(i, j) => s.statistic(orge.ctr.Projection.of_cat(s.many[i].feature), s.many[i].ids, s.many[i].plans[j], c.at, gain, mut e)?
+        .Combined(i, j) => s.statistic(combos[i].projection, combos[i].ids, s.combined[j], c.at, gain, mut e)?
+    }
+}
+
+priv fn State.statistic(s: State, q: orge.ctr.Projection, ids: orge.ctr.Ids, plan: Plan, at: u64, gain: f32, mut e: orge.ctr.Encoder) -> orge.tree.Split fails { orge.Error } {
+    let feature = enter(s.targets, s.own_tables, q, ids, plan, mut e)?
+    orge.tree.Split { feature: feature.to_u32(), cond: (at + 1).to_f32(), default_left: true, is_cat: false, categories: [], gain }
+}
+
+/// Makes an ordinary tree with the same split for all nodes of a level. The first split is at the root and decides bit 0 of a
+/// leaf's number.
+pub fn build(splits: Vec<orge.tree.Split>, values: Vec<f64>, cover: Vec<f64>, k: u64, features: u64) -> orge.tree.Tree {
+    let t = orge.tree.Tree.new(features, k)
+    // The node, its level, and the bits of its leaves so far.
+    let level: Vec<(u64, u64)> = [(0, 0)]
+    for d in 0..splits.len() {
+        let next: Vec<(u64, u64)> = []
+        let s = splits[d].clone()
+        // The gain belongs to the whole level.
+        s.gain = s.gain / (1u64 << d).to_f32()
+        for x in level {
+            let l = t.split(x.0, s)
+            next.push((l, x.1))
+            next.push((l + 1, x.1 | (1u64 << d)))
+        }
+        level = next
+    }
+    for x in level {
+        t.cover[x.0] = cover[x.1].to_f32()
+        for j in 0..k {
+            let v = values[x.1 * k + j].to_f32()
+            t.weight[x.0 * k + j] = v
+            if k == 1 { t.cond[x.0] = v } else { t.leaf_values[x.0 * k + j] = v }
+        }
+    }
+    // Inner nodes hold the sum of the covers and the mean value below them.
+    for i in 0..t.nodes() {
+        let n = t.nodes() - 1 - i
+        if t.is_leaf(n) { continue }
+        let (l, r) = (t.left[n].to_u64(), t.right[n].to_u64())
+        t.cover[n] = t.cover[l] + t.cover[r]
+        for j in 0..k {
+            t.weight[n * k + j] = if t.cover[n] > 0.0f32 { (t.weight[l * k + j] * t.cover[l] + t.weight[r * k + j] * t.cover[r]) / t.cover[n] } else { 0.0 }
+        }
+    }
+    t
+}
+
+/// The predictions for the training rows.
+pub fn State.margins(s: State) -> Vec<f32> { [m.to_f32() for m in s.folds[s.folds.len() - 1].segments[0].margins] }
+
+pub fn State.set_rate(mut s: State, eta: f64) { s.eta = eta }

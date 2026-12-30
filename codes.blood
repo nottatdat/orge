@@ -1,0 +1,207 @@
+/// The categories behind categorical features' codes.
+///
+/// A categorical feature holds codes 0, 1, 2 and so on. When the data came with labels, such as city names, the model
+/// keeps them, so that data coded in another order can be matched at prediction time.
+namespace orge.codes
+
+/// The labels of one feature, by code.
+pub enum Labels {
+    /// Not a labelled feature.
+    Empty
+    Strings(Vec<str>)
+    /// Whole numbers, with XGBoost's number for their type (9 to 16).
+    Numbers(Vec<i64>, i64)
+}
+
+pub struct Codes { columns: Vec<Labels> }
+
+pub fn Codes.none() -> Codes { Codes { columns: [] } }
+
+pub fn Labels.len(l: Labels) -> u64 {
+    match l {
+        .Empty => 0
+        .Strings(x) => x.len()
+        .Numbers(x, _) => x.len()
+    }
+}
+
+/// Whether no feature has labels.
+pub fn Codes.is_empty(c: Codes) -> bool {
+    for i in 0..c.columns.len() { if c.columns[i].len() > 0 { return false } }
+    true
+}
+
+/// The labels of some codes, in the given order.
+pub fn Labels.pick(l: Labels, codes: Vec<u32>) -> Labels {
+    match l {
+        .Empty => .Empty
+        .Strings(x) => .Strings([x[c.to_u64()].clone() for c in codes])
+        .Numbers(x, kind) => .Numbers([x[c.to_u64()] for c in codes], kind)
+    }
+}
+
+/// The codes in the order of their labels.
+pub fn Labels.order(l: Labels) -> Vec<u32> {
+    let out: Vec<u32> = [i.to_u32() for i in 0..l.len()]
+    match l {
+        .Empty => {}
+        .Strings(x) => out.sort_by { a, b => x[a.to_u64()].cmp(x[b.to_u64()]) }
+        .Numbers(x, _) => out.sort_by { a, b => x[a.to_u64()].cmp(x[b.to_u64()]) }
+    }
+    out
+}
+
+/// What becomes of a category that training did not see: an error, a code of its own after the known ones, or [[MISSING]].
+@derive(Copy, Eq)
+pub enum Unseen { Refused, Own, Missing }
+
+/// Stands for a category that counts as a missing value.
+pub const MISSING: u32 = 0xffff_ffff
+
+// The code of a label. `order` sorts the known labels.
+priv fn code_of<T: std.Ord + std.Eq>(known: Vec<T>, order: Vec<u32>, x: T, unseen: Unseen) -> Option<u32> {
+    let k = std.slice.partition_point(order, { i => known[i.to_u64()] < x })
+    if k < order.len() && known[order[k].to_u64()] == x { return .Some(order[k]) }
+    match unseen {
+        .Refused => .None
+        .Own => .Some(known.len().to_u32())
+        .Missing => .Some(MISSING)
+    }
+}
+
+/// For each feature, the code in `trained` for every code in `data`; an empty list where nothing changes.
+/// Labels for a feature that has none in `trained` are an error. Data without any labels holds the model's own codes.
+pub fn translate(trained: Codes, data: Codes, unseen: Unseen) -> Vec<Vec<u32>> fails { orge.Error } {
+    let out: Vec<Vec<u32>> = []
+    if data.is_empty() { return out }
+    if trained.columns.len() != 0 && trained.columns.len() != data.columns.len() { fail orge.error("the data has labels for ${data.columns.len()} features, the model for ${trained.columns.len()}") }
+    for f in 0..data.columns.len() {
+        let map: Vec<u32> = []
+        if trained.columns.len() == 0 || trained.columns[f] is .Empty {
+            if data.columns[f].len() > 0 { fail orge.error("feature $f has ${if data.columns[f] is .Strings(_) { "string" } else { "numeric" }} categories in the data but not in the model") }
+            out.push(map)
+            continue
+        }
+        if trained.columns[f].len() == 0 && unseen == .Missing {
+            // All values were missing in training, so the kind of the labels is not known either.
+            out.push(Vec.filled<u32>(data.columns[f].len(), MISSING))
+            continue
+        }
+        let order = trained.columns[f].order()
+        if data.columns[f] is .Strings(names) {
+            if trained.columns[f] is .Strings(known) {
+                for x in names { map.push(code_of(known, order, x, unseen) ?? fail orge.error("feature $f has the category `$x`, which was not in the training data")) }
+            } else { fail orge.error("feature $f has string categories in the data but not in the model") }
+        } else if data.columns[f] is .Numbers(values, _) {
+            if trained.columns[f] is .Numbers(known, _) {
+                for x in values { map.push(code_of(known, order, x, unseen) ?? fail orge.error("feature $f has the category $x, which was not in the training data")) }
+            } else { fail orge.error("feature $f has numeric categories in the data but not in the model") }
+        } else if trained.columns[f].len() > 0 { fail orge.error("feature $f has categories in the model but not in the data") }
+        out.push(map)
+    }
+    out
+}
+
+/// The labels in XGBoost's layout.
+pub fn Codes.to_doc(c: Codes) -> orge.doc.Value {
+    let enc: Vec<orge.doc.Value> = []
+    let segments: Vec<i64> = []
+    let sorted: Vec<i64> = []
+    if c.columns.len() > 0 { segments.push(0) }
+    for f in 0..c.columns.len() {
+        for i in c.columns[f].order() { sorted.push(i.to_i64()) }
+        segments.push(sorted.len().to_i64())
+        match c.columns[f] {
+            .Empty => enc.push(strings_doc([]))
+            .Strings(x) => enc.push(strings_doc(x))
+            .Numbers(x, kind) => {
+                let values: orge.doc.Value = .Longs(x.clone())
+                if kind == 13 || kind == 14 { values = .Ints(x.clone()) }
+                if kind == 10 { values = .Bytes([v.to_u8() for v in x]) }
+                // Narrower types have no list of their own here; XGBoost also takes plain numbers.
+                if kind == 9 || kind == 11 || kind == 12 { values = orge.doc.plain_ints(x) }
+                enc.push(.Object([orge.doc.field("type", .Int(kind)), orge.doc.field("values", values)]))
+            }
+        }
+    }
+    .Object([orge.doc.field("enc", .List(enc)), orge.doc.field("feature_segments", .Ints(segments)), orge.doc.field("sorted_idx", .Ints(sorted))])
+}
+
+priv fn strings_doc(x: Vec<str>) -> orge.doc.Value {
+    let offsets: Vec<i64> = []
+    let bytes: Vec<u8> = []
+    if x.len() > 0 { offsets.push(0) }
+    for s in x {
+        bytes.push_str(s)
+        offsets.push(bytes.len().to_i64())
+    }
+    .Object([orge.doc.field("offsets", .Ints(offsets)), orge.doc.field("utf8_bytes", .Bytes(bytes))])
+}
+
+/// Reads the labels from a model file and checks them.
+pub fn Codes.from_doc(d: orge.doc.Value, features: u64) -> Codes fails { orge.Error } {
+    let enc = d.at("enc")?
+    let out = Codes.none()
+    if enc.len() == 0 { return out }
+    if enc.len() != features { fail orge.error("the model has labels for ${enc.len()} of $features features") }
+    for f in 0..enc.len() {
+        let e = enc.items()?[f]
+        if e.find("offsets") is .Some(o) {
+            let offsets = o.ints()?
+            let raw: Vec<i64> = []
+            if e.find("utf8_bytes") is .Some(b) { raw = b.ints()? } else { raw = e.at("values")?.ints()? }
+            let bytes: Vec<u8> = Vec.with_capacity(raw.len())
+            for b in raw {
+                if b < -128 || b > 255 { fail orge.error("a category label has an invalid byte") }
+                bytes.push((b.cast_unsigned() & 255).to_u8())
+            }
+            if offsets.len() == 0 {
+                out.columns.push(.Empty)
+                continue
+            }
+            let names: Vec<str> = []
+            for i in 1..offsets.len() {
+                let (a, b) = (offsets[i - 1], offsets[i])
+                if a < 0 || b < a || b > bytes.len().to_i64() { fail orge.error("the category labels of feature $f are invalid") }
+                names.push(bytes.to_str_range(a.to_u64(), b.to_u64()) catch { _ => fail orge.error("a category label of feature $f is not UTF-8") })
+            }
+            out.columns.push(if names.len() == 0 { .Empty } else { .Strings(names) })
+            continue
+        }
+        let kind = e.at("type")?.int()?
+        if kind < 9 || kind > 16 { fail orge.error("the category labels of feature $f have an unsupported type") }
+        let values = e.at("values")?.ints()?
+        if kind == 10 { for v in values { if v < 0 || v > 255 { fail orge.error("the category labels of feature $f are out of range") } } }
+        out.columns.push(if values.len() == 0 { .Empty } else { .Numbers(values, kind) })
+    }
+    out
+}
+
+/// Gives every distinct string a code, in order of first appearance, and returns the codes. An empty string is missing.
+pub fn encode(values: Vec<str>) -> (Vec<f32>, Labels) {
+    // Sorting groups equal strings without a hash table, so hostile input cannot slow it down.
+    let order: Vec<u32> = [i.to_u32() for i in 0..values.len()]
+    order.sort_by { a, b => values[a.to_u64()].cmp(values[b.to_u64()]) }
+    let first = Vec.filled<u32>(values.len(), 0u32)
+    let head: u32 = 0
+    for k in 0..order.len() {
+        if k == 0 || values[order[k].to_u64()] != values[head.to_u64()] { head = order[k] }
+        first[order[k].to_u64()] = head
+    }
+    let codes = Vec.filled<u32>(values.len(), 0u32)
+    let names: Vec<str> = []
+    let out: Vec<f32> = Vec.with_capacity(values.len())
+    for i in 0..values.len() {
+        if values[i].len() == 0 {
+            out.push(std.f32.NAN)
+            continue
+        }
+        let f = first[i].to_u64()
+        if f == i {
+            codes[i] = names.len().to_u32()
+            names.push(values[i].clone())
+        }
+        out.push(codes[f].to_f32())
+    }
+    (out, .Strings(names))
+}

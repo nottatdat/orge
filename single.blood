@@ -1,0 +1,43 @@
+/// Trees with one value per leaf.
+namespace orge.single
+
+priv struct One { sum: orge.split.Stat, bounds: orge.split.Bounds, gain: f64, weight: f32, best: orge.split.Candidate = orge.split.Candidate {} }
+
+priv fn One.new(sum: orge.split.Stat, bounds: orge.split.Bounds, weight: f32, reg: orge.split.Reg) -> One { One { sum, bounds, gain: reg.node_gain(bounds, sum), weight } }
+
+impl orge.grow.NodeState for One {
+    fn root(sums: Vec<orge.split.Stat>, reg: orge.split.Reg) -> One { One.new(sums[0], orge.split.Bounds {}, reg.weight(sums[0]), reg) }
+
+    fn search(mut s: One, rules: orge.grow.Rules, c: orge.grow.Column) {
+        let f = c.feature.to_u64()
+        let node = orge.split.Search { sum: s.sum, gain: s.gain, bounds: s.bounds, reg: rules.reg }
+        let n = c.cuts.len()
+        let h = c.hist[c.at..c.at + 2 * n]
+        if rules.is_cat[f] { node.categorical(h, n, c.feature, rules.constraint(f), mut s.best) } else { node.numeric(h, c.cuts, c.feature, rules.constraint(f), c.missing, mut s.best) }
+    }
+
+    fn offer(mut s: One, move o: One) { s.best.offer(o.best) }
+
+    fn best(s: One) -> orge.split.Candidate { orge.split.Candidate { gain: orge.split.threshold_gain(s.best.gain, s.gain), ..s.best } }
+
+    fn order(_s: One, c: orge.grow.Column) -> Vec<u32> { orge.split.sort_categories(c.hist[c.at..c.at + 2 * c.cuts.len()], c.cuts.len()) }
+
+    fn children(mut s: One, rules: orge.grow.Rules) -> (One, One) {
+        let c = rules.constraint(s.best.feature.to_u64())
+        let (wl, wr) = rules.reg.child_weights(s.bounds, c, s.best.left, s.best.right)
+        let (bl, br) = if rules.reg.monotone { s.bounds.children(c, wl, wr) } else { (s.bounds, s.bounds) }
+        (One.new(s.best.left, bl, wl, rules.reg), One.new(s.best.right, br, wr, rules.reg))
+    }
+
+    fn hessian(s: One) -> f64 { s.sum.h }
+
+    fn write(s: One, node: u64, mut weights: Vec<f32>) { weights[node] = s.weight }
+}
+
+/// Grows one tree. Leaf values are weights times `rate`. `columns` says which features the tree may use.
+pub fn grow(mut g: orge.grow.Grower, b: orge.bins.Bins, file: [u8], meta: orge.data.Meta, gpair: [f32], p: orge.param.Params, rate: f32, mut columns: orge.sample.Columns, mut rng: orge.num.Mt19937) -> orge.grow.Grown needs { std.tasks.Tasks } {
+    let part = if p.grow_policy == .LossGuide { orge.grow.SMALL_PART } else { orge.grow.MIN_PART }
+    let grown = g.grow<One>(orge.grow.Input { b, file, meta, gpair, p, features: columns.of_tree(), part }, 1, mut columns, mut rng)
+    for n in 0..grown.tree.nodes() { if grown.tree.is_leaf(n) { grown.tree.cond[n] = grown.tree.weight[n] * rate } }
+    grown
+}

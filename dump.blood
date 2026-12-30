@@ -1,0 +1,348 @@
+/// Readable model dumps, feature maps and feature importance.
+namespace orge.dump
+
+/// Names and types of features for dumps. Features beyond its end are called `f0`, `f1` and so on.
+pub struct FeatureMap { names: Vec<str>, types: Vec<orge.data.FeatureType> }
+
+/// The names and types that the model was trained with, followed by its target statistics.
+pub fn FeatureMap.of(m: orge.model.Model) -> FeatureMap { FeatureMap { names: m.feature_names.clone(), types: m.feature_types.clone() }.complete(m) }
+
+priv fn FeatureMap.complete(move out: FeatureMap, m: orge.model.Model) -> FeatureMap {
+    if m.encoder.ctrs.len() > 0 {
+        if out.names.len() == 0 { out.names = ["f$i" for i in 0..m.features] }
+        while out.types.len() < out.names.len() { out.types.push(.Quantitative) }
+        let names = out.names.clone()
+        for i in 0..m.encoder.ctrs.len() {
+            out.names.push(m.encoder.describe(i, names))
+            out.types.push(.Quantitative)
+        }
+        return out
+    }
+    if out.names.len() == 0 && out.types.len() > 0 { for i in 0..out.types.len() { out.names.push("f$i") } }
+    while out.types.len() < out.names.len() { out.types.push(.Quantitative) }
+    out
+}
+
+/// Reads a feature map file: lines of `index name type`, where type is `i`, `q`, `int`, `float` or `c`.
+pub fn FeatureMap.parse(text: str) -> FeatureMap fails { orge.Error } {
+    let out = FeatureMap { names: [], types: [] }
+    let words: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..text.len() + 1 {
+        let c = if i < text.len() { text.byte(i) } else { ' ' }
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            if i > start { words.push(text[start..i].clone()) }
+            start = i + 1
+        }
+    }
+    if words.len() % 3 != 0 { fail orge.error("a feature map needs three words per feature: index, name and type") }
+    for i in 0..words.len() / 3 {
+        if words[3 * i] != "$i" { fail orge.error("feature map entry $i has the index `${words[3 * i]}`") }
+        out.names.push(words[3 * i + 1].clone())
+        out.types.push(orge.data.FeatureType.parse(words[3 * i + 2])?)
+    }
+    out
+}
+
+/// Colours and extra attributes for Graphviz output. Attributes are written as given.
+pub struct DotStyle {
+    yes_color: str = "#0000FF"
+    no_color: str = "#FF0000"
+    rankdir: str = "TB"
+    condition_node: Vec<(str, str)> = []
+    leaf_node: Vec<(str, str)> = []
+    graph: Vec<(str, str)> = []
+}
+
+@derive(Copy, Eq)
+pub enum Format { Text, Json, Dot }
+
+pub fn Format.parse(s: str) -> Format fails { orge.Error } {
+    match s {
+        "text" => .Text
+        "json" => .Json
+        "dot" => .Dot
+        _ => fail orge.error("unknown dump format `$s`: use text, json or dot")
+    }
+}
+
+priv struct Dumper { tree: orge.tree.Tree, names: FeatureMap, stats: bool, format: Format, style: DotStyle, out: str }
+
+priv fn escape(s: str) -> str {
+    let out: str = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        match c {
+            '\\' => out.push(if i + 1 < s.len() && s.byte(i + 1) == 'u' { "\\" } else { "\\\\" })
+            '"' => out.push("\\\"")
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            '\t' => out.push("\\t")
+            _ => {
+                // Copies up to the next special byte, because a letter outside ASCII has several bytes.
+                let end = i + 1
+                while end < s.len() && s.byte(end) >= 128 { end += 1 }
+                if c < 128 { out.push(s[i..i + 1]) } else if i == 0 || s.byte(i - 1) < 128 { out.push(s[i..end]) }
+            }
+        }
+    }
+    out
+}
+
+priv fn num(x: f32) -> str { orge.fmt.general(x, 9) }
+
+priv fn Dumper.name(d: Dumper, n: u64) -> str {
+    let f = d.tree.feature[n].to_u64()
+    if f < d.names.names.len() { escape(d.names.names[f]) } else { "f$f" }
+}
+
+priv fn Dumper.leaf(d: Dumper, n: u64) -> str {
+    let k = d.tree.targets
+    if k == 1 { return num(d.tree.cond[n]) }
+    // Long vectors are shortened outside JSON.
+    let limit = if d.format == .Json { k } else { 3u64 }
+    let out = "["
+    for i in 0..if k - 1 < limit - 1 { k - 1 } else { limit - 1 } { out.push("${num(d.tree.leaf_value(n, i))}, ") }
+    if k > limit { out.push("..., ") }
+    out.push("${num(d.tree.leaf_value(n, k - 1))}]")
+    out
+}
+
+// The type that decides how a split reads.
+priv fn Dumper.type_of(d: Dumper, n: u64) -> orge.data.FeatureType fails { orge.Error } {
+    let f = d.tree.feature[n].to_u64()
+    let cat = d.tree.is_cat[n]
+    if f >= d.names.types.len() { return if cat { .Categorical } else { .Quantitative } }
+    let t = d.names.types[f]
+    if cat != (t == .Categorical) { fail orge.error("the feature map says that `${d.names.names[f]}` is ${if cat { "numeric, but the tree uses it as categorical" } else { "categorical, but the tree uses it as numeric" }}") }
+    t
+}
+
+priv fn Dumper.condition(d: Dumper, n: u64, t: orge.data.FeatureType) -> str {
+    if t == .Categorical {
+        let json = d.format == .Json
+        let out = if json { "[" } else { "{" }
+        let first = true
+        let words = d.tree.categories(n)
+        for c in 0..words.len() * 32 {
+            if !orge.tree.in_set(words, c.to_f32()) { continue }
+            if !first { out.push(if json { ", " } else { "," }) }
+            out.push("$c")
+            first = false
+        }
+        out.push(if json { "]" } else { "}" })
+        return out
+    }
+    let c = d.tree.cond[n]
+    if t == .Integer && c.is_finite() && c >= -9.223372e18f32 && c < 9.223372e18f32 { return "${c.to_f64().ceil().to_i64()}" }
+    if d.format == .Json && !c.is_finite() { return if c.is_nan() { "NaN" } else if c > 0.0f32 { "Infinity" } else { "-Infinity" } }
+    num(c)
+}
+
+priv fn Dumper.default_child(d: Dumper, n: u64) -> i32 { if d.tree.default_left[n] { d.tree.left[n] } else { d.tree.right[n] } }
+
+priv fn repeat(s: str, n: u64) -> str {
+    let out: str = ""
+    for _i in 0..n { out.push(s) }
+    out
+}
+
+priv fn Dumper.text(mut d: Dumper, n: u64, depth: u64) fails { orge.Error } {
+    let cover = num(d.tree.cover[n])
+    if d.tree.is_leaf(n) {
+        d.out.push("${repeat("\t", depth)}$n:leaf=${d.leaf(n)}")
+        if d.stats { d.out.push(",cover=$cover") }
+        return
+    }
+    let t = d.type_of(n)?
+    let (l, r) = (d.tree.left[n], d.tree.right[n])
+    let missing = d.default_child(n)
+    if t == .Indicator { d.out.push("$n:[${d.name(n)}] yes=${if missing == l { r } else { l }},no=$missing") } else {
+        let cat = t == .Categorical
+        d.out.push("${repeat("\t", depth)}$n:[${d.name(n)}${if cat { ":" } else { "<" }}${d.condition(n, t)}] ")
+        d.out.push("yes=${if cat { r } else { l }},no=${if cat { l } else { r }},missing=$missing")
+    }
+    if d.stats { d.out.push(",gain=${num(d.tree.gain[n])},cover=$cover") }
+    d.out.push("\n")
+    d.text(l.to_u64(), depth + 1)?
+    d.out.push("\n")
+    d.text(r.to_u64(), depth + 1)?
+}
+
+priv fn Dumper.json(mut d: Dumper, n: u64, depth: u64) fails { orge.Error } {
+    if depth > 0 { d.out.push("\n") }
+    d.out.push(repeat("  ", depth + 1))
+    let cover = num(d.tree.cover[n])
+    if d.tree.is_leaf(n) {
+        d.out.push("{ \"nodeid\": $n, \"leaf\": ${d.leaf(n)} ")
+        if d.stats { d.out.push(", \"cover\": $cover ") }
+        d.out.push("}")
+        return
+    }
+    let t = d.type_of(n)?
+    let (l, r) = (d.tree.left[n], d.tree.right[n])
+    let missing = d.default_child(n)
+    d.out.push("{ \"nodeid\": $n, \"depth\": $depth, \"split\": \"${d.name(n)}\", ")
+    if t == .Indicator { d.out.push("\"yes\": ${if missing == l { r } else { l }}, \"no\": $missing") } else {
+        let cat = t == .Categorical
+        d.out.push("\"split_condition\": ${d.condition(n, t)}, \"yes\": ${if cat { r } else { l }}, \"no\": ${if cat { l } else { r }}, \"missing\": $missing")
+    }
+    d.out.push(" ")
+    if d.stats { d.out.push(", \"gain\": ${num(d.tree.gain[n])}, \"cover\": $cover") }
+    d.out.push(", \"children\": [")
+    d.json(l.to_u64(), depth + 1)?
+    d.out.push(", ")
+    d.json(r.to_u64(), depth + 1)?
+    d.out.push("\n${repeat("  ", depth + 1)}]}")
+}
+
+priv fn attributes(xs: Vec<(str, str)>) -> str {
+    let out: str = ""
+    for kv in xs { out.push("${kv.0}=\"${kv.1}\" ") }
+    out
+}
+
+priv fn Dumper.dot(mut d: Dumper, n: u64) fails { orge.Error } {
+    let cover = num(d.tree.cover[n])
+    if d.tree.is_leaf(n) {
+        let extra = if d.stats { "\ncover=$cover" } else { "" }
+        d.out.push("    $n [ label=\"leaf=${d.leaf(n)}$extra\" ${attributes(d.style.leaf_node)}]\n")
+        return
+    }
+    let cat = d.tree.is_cat[n]
+    let f = d.tree.feature[n].to_u64()
+    let flag = f < d.names.types.len() && d.names.types[f] == .Indicator
+    let extra = if d.stats { "\ngain=${num(d.tree.gain[n])}\ncover=$cover" } else { "" }
+    let rule = if cat { ":${d.condition(n, .Categorical)}" } else if flag { "" } else { "<${num(d.tree.cond[n])}" }
+    d.out.push("    $n [ label=\"${d.name(n)}$rule$extra\" ${attributes(d.style.condition_node)}]\n")
+    let (l, r) = (d.tree.left[n], d.tree.right[n])
+    let missing = d.default_child(n)
+    for c in [l, r] {
+        let yes = (c == l) != cat
+        let color = if c == missing { d.style.yes_color.clone() } else { d.style.no_color.clone() }
+        d.out.push("    $n -> $c [label=\"${if yes { "yes" } else { "no" }}${if c == missing { ", missing" } else { "" }}\" color=\"$color\"]\n")
+    }
+    d.out.push("\n")
+    d.dot(l.to_u64())?
+    d.out.push("\n")
+    d.dot(r.to_u64())?
+}
+
+/// Writes one tree in the format of XGBoost's `dump_model`.
+pub fn tree(t: orge.tree.Tree, names: FeatureMap, format: Format, stats: bool = false, style: DotStyle = DotStyle {}) -> str fails { orge.Error } {
+    if t.max_depth() > orge.explain.MAX_DEPTH { fail orge.error("the tree is deeper than ${orge.explain.MAX_DEPTH} levels") }
+    let d = Dumper { tree: t.clone(), names: names.clone(), stats, format, style: style.clone(), out: "" }
+    match format {
+        .Text => {
+            d.text(0, 0)?
+            d.out.push("\n")
+        }
+        .Json => d.json(0, 0)?
+        .Dot => {
+            d.out.push("digraph {\n    graph [ rankdir=${style.rankdir} ]\n")
+            for kv in style.graph { d.out.push("    graph [ ${kv.0}=\"${kv.1}\" ]\n") }
+            d.out.push("\n")
+            d.dot(0)?
+            d.out.push("}")
+        }
+    }
+    move d.out
+}
+
+// The linear booster's dump: biases, then weights.
+priv fn linear(m: orge.model.Model, format: Format) -> str fails { orge.Error } {
+    let k = m.outputs()
+    let biases: Vec<str> = [orge.fmt.general(if m.linear.len() == 0 { 0.0f32 } else { m.linear[m.features * k + g] }, 6) for g in 0..k]
+    let weights: Vec<str> = [orge.fmt.general(if m.linear.len() == 0 { 0.0f32 } else { m.linear[i] }, 6) for i in 0..m.features * k]
+    match format {
+        .Json => {
+            let out = "  { \"bias\": [\n"
+            for i in 0..biases.len() { out.push("${if i > 0 { ",\n" } else { "" }}      ${biases[i]}") }
+            out.push("\n    ],\n    \"weight\": [\n")
+            for i in 0..weights.len() { out.push("${if i > 0 { ",\n" } else { "" }}      ${weights[i]}") }
+            out.push("\n    ]\n  }")
+            out
+        }
+        .Text => {
+            let out = "bias:\n"
+            for b in biases { out.push("$b\n") }
+            out.push("weight:\n")
+            for w in weights { out.push("$w\n") }
+            out
+        }
+        .Dot => fail orge.error("a linear model has no Graphviz form")
+    }
+}
+
+/// Every tree's dump, or one dump for a linear model.
+pub fn trees(m: orge.model.Model, names: FeatureMap, format: Format, stats: bool = false, style: DotStyle = DotStyle {}) -> Vec<str> fails { orge.Error } {
+    if !m.encoder.is_empty() && names.names.len() <= m.features && (names.names.len() == 0 || names.names.len() == m.features) { return trees(m, names.clone().complete(m), format, stats, style)? }
+    if names.names.len() > 0 && names.names.len() != m.encoder.width() { fail orge.error("the feature map has ${names.names.len()} features, but the model has ${m.features}") }
+    if m.booster == .GbLinear { return [linear(m, format)?] }
+    let out: Vec<str> = []
+    for t in m.trees { out.push(tree(t, names, format, stats, style)?) }
+    out
+}
+
+/// The whole model as the file that XGBoost's `dump_model` writes.
+pub fn file(m: orge.model.Model, names: FeatureMap, format: Format, stats: bool = false) -> str fails { orge.Error } {
+    let all = trees(m, names, format, stats)?
+    let out: str = if format == .Json { "[\n" } else { "" }
+    for i in 0..all.len() {
+        if format == .Json {
+            out.push(all[i])
+            if i + 1 < all.len() { out.push(",\n") }
+        } else { out.push("booster[$i]:\n${all[i]}") }
+    }
+    if format == .Json { out.push("\n]") }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum Importance { Weight, Gain, TotalGain, Cover, TotalCover }
+
+pub fn Importance.parse(s: str) -> Importance fails { orge.Error } {
+    match s {
+        "weight" => .Weight
+        "gain" => .Gain
+        "total_gain" => .TotalGain
+        "cover" => .Cover
+        "total_cover" => .TotalCover
+        _ => fail orge.error("unknown importance type `$s`: use weight, gain, total_gain, cover or total_cover")
+    }
+}
+
+/// Each used feature with its importance, by feature index. A linear model gives its coefficients, `outputs` per feature.
+pub fn importance(m: orge.model.Model, kind: Importance) -> Vec<(u32, f32)> fails { orge.Error } {
+    let out: Vec<(u32, f32)> = []
+    if m.booster == .GbLinear {
+        if kind != .Weight { fail orge.error("a linear model has only the importance type `weight`") }
+        let k = m.outputs()
+        for i in 0..m.features * k { out.push(((i / k).to_u32(), if m.linear.len() == 0 { 0.0f32 } else { m.linear[i] })) }
+        return out
+    }
+    let count = Vec.filled<u64>(m.features, 0u64)
+    let sum = Vec.filled<f32>(m.features, 0.0f32)
+    for t in m.trees {
+        for n in 0..t.nodes() {
+            if t.is_leaf(n) { continue }
+            let value = match kind {
+                .Gain | .TotalGain => t.gain[n]
+                .Cover | .TotalCover => t.cover[n]
+                .Weight => 1.0f32
+            }
+            // The features behind a statistic share its importance.
+            let behind = m.encoder.origin(t.feature[n])
+            for f in behind {
+                count[f.to_u64()] += 1
+                sum[f.to_u64()] += value / behind.len().to_f32()
+            }
+        }
+    }
+    for f in 0..m.features {
+        if count[f] == 0 { continue }
+        let mean = kind == .Gain || kind == .Cover
+        out.push((f.to_u32(), if mean { sum[f] / count[f].to_f32() } else { sum[f] }))
+    }
+    out
+}

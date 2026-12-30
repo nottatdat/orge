@@ -1,0 +1,361 @@
+/// Training runs with evaluation, early stopping and learning-rate schedules, and cross-validation.
+namespace orge.fit
+
+/// When to stop because a score no longer improves.
+pub struct EarlyStop {
+    /// Stop after this many rounds without improvement.
+    rounds: u64
+    /// Which dataset and metric to watch; empty means the last one.
+    data: str = ""
+    metric: str = ""
+    /// Whether higher is better; by default this depends on the metric.
+    maximize: Option<bool> = .None
+    /// An improvement must be larger than this.
+    min_delta: f64 = 0.0
+    /// Drop the rounds after the best one when the run ends.
+    save_best: bool = false
+}
+
+pub struct Options {
+    rounds: u64 = 10
+    early_stop: Option<EarlyStop> = .None
+    /// The learning rate of each round; empty keeps the parameter's value.
+    learning_rates: Vec<f32> = []
+}
+
+/// A training run. Your own loop drives it, so whatever should happen between rounds goes into the loop body:
+/// ```
+/// let run = orge.fit.Run.new(params, train, options)?
+/// run.watch("valid", valid)?
+/// while run.next()? { say(run.line()) }
+/// let model = run.finish()?
+/// ```
+pub struct Run {
+    trainer: orge.train.Trainer
+    /// Every score so far, one list per round.
+    history: Vec<Vec<orge.train.Score>>
+    priv data: orge.data.Dataset
+    priv watches: Vec<orge.train.Watch>
+    priv sets: Vec<Option<orge.data.Dataset>>
+    priv options: Options
+    priv start: u64
+    priv stop: Stopper
+    priv judged: u64
+}
+
+/// The bookkeeping of early stopping.
+pub struct Stopper { best: Option<f64> = .None, best_round: u64 = 0, waited: u64 = 0 }
+
+// The metrics that XGBoost's early stopping maximizes, by name.
+priv fn higher_is_better(metric: str) -> bool {
+    if metric == "mape" { return false }
+    for x in ["auc", "aucpr", "pre", "map", "ndcg", "ams@", "interval-regression-accuracy"] { if metric.starts_with(x) { return true } }
+    false
+}
+
+/// Takes the score of a round. True when training should stop.
+pub fn Stopper.offer(mut s: Stopper, e: EarlyStop, metric: str, value: f64, round: u64) -> bool {
+    let up = e.maximize ?? higher_is_better(metric)
+    let better = if s.best is .Some(b) { if up { value - e.min_delta > b } else { b - e.min_delta > value } } else { true }
+    if better {
+        s.best = .Some(value)
+        s.best_round = round
+        s.waited = 0
+    } else { s.waited += 1 }
+    s.waited >= e.rounds
+}
+
+// The score that early stopping looks at.
+priv fn watched(scores: Vec<orge.train.Score>, e: EarlyStop) -> orge.train.Score fails { orge.Error } {
+    if scores.len() == 0 { fail orge.error("early stopping needs at least one evaluated dataset and metric") }
+    let data = if e.data.len() > 0 { e.data.clone() } else { scores[scores.len() - 1].data.clone() }
+    let found: Option<orge.train.Score> = .None
+    let known = false
+    for s in scores {
+        if s.data != data { continue }
+        known = true
+        if e.metric.len() == 0 || s.metric == e.metric { found = .Some(s.clone()) }
+    }
+    if !known { fail orge.error("early stopping watches `$data`, which is not evaluated") }
+    found ?? fail orge.error("early stopping watches the metric `${e.metric}`, which is not evaluated on `$data`")
+}
+
+// Checks the options and adds to the parameters what the default learning rate of symmetric trees depends on.
+priv fn planned(p: orge.param.Params, o: Options) -> orge.param.Params fails { orge.Error } {
+    if o.learning_rates.len() != 0 && o.learning_rates.len() < o.rounds { fail orge.error("there are ${o.learning_rates.len()} learning rates for ${o.rounds} rounds") }
+    let out = p.clone()
+    out.planned_rounds = if o.rounds > 0 { o.rounds } else { 1 }
+    if o.early_stop is .Some(e) { out.planned_best = e.save_best }
+    out
+}
+
+/// Prepares a run. Pass an earlier model as `from` to continue it.
+pub fn Run.new(p: orge.param.Params, move data: orge.data.Dataset, move options: Options, move from: Option<orge.model.Model> = .None) -> Run needs { std.tasks.Tasks } fails { orge.Error } {
+    let trainer = orge.train.Trainer.new(planned(p, options)?, data, move from)?
+    Run.of(trainer, data, options)
+}
+
+/// Prepares a run on data that was quantized batch by batch. If the bins are in a file, pass its bytes to every call.
+pub fn Run.quantized(p: orge.param.Params, move q: orge.batches.Quantized, move options: Options, file: [u8] = [], move from: Option<orge.model.Model> = .None) -> Run needs { std.tasks.Tasks } fails { orge.Error } {
+    let trainer = orge.train.Trainer.quantized(planned(p, options)?, q.data, move q.bins, file, move from)?
+    Run.of(trainer, move q.data, options)
+}
+
+priv fn Run.of(move trainer: orge.train.Trainer, move data: orge.data.Dataset, move options: Options) -> Run {
+    let start = trainer.model.boosted_rounds()
+    Run { trainer, history: [], data, watches: [], sets: [], options, start, stop: Stopper {}, judged: 0 }
+}
+
+/// Evaluates `d` after every round. With `counter_calc_method=Full`, Counter statistics also count its rows.
+pub fn Run.watch(mut r: Run, name: str, move d: orge.data.Dataset) fails { orge.Error } {
+    r.trainer.count_too(d)?
+    r.watches.push(orge.train.Watch.new(name))
+    r.sets.push(.Some(move d))
+}
+
+/// Evaluates the training data after every round. Datasets are scored in the order in which they were added.
+pub fn Run.watch_train(mut r: Run, name: str = "train") {
+    r.watches.push(orge.train.Watch.new(name))
+    r.sets.push(.None)
+}
+
+// Decides about the last round. This waits until the next round, so that scores added by the caller count.
+priv fn Run.judge(mut r: Run) -> bool fails { orge.Error } {
+    let n = r.history.len()
+    if r.judged == n { return false }
+    r.judged = n
+    if r.options.early_stop is .Some(e) {
+        let s = watched(r.history[n - 1], e)?
+        let stop = r.stop.offer(e, s.metric, s.value, r.start + n - 1)
+        if r.stop.best_round == r.start + n - 1 {
+            r.trainer.model.set_attribute("best_score", .Some("${s.value}"))
+            r.trainer.model.set_attribute("best_iteration", .Some("${r.stop.best_round}"))
+        }
+        return stop
+    }
+    false
+}
+
+/// Trains and scores one more round. False when the run is over.
+pub fn Run.next(mut r: Run, file: [u8] = []) -> bool needs { std.tasks.Tasks } fails { orge.Error } {
+    if !r.ready()? { return false }
+    r.trainer.update(r.data, file)?
+    r.evaluate()?
+    true
+}
+
+/// Like [[Run.next]], with your own gradients for the round: a gradient and a hessian per row and output. Compute them from
+/// `trainer.margins`.
+pub fn Run.next_with(mut r: Run, move gpair: Vec<f32>, file: [u8] = []) -> bool needs { std.tasks.Tasks } fails { orge.Error } {
+    if !r.ready()? { return false }
+    r.trainer.update_with(r.data, move gpair, file)?
+    r.evaluate()?
+    true
+}
+
+priv fn Run.ready(mut r: Run) -> bool fails { orge.Error } {
+    if r.judge()? || r.history.len() >= r.options.rounds { return false }
+    if r.options.learning_rates.len() > 0 { r.trainer.set_learning_rate(r.options.learning_rates[r.history.len()])? }
+    true
+}
+
+priv fn Run.evaluate(mut r: Run) needs { std.tasks.Tasks } fails { orge.Error } {
+    let scores: Vec<orge.train.Score> = []
+    for i in 0..r.sets.len() {
+        let new = if r.sets[i] is .Some(d) { r.trainer.score(mut r.watches[i], d)? } else { r.trainer.score_train(r.data, r.watches[i].name)? }
+        for s in move new { scores.push(move s) }
+    }
+    r.history.push(scores)
+}
+
+/// Adds a score of your own to the last round. Early stopping sees it like any other.
+pub fn Run.add_score(mut r: Run, data: str, metric: str, value: f64) {
+    let n = r.history.len()
+    if n > 0 { r.history[n - 1].push(orge.train.Score { data: data.clone(), metric: metric.clone(), value, maximize: higher_is_better(metric) }) }
+}
+
+/// The current margins of the `i`th watched dataset.
+pub fn Run.margins(r: Run, i: u64) -> [f32] { if r.sets[i] is .None { r.trainer.margins } else { r.watches[i].margins } }
+
+/// The last round's scores as XGBoost prints them. Rounds are counted from 0 in each run.
+pub fn Run.line(r: Run, digits: u64 = 5) -> str {
+    let n = r.history.len()
+    if n == 0 { return "" }
+    let out = "[${n - 1}]"
+    for s in r.history[n - 1] { out.push("\t${s.data}-${s.metric}:${orge.fmt.fixed(s.value, digits)}") }
+    out
+}
+
+/// The best round and its score, if the run stops early.
+pub fn Run.best(r: Run) -> Option<(u64, f64)> { if r.stop.best is .Some(b) { .Some((r.stop.best_round, b)) } else { .None } }
+
+/// Ends the run and gives the model.
+pub fn Run.finish(move r: Run) -> orge.model.Model fails { orge.Error } {
+    let _ = r.judge()?
+    if r.options.early_stop is .Some(e) {
+        if e.save_best && r.stop.best is .Some(_) { return r.trainer.model.slice(0, r.stop.best_round + 1)? }
+    }
+    move r.trainer.model
+}
+
+// ---- Cross-validation ----
+
+pub struct CvOptions {
+    folds: u64 = 3
+    /// Keep the share of each label value equal in all folds.
+    stratified: bool = false
+    shuffle: bool = true
+    /// For the shuffling. The folds are the same as those of XGBoost's Python package with this seed.
+    seed: u64 = 0
+    /// Your own folds: training rows and test rows. Overrides the options above.
+    own: Vec<(Vec<u32>, Vec<u32>)> = []
+    run: Options = Options {}
+}
+
+/// The mean and the standard deviation over the folds of each score, by round.
+pub struct CvScore { data: str, metric: str, mean: Vec<f64>, std: Vec<f64> }
+
+// NumPy's legacy shuffle.
+priv fn numpy_shuffle(mut xs: [u32], mut rng: orge.num.Mt19937) {
+    let i = xs.len()
+    while i > 1 {
+        i -= 1
+        let mask: u32 = i.to_u32()
+        for s in [1u32, 2u32, 4u32, 8u32, 16u32] { mask = mask | (mask >> s) }
+        let j = rng.next() & mask
+        while j.to_u64() > i { j = rng.next() & mask }
+        let t = xs[i]
+        xs[i] = xs[j.to_u64()]
+        xs[j.to_u64()] = t
+    }
+}
+
+priv fn others(parts: Vec<Vec<u32>>, k: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..parts.len() { if i != k { out.append_copy(parts[i]) } }
+    out
+}
+
+// Splits 0..n into parts, as scikit-learn's StratifiedKFold does.
+priv fn stratify(labels: Vec<f32>, folds: u64, shuffle: bool, mut rng: orge.num.Mt19937) -> Vec<u32> fails { orge.Error } {
+    // Classes are numbered in the order of their first appearance.
+    let classes: Vec<f32> = []
+    let code: Vec<u32> = Vec.with_capacity(labels.len())
+    for y in labels {
+        let at = classes.len()
+        for c in 0..classes.len() { if classes[c] == y {
+            at = c
+            break
+        } }
+        if at == classes.len() {
+            if at >= 1000 { fail orge.error("stratified folds need class labels, but there are more than 1000 different values") }
+            classes.push(y)
+        }
+        code.push(at.to_u32())
+    }
+    let counts = Vec.filled<u64>(classes.len(), 0u64)
+    for c in code { counts[c.to_u64()] += 1 }
+    let enough = false
+    for c in counts { if c >= folds { enough = true } }
+    if !enough { fail orge.error("no class has $folds members, one for each fold") }
+    // Rows of the sorted labels go to the folds in turn.
+    let share: Vec<Vec<u64>> = [Vec.filled<u64>(folds, 0u64) for _c in classes]
+    let at: u64 = 0
+    for c in 0..classes.len() { for _i in 0..counts[c] {
+        share[c][at % folds] += 1
+        at += 1
+    } }
+    let out = Vec.filled<u32>(labels.len(), 0u32)
+    for c in 0..classes.len() {
+        let own: Vec<u32> = []
+        for f in 0..folds { for _i in 0..share[c][f] { own.push(f.to_u32()) } }
+        if shuffle { numpy_shuffle(mut own, mut rng) }
+        let next: u64 = 0
+        for r in 0..code.len() { if code[r].to_u64() == c {
+            out[r] = own[next]
+            next += 1
+        } }
+    }
+    out
+}
+
+/// Splits the data into (training, test) index lists: rows, or groups if the data has query groups.
+pub fn make_folds(d: orge.data.Dataset, o: CvOptions) -> Vec<(Vec<u32>, Vec<u32>)> fails { orge.Error } {
+    if o.own.len() > 0 { return o.own.clone() }
+    if o.folds < 2 { fail orge.error("cross-validation needs at least 2 folds") }
+    if o.seed > 0xffff_ffff { fail orge.error("the seed for the folds must be below 2^32") }
+    let rng = orge.num.Mt19937.new(o.seed.to_u32())
+    let grouped = d.meta.group_ptr.len() > 1
+    let out: Vec<(Vec<u32>, Vec<u32>)> = []
+    if o.stratified {
+        if grouped { fail orge.error("folds of query groups cannot be stratified") }
+        if d.meta.labels.len() != d.x.rows() { fail orge.error("stratified folds need one label per row") }
+        let fold = stratify(d.meta.labels, o.folds, o.shuffle, mut rng)?
+        for k in 0..o.folds {
+            let a: Vec<u32> = []
+            let b: Vec<u32> = []
+            for r in 0..fold.len() { if fold[r].to_u64() == k { b.push(r.to_u32()) } else { a.push(r.to_u32()) } }
+            out.push((a, b))
+        }
+        return out
+    }
+    let n = if grouped { d.meta.group_ptr.len() - 1 } else { d.x.rows() }
+    if n < o.folds { fail orge.error("there are fewer ${if grouped { "groups" } else { "rows" }} than folds") }
+    let order: Vec<u32> = [i.to_u32() for i in 0..n]
+    if o.shuffle { numpy_shuffle(mut order, mut rng) }
+    let parts: Vec<Vec<u32>> = []
+    let at: u64 = 0
+    for k in 0..o.folds {
+        let size = n / o.folds + if k < n % o.folds { 1u64 } else { 0u64 }
+        parts.push(std.slice.to_vec(order[at..at + size]))
+        at += size
+    }
+    for k in 0..o.folds { out.push((others(parts, k), parts[k].clone())) }
+    out
+}
+
+/// Trains one model per fold and gives the scores of each round. With early stopping, the last metric on the test parts
+/// decides, and the result ends at the best round.
+pub fn cross_validate(p: orge.param.Params, d: orge.data.Dataset, o: CvOptions) -> Vec<CvScore> needs { std.tasks.Tasks } fails { orge.Error } {
+    let runs: Vec<Run> = []
+    let grouped = d.meta.group_ptr.len() > 1
+    for f in make_folds(d, o)? {
+        let train = if grouped { d.select_groups(f.0)? } else { d.select(f.0)? }
+        let held = if grouped { d.select_groups(f.1)? } else { d.select(f.1)? }
+        let one = Run.new(p, move train, Options { rounds: o.run.rounds, learning_rates: o.run.learning_rates.clone() })?
+        one.watch_train("train")
+        one.watch("test", move held)?
+        runs.push(move one)
+    }
+    if runs.len() == 0 { fail orge.error("cross-validation needs at least one fold") }
+    let out: Vec<CvScore> = []
+    let stop = Stopper {}
+    for round in 0..o.run.rounds {
+        for i in 0..runs.len() { let _ = runs[i].next()? }
+        let means: Vec<orge.train.Score> = []
+        for i in 0..runs[0].history[round].len() {
+            let s = runs[0].history[round][i].clone()
+            let sum: f64 = 0.0
+            for r in runs { sum += r.history[round][i].value }
+            let mean = sum / runs.len().to_f64()
+            let spread: f64 = 0.0
+            for r in runs { spread += (r.history[round][i].value - mean) * (r.history[round][i].value - mean) }
+            if round == 0 { out.push(CvScore { data: s.data.clone(), metric: s.metric.clone(), mean: [], std: [] }) }
+            out[i].mean.push(mean)
+            out[i].std.push(std.f64.sqrt(spread / runs.len().to_f64()))
+            s.value = mean
+            means.push(move s)
+        }
+        if o.run.early_stop is .Some(e) {
+            let s = watched(means, e)?
+            if stop.offer(e, s.metric, s.value, round) {
+                for x in mut out {
+                    x.mean.truncate(stop.best_round + 1)
+                    x.std.truncate(stop.best_round + 1)
+                }
+                break
+            }
+        }
+    }
+    out
+}

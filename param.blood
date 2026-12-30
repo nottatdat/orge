@@ -1,0 +1,460 @@
+/// Training parameters, with XGBoost's names, aliases, defaults and ranges.
+namespace orge.param
+
+@derive(Copy, Eq, Show)
+pub enum Booster { GbTree, Dart, GbLinear }
+@derive(Copy, Eq, Show)
+pub enum TreeMethod { Auto, Approx, Exact, Hist }
+@derive(Copy, Eq, Show)
+pub enum GrowPolicy {
+    DepthWise
+    LossGuide
+    /// CatBoost's oblivious trees: every node of a level has the same split.
+    Symmetric
+}
+@derive(Copy, Eq, Show)
+pub enum Bootstrap { No, Bayesian, Bernoulli, Mvs }
+@derive(Copy, Eq, Show)
+pub enum NanMode { Min, Max, Forbidden }
+@derive(Copy, Eq, Show)
+pub enum Sampling { Uniform, GradientBased }
+@derive(Copy, Eq, Show)
+pub enum Direction { Learn, Left, Right }
+@derive(Copy, Eq, Show)
+pub enum Selector { Cyclic, Shuffle, Thrifty, Greedy, Random }
+@derive(Copy, Eq, Show)
+pub enum Survival { Normal, Logistic, Extreme }
+
+/// Every training parameter. Build one as a literal with the fields to change, or with [[Params.set]].
+pub struct Params {
+    /// What was set by name, in order; for [[Params.to_config]].
+    given: Vec<(str, str)> = []
+    // General
+    booster: Booster = .GbTree
+    objective: str = "reg:squarederror"
+    eval_metric: Vec<str> = []
+    disable_default_eval_metric: bool = false
+    num_class: u64 = 0
+    /// Empty means: estimate it from the labels.
+    base_score: Vec<f32> = []
+    /// Whether to estimate the base score from the labels. By default only when `base_score` is not given; `true` overrides it.
+    boost_from_average: Option<bool> = .None
+    /// `multi_strategy=multi_output_tree`: one tree predicts all outputs.
+    vector_leaf: bool = false
+    seed: u64 = 0
+    seed_per_iteration: bool = false
+    /// Worker threads; 0 uses the width of the task pool.
+    nthread: u64 = 0
+    verbosity: u64 = 1
+    validate_parameters: bool = false
+
+    // Tree growth
+    tree_method: TreeMethod = .Auto
+    updaters: Vec<str> = []
+    /// `process_type=update`: change existing trees in place of growing new ones.
+    update_trees: bool = false
+    grow_policy: GrowPolicy = .DepthWise
+    eta: f32 = 0.3
+    gamma: f32 = 0.0
+    max_depth: u64 = 6
+    max_leaves: u64 = 0
+    max_bin: u64 = 256
+    min_child_weight: f32 = 1.0
+    lambda: f32 = 1.0
+    alpha: f32 = 0.0
+    max_delta_step: f32 = 0.0
+    subsample: f32 = 1.0
+    sampling_method: Sampling = .Uniform
+    colsample_bytree: f32 = 1.0
+    colsample_bylevel: f32 = 1.0
+    colsample_bynode: f32 = 1.0
+    multi_projection_ratio: f32 = 1.0
+    num_parallel_tree: u64 = 1
+    refresh_leaf: bool = true
+    max_cat_to_onehot: u64 = 4294967295
+    /// How many categories a feature keeps; the others count as missing. 0 means all.
+    max_categories: u64 = 0
+    max_cat_threshold: u64 = 64
+    monotone_constraints: Vec<i32> = []
+    interaction_constraints: Vec<Vec<u32>> = []
+    sparse_threshold: f64 = 0.2
+    max_cached_hist_node: u64 = 0
+    opt_dense_col: f32 = 1.0
+    default_direction: Direction = .Learn
+
+    // DART
+    dart_weighted: bool = false
+    dart_forest: bool = false
+    rate_drop: f32 = 0.0
+    one_drop: bool = false
+    skip_drop: f32 = 0.0
+
+    // Linear booster; its rate and penalties have other defaults than the tree booster's.
+    linear_shotgun: bool = true
+    linear_eta: f32 = 0.5
+    linear_lambda: f32 = 0.0
+    linear_alpha: f32 = 0.0
+    tolerance: f32 = 0.0
+    feature_selector: Selector = .Cyclic
+    top_k: u64 = 0
+
+    // Objectives and metrics
+    scale_pos_weight: f32 = 1.0
+    huber_slope: f32 = 1.0
+    quantile_alpha: Vec<f32> = []
+    expectile_alpha: Vec<f32> = []
+    tweedie_variance_power: f32 = 1.5
+    aft_loss_distribution: Survival = .Normal
+    aft_loss_distribution_scale: f32 = 1.0
+    lambdarank_topk: bool = true
+    /// 0 means: use the method's default.
+    lambdarank_num_pair_per_sample: u64 = 0
+    lambdarank_unbiased: bool = false
+    lambdarank_normalization: bool = true
+    lambdarank_score_normalization: bool = true
+    lambdarank_bias_norm: f64 = 1.0
+    ndcg_exp_gain: bool = true
+
+    // Categorical features as target statistics, after CatBoost. Names and defaults are CatBoost's.
+    /// `cat_encoding=ctr`: turn categories into target statistics. By default only symmetric trees do; the others split on
+    /// sets of categories, like XGBoost.
+    ctr: Option<bool> = .None
+    /// Features with at most this many categories are split on single categories instead. By default 2.
+    one_hot_max_size: u64 = 2
+    /// Statistics of single features and of combinations; empty means Borders and Counter.
+    simple_ctr: Vec<orge.ctr.Spec> = []
+    combinations_ctr: Vec<orge.ctr.Spec> = []
+    per_feature_ctr: Vec<(u32, Vec<orge.ctr.Spec>)> = []
+    /// How many borders cut the target; by default 1, or one less than there are classes.
+    ctr_target_border_count: Option<u64> = .None
+    /// How many features a combination may have. By default 4 for symmetric trees, 1 for others.
+    max_ctr_complexity: Option<u64> = .None
+    /// `counter_calc_method=Full`: Counter statistics also count the rows of the evaluation data.
+    counter_full: bool = false
+    /// Keep only this many categories per table.
+    ctr_leaf_count_limit: u64 = 0xffff_ffff
+    store_all_simple_ctr: bool = false
+    /// Makes splits on statistics with many categories less attractive (symmetric trees).
+    model_size_reg: f64 = 0.5
+    /// The rows are in order of time: do not permute them for the statistics.
+    has_time: bool = false
+
+    // Symmetric trees only. Where nothing is given, CatBoost's defaults apply, also to the four general parameters below.
+    symmetric_eta: Option<f32> = .None
+    symmetric_lambda: Option<f32> = .None
+    symmetric_max_bin: Option<u64> = .None
+    symmetric_subsample: Option<f32> = .None
+    /// The planned number of rounds, from which the default learning rate is derived. A `Run` fills it in.
+    planned_rounds: u64 = 1000
+    /// Whether only the rounds up to the best one will be kept, which allows a higher default learning rate.
+    planned_best: bool = false
+    /// How many orders of the rows there are.
+    permutation_count: u64 = 4
+    /// Rows are permuted in blocks of this size; 0 derives it from the number of rows.
+    fold_permutation_block: u64 = 0
+    /// `boosting_type=Ordered`: a row's gradient comes from trees that did not see it.
+    ordered_boosting: bool = false
+    fold_len_multiplier: f64 = 2.0
+    random_strength: f64 = 1.0
+    bootstrap: Option<Bootstrap> = .None
+    bagging_temperature: f64 = 1.0
+    mvs_reg: Option<f64> = .None
+    leaf_estimation_newton: bool = true
+    leaf_estimation_iterations: u64 = 0
+    leaf_estimation_backtracking: bool = true
+    /// `score_function=L2` instead of Cosine.
+    score_l2: bool = false
+    feature_border_type: orge.borders.Method = .GreedyLogSum
+    nan_mode: NanMode = .Min
+}
+
+/// Whether categories become target statistics.
+pub fn Params.uses_ctr(p: Params) -> bool { p.ctr ?? (p.grow_policy == .Symmetric) }
+
+priv fn bad(key: str, value: str, want: str) -> orge.Error {
+    orge.error("parameter `$key` cannot be `$value`: expected $want")
+}
+
+priv fn float(key: str, v: str, lo: f32, hi: f32) -> f32 fails { orge.Error } {
+    let x = std.num.parse_f32(v) catch { _ => fail bad(key, v, "a number") }
+    if !(x >= lo && x <= hi) { fail bad(key, v, if hi == std.f32.MAX { "a number of at least $lo" } else { "a number from $lo to $hi" }) }
+    x
+}
+
+priv fn whole(key: str, v: str, lo: u64, hi: u64) -> u64 fails { orge.Error } {
+    let x = std.num.parse_u64(v) catch { _ => fail bad(key, v, "a whole number") }
+    if x < lo || x > hi { fail bad(key, v, "a whole number from $lo to $hi") }
+    x
+}
+
+priv fn flag(key: str, v: str) -> bool fails { orge.Error } {
+    if v == "1" || v == "true" || v == "True" { return true }
+    if v == "0" || v == "false" || v == "False" { return false }
+    fail bad(key, v, "true or false")
+}
+
+// The value that belongs to the name `v`.
+priv fn choice<T: std.Copy>(key: str, v: str, options: [(str, T)]) -> T fails { orge.Error } {
+    let all: str = ""
+    for o in options {
+        if o.0 == v { return o.1 }
+        if all.len() > 0 { all.push(", ") }
+        all.push(o.0)
+    }
+    fail bad(key, v, "one of $all")
+}
+
+/// Reads a list of numbers: `[0.1, 0.5]`, `(0.1,0.5)` or `0.1,0.5`.
+pub fn parse_floats(key: str, v: str) -> Vec<f32> fails { orge.Error } {
+    let out: Vec<f32> = []
+    for part in split_list(v) {
+        let x = std.num.parse_f32(part) catch { _ => fail bad(key, v, "a list of numbers") }
+        if !x.is_finite() { fail bad(key, v, "finite numbers") }
+        out.push(x)
+    }
+    out
+}
+
+priv fn split_list(v: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: str = ""
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if c == '[' || c == ']' || c == '(' || c == ')' || c == ' ' || c == '\t' || c == '\n' { continue }
+        if c == ',' {
+            if cur.len() > 0 { out.push(cur.clone()) }
+            cur = ""
+            continue
+        }
+        cur.push(v[i..i + 1])
+    }
+    if cur.len() > 0 { out.push(cur) }
+    out
+}
+
+/// Reads groups of feature indices such as `[[0, 1], [2, 3, 4]]`.
+pub fn parse_groups(key: str, v: str) -> Vec<Vec<u32>> fails { orge.Error } {
+    let out: Vec<Vec<u32>> = []
+    let depth: u64 = 0
+    let cur: Vec<u32> = []
+    let digits: str = ""
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if c >= '0' && c <= '9' && depth == 2 {
+            digits.push(v[i..i + 1])
+            continue
+        }
+        if digits.len() > 0 {
+            cur.push(std.num.parse_u32(digits) catch { _ => fail bad(key, v, "feature indices") })
+            digits = ""
+        }
+        if c == '[' && depth < 2 { depth += 1 }
+        else if c == ']' && depth > 0 {
+            if depth == 2 { out.push(cur.clone())
+                cur.clear() }
+            depth -= 1
+        } else if c != ',' && c != ' ' && c != '\n' && c != '\t' { fail bad(key, v, "groups such as [[0, 1], [2, 3]]") }
+    }
+    if depth != 0 { fail bad(key, v, "balanced brackets") }
+    out
+}
+
+/// Sets one parameter by name, as in XGBoost's parameter dictionaries and configuration files.
+/// Aliases such as `learning_rate` work. Unknown names fail.
+pub fn Params.set(mut p: Params, key: str, value: str) fails { orge.Error } {
+    p.assign(key, value)?
+    p.given.push((key.clone(), value.clone()))
+}
+
+/// Everything that was set by name, as `key=value` lines. [[Params.from_config]] reads them, and so does `config=FILE` of the command.
+pub fn Params.to_config(p: Params) -> str {
+    let out = ""
+    for kv in p.given { out.push("${kv.0}=${kv.1}\n") }
+    out
+}
+
+/// The keys and values of `key=value` lines; `#` starts a comment.
+pub fn parse_config(text: str) -> Vec<(str, str)> fails { orge.Error } {
+    let out: Vec<(str, str)> = []
+    for l in text.split("\n") {
+        let line = l[0..l.find("#") ?? l.len()].trim()
+        if line.len() == 0 { continue }
+        let at = line.find("=") ?? fail orge.error("the configuration has the line `$line` without `=`")
+        out.push((line[0..at].trim(), line[at + 1..line.len()].trim()))
+    }
+    out
+}
+
+/// Parameters from `key=value` lines.
+pub fn Params.from_config(text: str) -> Params fails { orge.Error } {
+    let p = Params {}
+    for kv in parse_config(text)? { p.set(kv.0, kv.1)? }
+    p
+}
+
+priv fn Params.assign(mut p: Params, key: str, value: str) fails { orge.Error } {
+    let inf = std.f32.MAX
+    let any: u64 = 0x7fff_ffff
+    let many: u64 = 0xffff_ffff
+    match key {
+        "booster" => p.booster = choice(key, value, [("gbtree", .GbTree), ("dart", .Dart), ("gblinear", .GbLinear)])?
+        "objective" => p.objective = value.clone()
+        "eval_metric" => { for m in split_list(value) { p.eval_metric.push(m.clone()) } }
+        "disable_default_eval_metric" => p.disable_default_eval_metric = flag(key, value)?
+        "num_class" => p.num_class = whole(key, value, 0, any)?
+        "base_score" => p.base_score = parse_floats(key, value)?
+        "boost_from_average" => p.boost_from_average = .Some(flag(key, value)?)
+        "multi_strategy" => p.vector_leaf = choice(key, value, [("one_output_per_tree", false), ("multi_output_tree", true)])?
+        "seed" | "random_state" | "random_seed" => p.seed = whole(key, value, 0, 0x7fff_ffff_ffff_ffff)?
+        "seed_per_iteration" => p.seed_per_iteration = flag(key, value)?
+        "nthread" | "n_jobs" | "thread_count" => p.nthread = whole(key, value, 0, 4096)?
+        "verbosity" => p.verbosity = whole(key, value, 0, 3)?
+        "validate_parameters" => p.validate_parameters = flag(key, value)?
+        "device" => { if value != "cpu" { fail bad(key, value, "cpu, the only supported device") } }
+        "tree_method" => p.tree_method = choice(key, value, [("auto", .Auto), ("approx", .Approx), ("exact", .Exact), ("hist", .Hist)])?
+        "updater" | "updater_seq" => {
+            if value == "shotgun" || value == "coord_descent" { p.linear_shotgun = value == "shotgun" } else {
+                p.updaters = split_list(value)
+                for u in p.updaters { let _ = choice(key, u, [(name.clone(), true) for name in ["grow_colmaker", "grow_histmaker", "grow_quantile_histmaker", "prune", "refresh"]])? }
+            }
+        }
+        "process_type" => p.update_trees = choice(key, value, [("default", false), ("update", true)])?
+        "grow_policy" => p.grow_policy = choice(key, value, [("depthwise", .DepthWise), ("lossguide", .LossGuide), ("symmetric", .Symmetric), ("Depthwise", .DepthWise), ("Lossguide", .LossGuide), ("SymmetricTree", .Symmetric)])?
+        "eta" | "learning_rate" => {
+            p.eta = float(key, value, 0.0, inf)?
+            p.linear_eta = p.eta
+            p.symmetric_eta = .Some(p.eta)
+        }
+        "gamma" | "min_split_loss" => p.gamma = float(key, value, 0.0, inf)?
+        "max_depth" | "depth" => p.max_depth = whole(key, value, 0, any)?
+        "max_leaves" => p.max_leaves = whole(key, value, 0, any)?
+        "max_bin" | "border_count" => {
+            p.max_bin = whole(key, value, if key == "max_bin" { 2 } else { 1 }, any)?
+            p.symmetric_max_bin = .Some(p.max_bin)
+        }
+        "min_child_weight" => p.min_child_weight = float(key, value, 0.0, inf)?
+        "lambda" | "reg_lambda" | "l2_leaf_reg" => {
+            p.lambda = float(key, value, 0.0, inf)?
+            p.linear_lambda = p.lambda
+            p.symmetric_lambda = .Some(p.lambda)
+        }
+        "alpha" | "reg_alpha" => {
+            p.alpha = float(key, value, 0.0, inf)?
+            p.linear_alpha = p.alpha
+        }
+        "max_delta_step" => p.max_delta_step = float(key, value, 0.0, inf)?
+        "subsample" => {
+            p.subsample = float(key, value, 0.0, 1.0)?
+            p.symmetric_subsample = .Some(p.subsample)
+        }
+        "sampling_method" => p.sampling_method = choice(key, value, [("uniform", .Uniform), ("gradient_based", .GradientBased)])?
+        "colsample_bytree" => p.colsample_bytree = float(key, value, 0.0, 1.0)?
+        "colsample_bylevel" | "rsm" => p.colsample_bylevel = float(key, value, 0.0, 1.0)?
+        "colsample_bynode" => p.colsample_bynode = float(key, value, 0.0, 1.0)?
+        "multi_projection_ratio" => p.multi_projection_ratio = float(key, value, 0.0, 1.0)?
+        "num_parallel_tree" => p.num_parallel_tree = whole(key, value, 1, any)?
+        "refresh_leaf" => p.refresh_leaf = flag(key, value)?
+        "max_cat_to_onehot" => p.max_cat_to_onehot = whole(key, value, 1, 4294967295)?
+        "max_categories" => p.max_categories = whole(key, value, 0, 2147483647)?
+        "max_cat_threshold" => p.max_cat_threshold = whole(key, value, 1, any)?
+        "monotone_constraints" => {
+            p.monotone_constraints.clear()
+            for x in split_list(value) {
+                let c = std.num.parse_i32(x) catch { _ => fail bad(key, value, "a list of -1, 0 and 1") }
+                if c < -1 || c > 1 { fail bad(key, value, "a list of -1, 0 and 1") }
+                p.monotone_constraints.push(c)
+            }
+        }
+        "interaction_constraints" => p.interaction_constraints = parse_groups(key, value)?
+        "sparse_threshold" => p.sparse_threshold = float(key, value, 0.0, 1.0)?.to_f64()
+        "max_cached_hist_node" => p.max_cached_hist_node = whole(key, value, 1, 0x7fff_ffff_ffff_ffff)?
+        "debug_synchronize" => { let _ = flag(key, value)? }
+        "opt_dense_col" => p.opt_dense_col = float(key, value, 0.0, 1.0)?
+        "default_direction" => p.default_direction = choice(key, value, [("learn", .Learn), ("left", .Left), ("right", .Right)])?
+        "sample_type" => p.dart_weighted = choice(key, value, [("uniform", false), ("weighted", true)])?
+        "normalize_type" => p.dart_forest = choice(key, value, [("tree", false), ("forest", true)])?
+        "rate_drop" => p.rate_drop = float(key, value, 0.0, 1.0)?
+        "one_drop" => p.one_drop = flag(key, value)?
+        "skip_drop" => p.skip_drop = float(key, value, 0.0, 1.0)?
+        "tolerance" => p.tolerance = float(key, value, 0.0, inf)?
+        "feature_selector" => p.feature_selector = choice(key, value, [("cyclic", .Cyclic), ("shuffle", .Shuffle), ("thrifty", .Thrifty), ("greedy", .Greedy), ("random", .Random)])?
+        "top_k" => p.top_k = whole(key, value, 0, any)?
+        "scale_pos_weight" => p.scale_pos_weight = float(key, value, 0.0, inf)?
+        "huber_slope" => {
+            p.huber_slope = float(key, value, -inf, inf)?
+            if p.huber_slope == 0.0f32 { fail bad(key, value, "a number other than 0") }
+        }
+        "quantile_alpha" => p.quantile_alpha = parse_floats(key, value)?
+        "expectile_alpha" => p.expectile_alpha = parse_floats(key, value)?
+        "tweedie_variance_power" => p.tweedie_variance_power = float(key, value, 1.0, 2.0)?
+        "aft_loss_distribution" => p.aft_loss_distribution = choice(key, value, [("normal", .Normal), ("logistic", .Logistic), ("extreme", .Extreme)])?
+        "aft_loss_distribution_scale" => {
+            p.aft_loss_distribution_scale = float(key, value, 0.0, inf)?
+            if p.aft_loss_distribution_scale == 0.0f32 { fail bad(key, value, "a positive number") }
+        }
+        "lambdarank_pair_method" => p.lambdarank_topk = choice(key, value, [("mean", false), ("topk", true)])?
+        "lambdarank_num_pair_per_sample" => p.lambdarank_num_pair_per_sample = whole(key, value, 1, any)?
+        "lambdarank_unbiased" => p.lambdarank_unbiased = flag(key, value)?
+        "lambdarank_normalization" => p.lambdarank_normalization = flag(key, value)?
+        "lambdarank_score_normalization" => p.lambdarank_score_normalization = flag(key, value)?
+        "lambdarank_bias_norm" => p.lambdarank_bias_norm = float(key, value, 0.0, inf)?.to_f64()
+        "ndcg_exp_gain" => p.ndcg_exp_gain = flag(key, value)?
+
+        // The parameters that come from CatBoost.
+        "cat_encoding" => p.ctr = .Some(choice(key, value, [("partition", false), ("ctr", true)])?)
+        "one_hot_max_size" => p.one_hot_max_size = whole(key, value, 0, 255)?
+        "simple_ctr" => p.simple_ctr = orge.ctr.parse_specs(value)?
+        "combinations_ctr" => p.combinations_ctr = orge.ctr.parse_specs(value)?
+        "per_feature_ctr" => p.per_feature_ctr = orge.ctr.parse_per_feature(value)?
+        "ctr_target_border_count" => p.ctr_target_border_count = .Some(whole(key, value, 1, 254)?)
+        "max_ctr_complexity" => p.max_ctr_complexity = .Some(whole(key, value, 0, 15)?)
+        "counter_calc_method" => p.counter_full = choice(key, value, [("SkipTest", false), ("Full", true)])?
+        "ctr_leaf_count_limit" => p.ctr_leaf_count_limit = whole(key, value, 1, many)?
+        "store_all_simple_ctr" => p.store_all_simple_ctr = flag(key, value)?
+        "model_size_reg" => p.model_size_reg = float(key, value, 0.0, inf)?.to_f64()
+        "planned_rounds" => p.planned_rounds = whole(key, value, 1, many)?
+        "has_time" => p.has_time = flag(key, value)?
+        "permutation_count" => p.permutation_count = whole(key, value, 1, 1000)?
+        "fold_permutation_block" => p.fold_permutation_block = whole(key, value, 0, many)?
+        "boosting_type" => p.ordered_boosting = choice(key, value, [("Plain", false), ("Ordered", true)])?
+        "fold_len_multiplier" => {
+            p.fold_len_multiplier = float(key, value, 1.0, inf)?.to_f64()
+            if p.fold_len_multiplier <= 1.0 { fail bad(key, value, "a number above 1") }
+        }
+        "random_strength" => p.random_strength = float(key, value, 0.0, inf)?.to_f64()
+        "bootstrap_type" => p.bootstrap = .Some(choice(key, value, [("No", .No), ("Bayesian", .Bayesian), ("Bernoulli", .Bernoulli), ("MVS", .Mvs)])?)
+        "bagging_temperature" => p.bagging_temperature = float(key, value, 0.0, inf)?.to_f64()
+        "mvs_reg" => p.mvs_reg = .Some(float(key, value, 0.0, inf)?.to_f64())
+        "leaf_estimation_method" => p.leaf_estimation_newton = choice(key, value, [("Newton", true), ("Gradient", false)])?
+        "leaf_estimation_iterations" => p.leaf_estimation_iterations = whole(key, value, 1, 1000)?
+        "leaf_estimation_backtracking" => p.leaf_estimation_backtracking = choice(key, value, [("No", false), ("AnyImprovement", true)])?
+        "score_function" => p.score_l2 = choice(key, value, [("Cosine", false), ("L2", true)])?
+        "feature_border_type" => p.feature_border_type = orge.borders.Method.parse(value)?
+        "nan_mode" => p.nan_mode = choice(key, value, [("Min", .Min), ("Max", .Max), ("Forbidden", .Forbidden)])?
+        _ => fail orge.error("unknown parameter `$key`")
+    }
+}
+
+/// Whether training estimates the base score.
+pub fn Params.estimates_base(p: Params) -> bool { p.boost_from_average ?? (p.base_score.len() == 0) }
+
+/// Checks combinations that single values cannot show, for data with `cols` features.
+pub fn Params.check(p: Params, cols: u64) fails { orge.Error } {
+    let bad_float = p.eta.is_nan() || p.lambda.is_nan() || p.gamma.is_nan() || p.alpha.is_nan() || p.min_child_weight.is_nan()
+    if bad_float || p.eta < 0.0f32 || p.lambda < 0.0f32 || p.gamma < 0.0f32 || p.alpha < 0.0f32 || p.min_child_weight < 0.0f32 || p.max_delta_step < 0.0f32 {
+        fail orge.error("eta, gamma, lambda, alpha, min_child_weight and max_delta_step must not be negative or NaN")
+    }
+    for x in [p.subsample, p.colsample_bytree, p.colsample_bylevel, p.colsample_bynode] {
+        if !(x > 0.0f32 && x <= 1.0f32) { fail orge.error("sampling ratios must be above 0 and at most 1") }
+    }
+    if p.max_bin < 2 { fail orge.error("max_bin must be at least 2") }
+    if p.max_categories > 0 {
+        if p.booster == .GbLinear { fail orge.error("max_categories needs a tree booster") }
+        if p.uses_ctr() || p.grow_policy == .Symmetric { fail orge.error("max_categories does not go together with statistics of categories, which handle rare ones themselves: see ctr_leaf_count_limit") }
+    }
+    if p.num_parallel_tree == 0 { fail orge.error("num_parallel_tree must be positive") }
+    if p.monotone_constraints.len() > cols { fail orge.error("there are more monotone constraints than features") }
+    for g in p.interaction_constraints { for f in g {
+        if f >= cols { fail orge.error("an interaction constraint names feature $f, but there are $cols features") }
+    } }
+}

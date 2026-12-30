@@ -1,0 +1,686 @@
+/// Training objectives: gradients, starting scores and output transforms.
+/// The formulas follow XGBoost, including its `f32` and `f64` steps, so that models match.
+namespace orge.obj
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    SquaredError, SquaredLogError, SquaredLog1p, Logistic, Binary, LogitRaw, Hinge, PseudoHuber, AbsoluteError
+    Quantile, Expectile, Gamma, Tweedie, Normal, Poisson, SoftMax, SoftProb, Aft, Cox, RankNdcg, RankPairwise, RankMap
+    /// Gradients come from the caller.
+    Custom
+}
+
+/// A configured objective.
+pub struct Objective {
+    kind: Kind
+    /// The name used in model files and parameters.
+    name: str
+    num_class: u64
+    /// `scale_pos_weight`, `huber_slope`, `tweedie_variance_power` or the AFT scale.
+    knob: f32
+    /// The quantiles or expectiles; one output each.
+    alphas: Vec<f32>
+    dist: orge.param.Survival
+    rank: orge.rank.Options
+    /// What unbiased ranking has learned about positions.
+    bias: orge.rank.Bias
+}
+
+pub fn Objective.of(p: orge.param.Params) -> Objective fails { orge.Error } {
+    let o = Objective {
+        kind: .SquaredError, name: p.objective.clone(), num_class: p.num_class, knob: 0.0, alphas: [], dist: p.aft_loss_distribution,
+        rank: orge.rank.Options.of(p), bias: orge.rank.Bias.new(),
+    }
+    let n = p.objective
+    o.kind = match n {
+        "reg:squarederror" | "reg:linear" => .SquaredError
+        "reg:squaredlogerror" => .SquaredLogError
+        "reg:squaredlog1perror" => .SquaredLog1p
+        "reg:logistic" => .Logistic
+        "binary:logistic" => .Binary
+        "binary:logitraw" => .LogitRaw
+        "binary:hinge" => .Hinge
+        "reg:pseudohubererror" => .PseudoHuber
+        "reg:absoluteerror" => .AbsoluteError
+        "reg:quantileerror" => .Quantile
+        "reg:expectileerror" => .Expectile
+        "reg:gamma" => .Gamma
+        "reg:tweedie" => .Tweedie
+        "reg:normal" => .Normal
+        "count:poisson" => .Poisson
+        "multi:softmax" => .SoftMax
+        "multi:softprob" => .SoftProb
+        "survival:aft" => .Aft
+        "survival:cox" => .Cox
+        "rank:ndcg" => .RankNdcg
+        "rank:pairwise" => .RankPairwise
+        "rank:map" => .RankMap
+        _ => fail orge.error("unknown objective `$n`")
+    }
+    if o.kind == .SquaredError { o.name = "reg:squarederror" }
+    if o.is_logistic() { o.knob = p.scale_pos_weight }
+    if o.kind == .PseudoHuber { o.knob = p.huber_slope }
+    if o.kind == .Tweedie { o.knob = p.tweedie_variance_power }
+    if o.kind == .Aft { o.knob = p.aft_loss_distribution_scale }
+    if o.kind == .Quantile { o.alphas = p.quantile_alpha.clone() }
+    if o.kind == .Expectile { o.alphas = p.expectile_alpha.clone() }
+    if o.kind == .Quantile || o.kind == .Expectile {
+        if o.alphas.len() == 0 { fail orge.error("$n needs at least one alpha") }
+        for i in 0..o.alphas.len() {
+            if !(o.alphas[i] >= 0.0f32 && o.alphas[i] <= 1.0f32) { fail orge.error("alphas must be from 0 to 1") }
+            if o.kind == .Expectile && i > 0 && o.alphas[i] < o.alphas[i - 1] { fail orge.error("expectile alphas must be sorted") }
+        }
+    }
+    if (o.kind == .SoftMax || o.kind == .SoftProb) && p.num_class < 1 { fail orge.error("$n needs num_class") }
+    o
+}
+
+pub fn Objective.is_logistic(o: Objective) -> bool { o.kind == .Logistic || o.kind == .Binary || o.kind == .LogitRaw }
+
+pub fn Objective.is_rank(o: Objective) -> bool { o.kind == .RankNdcg || o.kind == .RankPairwise || o.kind == .RankMap }
+
+/// Whether every row's hessian is its weight, whatever the prediction.
+pub fn Objective.constant_hessian(o: Objective) -> bool { o.name == "reg:squarederror" }
+
+pub fn Objective.is_multiclass(o: Objective) -> bool { o.kind == .SoftMax || o.kind == .SoftProb }
+
+/// How many margins each row has.
+pub fn Objective.outputs(o: Objective, label_cols: u64) -> u64 {
+    match o.kind {
+        .SoftMax | .SoftProb => o.num_class
+        .Quantile | .Expectile => o.alphas.len()
+        .Normal => 2
+        .Aft | .Cox | .RankNdcg | .RankPairwise | .RankMap => 1
+        _ => if label_cols > 1 { label_cols } else { 1 }
+    }
+}
+
+/// The metric XGBoost reports when none is named.
+pub fn Objective.default_metric(o: Objective) -> str {
+    match o.kind {
+        .SquaredError | .Logistic | .Custom => "rmse"
+        .SquaredLogError | .SquaredLog1p => "rmsle"
+        .Binary | .LogitRaw => "logloss"
+        .Hinge => "error"
+        .PseudoHuber => "mphe"
+        .AbsoluteError => "mae"
+        .Quantile => "quantile"
+        .Expectile => "expectile"
+        .Gamma => "gamma-deviance"
+        .Tweedie => "tweedie-nloglik@${o.knob}"
+        .Normal => "normal-nloglik"
+        .Poisson => "poisson-nloglik"
+        .SoftMax | .SoftProb => "mlogloss"
+        .Aft => "aft-nloglik"
+        .Cox => "cox-nloglik"
+        .RankNdcg | .RankPairwise => if o.rank.topk { "ndcg@${o.rank.pairs}" } else { "ndcg" }
+        .RankMap => if o.rank.topk { "map@${o.rank.pairs}" } else { "map" }
+    }
+}
+
+/// Checks labels, weights and bounds before training.
+pub fn Objective.check(o: Objective, m: orge.data.Meta, rows: u64) fails { orge.Error } {
+    if o.kind == .Custom { return }
+    if o.kind == .Aft {
+        if m.lower_bound.len() != rows || m.upper_bound.len() != rows { fail orge.error("survival:aft needs label_lower_bound and label_upper_bound") }
+        for i in 0..rows {
+            let (a, b) = (m.lower_bound[i], m.upper_bound[i])
+            if a.is_nan() || b.is_nan() || a < 0.0f32 || b < a { fail orge.error("row $i has invalid survival bounds") }
+        }
+    } else if m.labels.len() == 0 { fail orge.error("training needs labels") }
+    if o.outputs(m.label_cols) != m.label_cols && m.label_cols > 1 { fail orge.error("${o.name} takes a single label column") }
+    if !o.is_rank() && m.weights_by_group(rows) && m.weights.len() != 0 { fail orge.error("${o.name} needs one weight per row") }
+    let total = 0.0
+    for w in m.weights { total += w.to_f64() }
+    if m.weights.len() != 0 && !(total > 0.0) { fail orge.error("at least one weight must be positive") }
+    for y in m.labels {
+        let ok = match o.kind {
+            .Logistic | .Binary | .LogitRaw => y >= 0.0f32 && y <= 1.0f32
+            .Hinge => y == 0.0f32 || y == 1.0f32
+            .SquaredLogError | .SquaredLog1p => y > -1.0f32
+            .Poisson | .Tweedie => y >= 0.0f32
+            .Gamma => y > 0.0f32
+            .SoftMax | .SoftProb => y >= 0.0f32 && y < o.num_class.to_f32() && y.floor() == y
+            .RankNdcg => !o.rank.exp_gain || (y >= 0.0f32 && y <= 31.0f32 && y.floor() == y)
+            .RankMap => y == 0.0f32 || y == 1.0f32
+            _ => true
+        }
+        if !ok { fail orge.error("label $y is not valid for ${o.name}") }
+    }
+}
+
+priv fn weight(m: orge.data.Meta, i: u64) -> f32 { if m.weights.len() == 0 { 1.0 } else { m.weights[i] } }
+
+// The mean of each label column after `f`, as f32 of an f64 sum.
+priv fn means(m: orge.data.Meta, rows: u64, f: f32 -> f32) -> Vec<f32> {
+    let total = 0.0
+    for w in m.weights { total += w.to_f64() }
+    let out: Vec<f32> = []
+    for k in 0..m.label_cols {
+        let sum = 0.0
+        for i in 0..rows {
+            let y = f(m.labels[i * m.label_cols + k]).to_f64()
+            sum += if m.weights.len() == 0 { y / rows.to_f64() } else { y / total * m.weights[i].to_f64() }
+        }
+        out.push(sum.to_f32())
+    }
+    out
+}
+
+/// The single step that a tree without splits would take: minus the gradient sum over the hessian sum.
+priv fn stump(gpair: [f32], outputs: u64) -> Vec<f32> {
+    let rows = gpair.len() / 2 / outputs
+    let out: Vec<f32> = []
+    for k in 0..outputs {
+        let (g, h) = (0.0f64, 0.0f64)
+        for i in 0..rows {
+            g += gpair[2 * (i * outputs + k)].to_f64()
+            h += gpair[2 * (i * outputs + k) + 1].to_f64()
+        }
+        out.push(if h <= 0.0 { 0.0f32 } else { (-g / h).to_f32() })
+    }
+    out
+}
+
+/// The smallest label whose cumulative weight reaches `alpha` of the total.
+priv fn weighted_quantile(m: orge.data.Meta, rows: u64, k: u64, alpha: f32) -> f32 {
+    let xs: Vec<(f32, f32)> = []
+    let total = 0.0
+    for i in 0..rows {
+        let w = weight(m, i)
+        if w > 0.0f32 { xs.push((m.labels[i * m.label_cols + k], w)) }
+        total += w.to_f64()
+    }
+    if xs.len() == 0 { return 0.0 }
+    xs.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    if alpha == 0.0f32 { return xs[0].0 }
+    if alpha == 1.0f32 { return xs[xs.len() - 1].0 }
+    let rank = alpha.to_f64() * total
+    let sum = 0.0
+    for x in xs {
+        sum += x.1.to_f64()
+        if sum >= rank { return x.0 }
+    }
+    xs[xs.len() - 1].0
+}
+
+/// The constant prediction to start from, one value per output, on the scale of [[Objective.transform]].
+pub fn Objective.estimate(mut o: Objective, m: orge.data.Meta, rows: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let k = o.outputs(m.label_cols)
+    let zeros = Vec.filled<f32>(k, 0.0f32)
+    if rows == 0 { return zeros }
+    match o.kind {
+        .SquaredError | .Poisson | .Gamma | .Tweedie => means(m, rows, { y => y })
+        .Logistic | .Binary | .LogitRaw => {
+            let out: Vec<f32> = []
+            if (o.knob - 1.0f32).abs() <= orge.num.RT_EPS { out = means(m, rows, { y => y }) } else {
+                let gpair: Vec<f32> = []
+                for i in 0..m.labels.len() {
+                    let y = m.labels[i]
+                    let w = weight(m, i / m.label_cols)
+                    if y == 1.0f32 { w *= o.knob }
+                    gpair.push(-y * w)
+                    gpair.push(w)
+                }
+                out = stump(gpair, k)
+            }
+            if o.kind == .LogitRaw { for i in 0..out.len() { out[i] = safe_logit(out[i]) } }
+            out
+        }
+        .SquaredLogError | .SquaredLog1p => {
+            let out = means(m, rows, { y => orge.num.log1p(y) })
+            for i in 0..out.len() { out[i] = std.f64.min(std.f64.expm1(out[i].to_f64()), std.f32.MAX.to_f64()).to_f32() }
+            out
+        }
+        .Hinge => [if x > 0.5f32 { 1.0f32 } else if x < 0.5f32 { -1.0f32 } else { 0.0f32 } for x in means(m, rows, { y => y })]
+        .AbsoluteError => [weighted_quantile(m, rows, j, 0.5) for j in 0..k]
+        .Quantile => [weighted_quantile(m, rows, 0, a) for a in o.alphas]
+        .PseudoHuber => {
+            let gpair = Vec.filled<f32>(2 * rows * k, 0.0f32)
+            let rng = orge.num.Mt19937.new(0)
+            o.gradients(Vec.filled<f32>(rows * k, 0.0f32), m, rows, mut rng, mut gpair)
+            stump(gpair, k)
+        }
+        .Expectile => {
+            let mean = means(m, rows, { y => y })[0]
+            let gpair: Vec<f32> = Vec.with_capacity(2 * rows * k)
+            for i in 0..rows {
+                for a in o.alphas {
+                    let d = mean - m.labels[i]
+                    let s = if d >= 0.0f32 { 1.0f32 - a } else { a }
+                    gpair.push(s * d * weight(m, i))
+                    gpair.push(s * weight(m, i))
+                }
+            }
+            let out = stump(gpair, k)
+            for j in 0..k {
+                out[j] += mean
+                if j > 0 && out[j] < out[j - 1] { out[j] = out[j - 1] }
+            }
+            out
+        }
+        .Normal => {
+            let mean = means(m, rows, { y => y })[0]
+            let (sum, total) = (0.0f64, 0.0f64)
+            for i in 0..rows {
+                let d = m.labels[i].to_f64() - mean.to_f64()
+                let w = weight(m, i).to_f64()
+                sum += w * d * d
+                total += w
+            }
+            [mean, std.f64.ln(sum / total + std.f32.EPSILON.to_f64()).to_f32()]
+        }
+        .SoftMax | .SoftProb => {
+            let out = zeros
+            let total = 0.0
+            for i in 0..rows {
+                out[m.labels[i].to_u64()] += weight(m, i)
+                total += weight(m, i).to_f64()
+            }
+            let mean = 0.0f32
+            for j in 0..k {
+                out[j] = orge.num.ln((out[j].to_f64() / total).to_f32() + orge.num.RT_EPS)
+                mean += out[j] / k.to_f32()
+            }
+            for j in 0..k { out[j] -= mean }
+            out
+        }
+        .Aft => [0.5f32]
+        .Cox => [1.0f32]
+        .RankNdcg | .RankPairwise | .RankMap => zeros
+        .Custom => Vec.filled<f32>(k, 0.5f32)
+    }
+}
+
+priv fn safe_logit(p: f32) -> f32 {
+    let e = orge.num.RT_EPS
+    orge.num.logit(if p < e { e } else if p > 1.0f32 - e { 1.0f32 - e } else { p })
+}
+
+/// Turns starting scores from the output scale into margins.
+pub fn Objective.to_margin(o: Objective, base: Vec<f32>) -> Vec<f32> fails { orge.Error } {
+    let out = base.clone()
+    for i in 0..out.len() {
+        let x = base[i]
+        let e = orge.num.RT_EPS
+        out[i] = match o.kind {
+            .Logistic | .Binary => {
+                if !(x >= 0.0f32 && x <= 1.0f32) { fail orge.error("base_score must be from 0 to 1 for ${o.name}") }
+                safe_logit(x)
+            }
+            .SquaredLog1p => {
+                if !(x > -1.0f32) { fail orge.error("base_score must be above -1 for ${o.name}") }
+                orge.num.log1p(x)
+            }
+            .Poisson | .Tweedie | .Cox => orge.num.ln(if x > e { x } else { e })
+            .Gamma | .Aft => {
+                if !(x > 0.0f32) { fail orge.error("base_score must be positive for ${o.name}") }
+                orge.num.ln(x)
+            }
+            .Expectile => if i == 0 { x } else { orge.num.softplus_inv(x - base[i - 1] - e) }
+            _ => x
+        }
+    }
+    out
+}
+
+/// Whether [[Objective.transform]] leaves margins as they are.
+pub fn Objective.is_identity(o: Objective) -> bool {
+    match o.kind {
+        .SquaredError | .SquaredLogError | .LogitRaw | .PseudoHuber | .AbsoluteError | .Normal | .RankNdcg | .RankPairwise | .RankMap | .Custom => true
+        _ => false
+    }
+}
+
+/// Turns margins of `outputs` values per row into predictions. `multi:softmax` returns one class index per row.
+/// With `for_metric`, the values are what the metrics expect.
+pub fn Objective.transform(o: Objective, move margins: Vec<f32>, outputs: u64, for_metric: bool = false) -> Vec<f32> needs { std.tasks.Tasks } {
+    if o.is_identity() || (for_metric && o.kind == .Aft) || outputs == 0 { return margins }
+    if o.kind == .SoftMax && !for_metric {
+        return [orge.num.argmax(margins[i * outputs..(i + 1) * outputs]).to_f32() for i in 0..margins.len() / outputs]
+    }
+    std.tasks.par_for_chunks_mut(mut margins, 4096 * outputs) { _c, mut xs => o.transform_rows(outputs, mut xs) }
+    margins
+}
+
+/// Transforms the margins of whole rows in place. A softmax gives probabilities here, not the class.
+pub fn Objective.transform_rows(o: Objective, outputs: u64, mut xs: [f32]) {
+    if o.is_identity() || outputs == 0 { return }
+    match o.kind {
+        .SoftMax | .SoftProb => for i in 0..xs.len() / outputs { orge.num.softmax(mut xs[i * outputs..(i + 1) * outputs]) }
+        .Quantile => for i in 0..xs.len() / outputs { std.slice.sort_f32(mut xs[i * outputs..(i + 1) * outputs]) }
+        .Expectile => for i in 0..xs.len() / outputs {
+            let p = xs[i * outputs]
+            for j in 1..outputs {
+                p += orge.num.RT_EPS + orge.num.softplus(xs[i * outputs + j])
+                xs[i * outputs + j] = p
+            }
+        }
+        .Logistic | .Binary => for i in 0..xs.len() { xs[i] = orge.num.sigmoid(xs[i]) }
+        .Hinge => for i in 0..xs.len() { xs[i] = if xs[i] > 0.0f32 { 1.0 } else { 0.0 } }
+        .SquaredLog1p => for i in 0..xs.len() {
+            let v = orge.num.expm1(xs[i])
+            xs[i] = if v > std.f32.MAX { std.f32.MAX } else if v < -0.99999994f32 { -0.99999994 } else { v }
+        }
+        _ => for i in 0..xs.len() { xs[i] = orge.num.exp(xs[i]) }
+    }
+}
+
+const CHUNK: u64 = 4096
+
+// The gradient and hessian of one row at margin `x`.
+priv trait Loss { fn pair(l: Self, x: f32, y: f32, w: f32) -> (f32, f32) }
+
+@derive(Copy)
+priv struct SquaredLoss {}
+
+impl Loss for SquaredLoss {
+    @inline(always)
+    fn pair(l: SquaredLoss, p: f32, y: f32, w: f32) -> (f32, f32) {
+        ((p - y) * w, w)
+    }
+}
+
+@derive(Copy)
+priv struct SquaredLogLoss {}
+
+impl Loss for SquaredLogLoss {
+    @inline(always)
+    fn pair(l: SquaredLogLoss, p0: f32, y: f32, w: f32) -> (f32, f32) {
+        let p = std.f32.max(p0, -1.0f32 + 1.0e-6f32)
+        let d = orge.num.log1p(p) - orge.num.log1p(y)
+        let h = (-orge.num.log1p(p) + orge.num.log1p(y) + 1.0f32) / ((p + 1.0f32) * (p + 1.0f32))
+        (d / (p + 1.0f32) * w, std.f32.max(h, 1.0e-6f32) * w)
+    }
+}
+
+@derive(Copy)
+priv struct SquaredLog1pLoss {}
+
+impl Loss for SquaredLog1pLoss {
+    @inline(always)
+    fn pair(l: SquaredLog1pLoss, p: f32, y: f32, w: f32) -> (f32, f32) {
+        ((p - orge.num.log1p(y)) * w, w)
+    }
+}
+
+@derive(Copy)
+priv struct LogisticLoss { knob: f32 }
+
+impl Loss for LogisticLoss {
+    @inline(always)
+    fn pair(l: LogisticLoss, x: f32, y: f32, w0: f32) -> (f32, f32) {
+        let p = orge.num.sigmoid(x)
+        let w = if y == 1.0f32 { w0 * l.knob } else { w0 }
+        ((p - y) * w, std.f32.max(p * (1.0f32 - p), 1.0e-16f32) * w)
+    }
+}
+
+@derive(Copy)
+priv struct HingeLoss {}
+
+impl Loss for HingeLoss {
+    @inline(always)
+    fn pair(l: HingeLoss, x: f32, y0: f32, w: f32) -> (f32, f32) {
+        let y = y0 * 2.0f32 - 1.0f32
+        if x * y < 1.0f32 { (-y * w, w) } else { (0.0f32, std.f32.MIN_POSITIVE) }
+    }
+}
+
+@derive(Copy)
+priv struct HuberLoss { knob: f32 }
+
+impl Loss for HuberLoss {
+    @inline(always)
+    fn pair(l: HuberLoss, p: f32, y: f32, w: f32) -> (f32, f32) {
+        let z = p - y
+        let h = l.knob.abs() / std.f32.hypot(l.knob, z)
+        (z * h * w, h * w)
+    }
+}
+
+@derive(Copy)
+priv struct PoissonLoss {}
+
+impl Loss for PoissonLoss {
+    @inline(always)
+    fn pair(l: PoissonLoss, x: f32, y: f32, w: f32) -> (f32, f32) {
+        let mu = orge.num.exp(x)
+        ((mu - y) * w, (2.0f32 * mu + y) * w / 3.0f32)
+    }
+}
+
+@derive(Copy)
+priv struct GammaLoss {}
+
+impl Loss for GammaLoss {
+    @inline(always)
+    fn pair(l: GammaLoss, x: f32, y: f32, w: f32) -> (f32, f32) {
+        let r = y / orge.num.exp(x)
+        ((1.0f32 - r) * w, (2.0f32 * r + 1.0f32) / 3.0f32 * w)
+    }
+}
+
+@derive(Copy)
+priv struct TweedieLoss { knob: f32 }
+
+impl Loss for TweedieLoss {
+    @inline(always)
+    fn pair(l: TweedieLoss, x: f32, y: f32, w: f32) -> (f32, f32) {
+        let a = y * orge.num.exp((1.0f32 - l.knob) * x)
+        let b = orge.num.exp((2.0f32 - l.knob) * x)
+        ((b - a) * w, (l.knob * a + (3.0f32 - l.knob) * b) * w / 3.0f32)
+    }
+}
+
+// Fills the pairs of each value from its margin, label and weight.
+priv fn each<L: Loss + std.Shareable>(margins: [f32], m: orge.data.Meta, outputs: u64, mut out: [f32], loss: L) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut out, 2 * outputs * CHUNK) { c, mut gh =>
+        let from = c * CHUNK * outputs
+        for i in 0..gh.len() / 2 {
+            let w = if m.weights.len() == 0 { 1.0f32 } else { m.weights[(from + i) / outputs] }
+            let (g, h) = loss.pair(margins[from + i], m.labels[from + i], w)
+            gh[2 * i] = g
+            gh[2 * i + 1] = h
+        }
+    }
+}
+
+/// Computes a gradient and a hessian for every row and output into `out`, given margins of [[Objective.outputs]] per row.
+pub fn Objective.gradients(mut o: Objective, margins: [f32], m: orge.data.Meta, rows: u64, mut rng: orge.num.Mt19937, mut out: [f32]) needs { std.tasks.Tasks } {
+    let k = o.outputs(m.label_cols)
+    let knob = o.knob
+    match o.kind {
+        .SquaredError => each(margins, m, k, mut out, SquaredLoss {})
+        .SquaredLogError => each(margins, m, k, mut out, SquaredLogLoss {})
+        .SquaredLog1p => each(margins, m, k, mut out, SquaredLog1pLoss {})
+        .Logistic | .Binary | .LogitRaw => each(margins, m, k, mut out, LogisticLoss { knob })
+        .Hinge => each(margins, m, k, mut out, HingeLoss {})
+        .PseudoHuber => each(margins, m, k, mut out, HuberLoss { knob })
+        .Poisson => each(margins, m, k, mut out, PoissonLoss {})
+        .Gamma => each(margins, m, k, mut out, GammaLoss {})
+        .Tweedie => each(margins, m, k, mut out, TweedieLoss { knob })
+        .AbsoluteError => {
+            let scale = residual_scale(margins, m, rows, k)
+            std.tasks.par_for_chunks_mut(mut out, 2 * k * CHUNK) { c, mut gh =>
+                let from = c * CHUNK * k
+                for i in 0..gh.len() / 2 {
+                    let s = scale[(from + i) % k]
+                    let r = margins[from + i] - m.labels[from + i]
+                    let norm = std.f32.hypot(s, r)
+                    let curve = if norm > 0.0f32 { s / norm } else { 1.0f32 }
+                    let w = weight(m, (from + i) / k)
+                    gh[2 * i] = w * r * curve
+                    gh[2 * i + 1] = w * curve
+                }
+            }
+        }
+        .Quantile => {
+            let scale = residual_scale(margins, m, rows, k)
+            let alphas = o.alphas.clone()
+            std.tasks.par_for_chunks_mut(mut out, 2 * k * CHUNK) { c, mut gh =>
+                let from = c * CHUNK * k
+                for i in 0..gh.len() / 2 {
+                    let (row, j) = ((from + i) / k, (from + i) % k)
+                    let w = weight(m, row)
+                    let s = scale[j]
+                    if !(s > 0.0f32) || w == 0.0f32 {
+                        gh[2 * i] = 0.0
+                        gh[2 * i + 1] = 0.0
+                        continue
+                    }
+                    let x = (margins[from + i] - m.labels[row]) / (0.04f32 * s)
+                    let t = std.f32.tanh(x)
+                    let ratio = std.f32.max(if x == 0.0f32 { 1.0f32 } else { t / x }, 3.0e-4f32)
+                    gh[2 * i] = w * (0.5f32 * s * (t + 1.0f32 - 2.0f32 * alphas[j]))
+                    gh[2 * i + 1] = w * (0.5f32 / 0.04f32 * ratio)
+                }
+            }
+        }
+        .Expectile => {
+            let alphas = o.alphas.clone()
+            std.tasks.par_for_chunks_mut(mut out, 2 * k * CHUNK) { c, mut gh =>
+                for i in 0..gh.len() / 2 / k {
+                    let row = c * CHUNK + i
+                    expectile_row(margins[row * k..(row + 1) * k], m.labels[row], weight(m, row), alphas, mut gh[2 * k * i..2 * k * (i + 1)])
+                }
+            }
+        }
+        .Normal => std.tasks.par_for_chunks_mut(mut out, 4 * CHUNK) { c, mut gh =>
+            for i in 0..gh.len() / 4 {
+                let row = c * CHUNK + i
+                normal_row(margins[2 * row], margins[2 * row + 1], m.labels[row], weight(m, row), mut gh[4 * i..4 * i + 4])
+            }
+        }
+        .SoftMax | .SoftProb => std.tasks.par_for_chunks_mut(mut out, 2 * k * CHUNK) { c, mut gh =>
+            for i in 0..gh.len() / 2 / k {
+                let row = c * CHUNK + i
+                softmax_row(margins[row * k..(row + 1) * k], m.labels[row], weight(m, row), mut gh[2 * k * i..2 * k * (i + 1)])
+            }
+        }
+        .Aft => {
+            let dist = o.dist
+            std.tasks.par_for_chunks_mut(mut out, 2 * CHUNK) { c, mut gh =>
+                for i in 0..gh.len() / 2 {
+                    let row = c * CHUNK + i
+                    let (g, h) = orge.survival.gradient(dist, m.lower_bound[row].to_f64(), m.upper_bound[row].to_f64(), margins[row].to_f64(), knob.to_f64())
+                    let w = weight(m, row)
+                    gh[2 * i] = g.to_f32() * w
+                    gh[2 * i + 1] = h.to_f32() * w
+                }
+            }
+        }
+        .Cox => cox(margins, m, mut out)
+        .RankNdcg => orge.rank.gradients(.Ndcg, o.rank, mut o.bias, margins, m, rows, mut rng, mut out)
+        .RankPairwise => orge.rank.gradients(.Pairwise, o.rank, mut o.bias, margins, m, rows, mut rng, mut out)
+        .RankMap => orge.rank.gradients(.Map, o.rank, mut o.bias, margins, m, rows, mut rng, mut out)
+        .Custom => {}
+    }
+}
+
+// The squared weighted mean of the residuals' square roots, per output.
+priv fn residual_scale(margins: [f32], m: orge.data.Meta, rows: u64, k: u64) -> Vec<f32> {
+    let total = 0.0
+    for i in 0..rows { total += weight(m, i).to_f64() }
+    let out: Vec<f32> = []
+    for j in 0..k {
+        let sum = 0.0
+        for i in 0..rows {
+            let y = if m.label_cols == k { m.labels[i * k + j] } else { m.labels[i] }
+            sum += (weight(m, i) * (margins[i * k + j] - y).abs().sqrt()).to_f64()
+        }
+        let mean = if total > 0.0 { sum / total } else { 0.0 }
+        out.push((mean * mean).to_f32())
+    }
+    out
+}
+
+priv fn expectile_row(x: [f32], y: f32, w: f32, alphas: Vec<f32>, mut out: [f32]) {
+    for j in 0..alphas.len() {
+        let p = x[0]
+        let (g, h) = (0.0f32, 0.0f32)
+        for k in 0..alphas.len() {
+            if k > 0 { p += orge.num.RT_EPS + orge.num.softplus(x[k]) }
+            if k < j { continue }
+            let d = p - y
+            let s = if d >= 0.0f32 { 1.0f32 - alphas[k] } else { alphas[k] }
+            g += s * d * w
+            h += s * w
+        }
+        let scale = if j == 0 { 1.0f32 } else { orge.num.sigmoid(x[j]) }
+        out[2 * j] = scale * g
+        out[2 * j + 1] = scale * scale * h
+    }
+}
+
+priv fn normal_row(mean: f32, log_var: f32, y: f32, w0: f32, mut out: [f32]) {
+    let w = w0.to_f64()
+    let r = mean.to_f64() - y.to_f64()
+    let limit = std.f64.ln(std.f32.MAX.to_f64())
+    let precision = std.f64.exp(std.f64.clamp(-log_var.to_f64(), -limit, limit))
+    let s = (r * r + std.f32.EPSILON.to_f64()) * precision
+    finite_pair(w * r * precision, w * precision, mut out[0..2])
+    finite_pair(w * (0.5 * (1.0 - s)), w * ((1.0 + 2.0 * s) / 6.0), mut out[2..4])
+}
+
+// Scales a pair down when it would not fit f32 sums.
+priv fn finite_pair(g: f64, h: f64, mut out: [f32]) {
+    let limit = std.f32.MAX.to_f64().sqrt() / 2.0
+    let size = std.f64.max(g.abs(), h)
+    let scale = if size > limit { limit / size } else { 1.0 }
+    out[0] = (g * scale).to_f32()
+    out[1] = (h * scale).to_f32()
+}
+
+priv fn softmax_row(x: [f32], y: f32, w: f32, mut out: [f32]) {
+    let top = std.f32.MIN
+    for v in x { top = std.f32.max(v, top) }
+    let sum = 0.0
+    for v in x { sum += orge.num.exp(v - top).to_f64() }
+    for j in 0..x.len() {
+        let p = orge.num.exp(x[j] - top) / sum.to_f32()
+        let g = if y == j.to_f32() { p - 1.0f32 } else { p }
+        out[2 * j] = g * w
+        out[2 * j + 1] = std.f32.max(g.abs() * w, 1.0e-16f32)
+    }
+}
+
+/// Rows ordered by the absolute value of their label.
+pub fn order_by_time(labels: Vec<f32>) -> Vec<u32> {
+    let order: Vec<u32> = [i.to_u32() for i in 0..labels.len()]
+    order.sort_by { a, b =>
+        let (x, y) = (labels[a.to_u64()].abs(), labels[b.to_u64()].abs())
+        if x < y { .Less } else if x > y { .Greater } else { .Equal }
+    }
+    order
+}
+
+// Cox's partial likelihood with Breslow's treatment of ties. A negative label is a censored time.
+priv fn cox(margins: [f32], m: orge.data.Meta, mut out: [f32]) {
+    let order = order_by_time(m.labels)
+    let at_risk = 0.0
+    // Rounded to f32 as in XGBoost; the rounding matters for the last rows, whose risk sets are small.
+    for i in order { at_risk += std.f64.exp(margins[i.to_u64()].to_f64()).to_f32().to_f64() }
+    let (r, s, last_exp, last_time, passed) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for x in order {
+        let i = x.to_u64()
+        let e = std.f64.exp(margins[i].to_f64())
+        let w = weight(m, i).to_f64()
+        let y = m.labels[i].to_f64()
+        passed += last_exp
+        if last_time < y.abs() {
+            at_risk -= passed
+            passed = 0.0
+        }
+        if y > 0.0 {
+            r += 1.0 / at_risk
+            s += 1.0 / (at_risk * at_risk)
+        }
+        let g = e * r - if y > 0.0 { 1.0 } else { 0.0 }
+        let h = e * r - e * e * s
+        out[2 * i] = (g * w).to_f32()
+        out[2 * i + 1] = (h * w).to_f32()
+        last_time = y.abs()
+        last_exp = e
+    }
+}

@@ -1,0 +1,7 @@
+namespace orge.dump
+
+test "feature maps may have names beyond ASCII and any white space" {
+    let m = FeatureMap.parse("0 größe q\r\n1\ttuổi int\n\n2 màu c")?
+    assert m.names == ["größe", "tuổi", "màu"]
+    assert m.types == [orge.data.FeatureType.Quantitative, orge.data.FeatureType.Integer, orge.data.FeatureType.Categorical]
+}

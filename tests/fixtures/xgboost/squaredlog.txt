@@ -1,0 +1,7 @@
+max_depth=3
+seed=1
+nthread=1
+objective=reg:squaredlogerror
+label=pos
+=0.21114617465196825
+json

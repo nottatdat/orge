@@ -1,0 +1,600 @@
+/// Boosting.
+namespace orge.train
+
+@derive(Copy, Eq)
+priv enum Step { Hist, Approx, Exact, Prune, Refresh }
+
+/// The state of a training run. Build one with [[Trainer.new]], then call [[Trainer.update]] once per round.
+pub struct Trainer {
+    params: orge.param.Params
+    model: orge.model.Model
+    /// The current margins of the training rows.
+    margins: Vec<f32>
+    metrics: Vec<orge.metric.Metric>
+    priv rng: orge.num.Mt19937
+    priv steps: Vec<Step>
+    // What the tree method or booster needs of the training data: one element where it applies, otherwise none.
+    priv bins: Vec<orge.bins.Bins>
+    priv growers: Vec<orge.grow.Grower>
+    priv sorted: Vec<orge.exact.Sorted>
+    priv columns: Vec<orge.bins.Columns>
+    priv linear: Vec<orge.linear.State>
+    priv symmetric: Vec<orge.symmetric.State>
+    priv gpair: Vec<f32>
+    // Trees that `process_type=update` has not reached yet, by position; taken ones are empty.
+    priv waiting: Vec<orge.tree.Tree>
+    priv dropped: Vec<u64>
+    priv round: u64
+    // The training data with target statistics as further columns, for the other growers.
+    // With `max_categories`, the data without the rare categories, if anything reads values after the first round.
+    priv wide: Vec<orge.data.Dataset>
+    // For tree_method=approx with `max_categories`: the values to quantize again.
+    priv ranked: Vec<orge.data.Matrix>
+    // Evaluation rows that counters include.
+    priv also: Vec<orge.data.Matrix>
+    // Whether the first round still has to prepare the target statistics.
+    priv pending: bool
+    // Buffers that every tree needs: the gradient pairs of one output (of all for vector leaves), and each row's leaf value.
+    priv column: Vec<f32> = []
+    priv row_values: Vec<std.sync.Atomic<u32>> = []
+}
+
+/// The value of one metric on one dataset.
+@derive(Eq, Show)
+pub struct Score { data: str, metric: str, value: f64, maximize: bool }
+
+/// A dataset to evaluate after each round, with the margins computed so far.
+pub struct Watch { name: str, margins: Vec<f32>, priv trees: u64 }
+
+pub fn Watch.new(name: str) -> Watch { Watch { name: name.clone(), margins: [], trees: 0 } }
+
+priv fn steps_of(p: orge.param.Params) -> Vec<Step> fails { orge.Error } {
+    if p.updaters.len() == 0 {
+        if p.update_trees { fail orge.error("process_type=update needs the updaters `refresh` or `prune`") }
+        return match p.tree_method {
+            .Exact => [.Exact, .Prune]
+            .Approx => [.Approx]
+            _ => [.Hist]
+        }
+    }
+    let out: Vec<Step> = []
+    for u in p.updaters {
+        out.push(match u {
+            "grow_quantile_histmaker" => .Hist
+            "grow_histmaker" => .Approx
+            "grow_colmaker" => .Exact
+            "prune" => .Prune
+            "refresh" => .Refresh
+            _ => fail orge.error("unknown tree updater `$u`")
+        })
+    }
+    for i in 0..out.len() {
+        let changes = out[i] == .Prune || out[i] == .Refresh
+        if changes != (i > 0 || p.update_trees) {
+            fail orge.error(if changes { "`${p.updaters[i]}` changes trees and cannot come first unless process_type=update" } else { "`${p.updaters[i]}` can only come first, and not with process_type=update" })
+        }
+    }
+    out
+}
+
+/// The margins of quantized training data, from the bins.
+priv fn margins_of(m: orge.model.Model, f: orge.predict.Forest, d: orge.data.Dataset, bins: Vec<orge.bins.Bins>, file: [u8], mut out: Vec<f32>) needs { std.tasks.Tasks } fails { orge.Error } {
+    if !d.x.is_hollow() { return f.add_to(d.x, mut out) }
+    let k = m.outputs()
+    let at: u64 = 0
+    while at < d.x.rows() {
+        let end = if at + 65536 < d.x.rows() { at + 65536 } else { d.x.rows() }
+        let part = std.slice.to_vec(out[at * k..end * k])
+        f.add_to(bins[0].rows_between(d.meta, file, at, end)?, mut part)
+        let _ = std.slice.copy_from(mut out[at * k..end * k], part)
+        at = end
+    }
+}
+
+priv fn check_file(b: orge.bins.Bins, file: [u8]) fails { orge.Error } {
+    if b.needs_file() && file.len() < b.file_len() { fail orge.error("the bins are in a file of ${b.file_len()} bytes, but ${file.len()} bytes were given") }
+}
+
+/// Prepares training: checks everything, estimates the starting score and quantizes the features.
+/// To continue from an earlier model, pass it as `from`.
+pub fn Trainer.new(p: orge.param.Params, d: orge.data.Dataset, move from: Option<orge.model.Model> = .None) -> Trainer needs { std.tasks.Tasks } fails { orge.Error } {
+    if d.x.is_hollow() { fail orge.error("quantized data needs Trainer.quantized") }
+    provide { orge.Threads(p.nthread) } { prepare(p, d, move from, .None, [])? }
+}
+
+/// Prepares training on data that [[orge.batches.Builder]] has quantized. Pass `q.data` to the other functions.
+/// If the bins are in a file, every call needs the bytes of that file.
+pub fn Trainer.quantized(p: orge.param.Params, d: orge.data.Dataset, move bins: orge.bins.Bins, file: [u8] = [], move from: Option<orge.model.Model> = .None) -> Trainer needs { std.tasks.Tasks } fails { orge.Error } {
+    if p.booster == .GbLinear || p.update_trees || p.tree_method == .Approx || p.tree_method == .Exact || p.updaters.len() > 0 { fail orge.error("quantized data supports only new trees with tree_method=hist") }
+    if bins.rows != d.x.rows() || bins.cols != d.x.cols() { fail orge.error("the bins do not belong to this data") }
+    if p.max_bin != bins.max_bin { fail orge.error("the data was quantized with max_bin=${bins.max_bin}, but the parameters say ${p.max_bin}") }
+    check_file(bins, file)?
+    provide { orge.Threads(p.nthread) } {
+        bins.pack()
+        prepare(p, d, move from, .Some(move bins), file)?
+    }
+}
+
+priv fn prepare(p: orge.param.Params, d: orge.data.Dataset, move from: Option<orge.model.Model>, move ready: Option<orge.bins.Bins>, file: [u8]) -> Trainer needs { std.tasks.Tasks } fails { orge.Error } {
+    p.check(d.x.cols())?
+    if d.x.rows() == 0 { fail orge.error("the training data has no rows") }
+    let metrics: Vec<orge.metric.Metric> = [orge.metric.Metric.parse(name, p)? for name in p.eval_metric]
+    let fresh = orge.model.Model.new(p, d.x.cols(), d.meta.label_cols)?
+    if metrics.len() == 0 && !p.disable_default_eval_metric { metrics.push(orge.metric.Metric.parse(fresh.objective.default_metric(), p)?) }
+    fresh.objective.check(d.meta, d.x.rows())?
+    let symmetric = p.grow_policy == .Symmetric
+    if symmetric { orge.symmetric.check(p, fresh.objective, d)? } else if p.uses_ctr() { check_statistics(p, d)? }
+    if fresh.outputs() > 1 && p.vector_leaf && p.booster != .GbLinear {
+        let steps = steps_of(p)?
+        if steps.len() != 1 || steps[0] != .Hist { fail orge.error("multi_strategy=multi_output_tree works only with tree_method=hist") }
+        if p.multi_projection_ratio < 1.0f32 && orge.split.Reg.of(p).monotone { fail orge.error("monotone constraints do not work with multi_projection_ratio below 1") }
+    } else if p.multi_projection_ratio < 1.0f32 { fail orge.error("multi_projection_ratio needs multi_strategy=multi_output_tree and more than one output") }
+    let continued = from is .Some(_)
+    let m = if from is .Some(old) { move old } else { move fresh }
+    if continued {
+        if m.features != d.x.cols() { fail orge.error("the data has ${d.x.cols()} features, the model to continue ${m.features}") }
+        if (m.booster == .GbLinear) != (p.booster == .GbLinear) { fail orge.error("a linear and a tree booster cannot continue each other") }
+        if m.objective.name != p.objective { m.objective = orge.obj.Objective.of(p)? }
+        if !m.encoder.is_empty() && !p.uses_ctr() { fail orge.error("the model to continue has target statistics, so this run needs cat_encoding=ctr or grow_policy=symmetric") }
+        if p.max_categories > 0 && p.max_categories != m.limit.most { fail orge.error("the model to continue was trained with max_categories=${m.limit.most}, which cannot change") }
+        if m.limit.on() && (p.uses_ctr() || symmetric) { fail orge.error("the model to continue has max_categories, which does not go together with statistics of categories") }
+        if !m.limit.on() && orge.predict.matching(m, d)? is .Some(_) { fail orge.error("the data codes its categories differently from the model to continue") }
+    } else {
+        m.feature_names = d.meta.feature_names.clone()
+        m.feature_types = d.meta.feature_types.clone()
+        if p.max_categories > 0 {
+            if ready is .Some(_) { fail orge.error("max_categories needs the data itself, not quantized batches") }
+            let (limit, labels) = orge.limit.choose(d, p.max_categories)?
+            m.limit = limit
+            m.categories = labels
+        } else { m.categories = d.meta.categories.clone() }
+        if symmetric { m.boost_from_average = orge.symmetric.estimates_base(m.objective, p) }
+        // CatBoost starts classes at 0.
+        if symmetric && !m.boost_from_average && m.base_score.len() == 0 && m.objective.is_multiclass() { m.base_score = [0.0] }
+        if m.boost_from_average { m.base_score = m.objective.estimate(d.meta, d.x.rows()) }
+        if m.base_score.len() == 0 { m.base_score = [0.5] }
+    }
+    let t = Trainer {
+        params: p.clone(), model: m, margins: [], metrics, rng: orge.num.Mt19937.new((p.seed & 0xffff_ffff).to_u32()), steps: steps_of(p)?, bins: [], growers: [],
+        sorted: [], columns: [], linear: [], gpair: [], waiting: [], dropped: [], round: 0,
+        symmetric: [], wide: [], ranked: [], also: [], pending: symmetric || (p.uses_ctr() && p.booster != .GbLinear),
+    }
+    if p.update_trees {
+        t.waiting = std.mem.take(mut t.model.trees)
+        t.model.groups = []
+        t.model.rounds = [0]
+    }
+    t.round = t.model.boosted_rounds()
+    if t.model.limit.on() {
+        if ready is .Some(_) { fail orge.error("max_categories needs the data itself, not quantized batches") }
+        t.margins = orge.predict.starting_margins(t.model, d)?
+        let x = orge.predict.matching(t.model, d)? ?? d.x.clone()
+        orge.predict.Forest.new(t.model, 0, t.model.trees.len()).add_to(x, mut t.margins)
+        if t.steps.len() > 1 || p.update_trees || t.model.tree_weights.len() > 0 || t.has_dropout() { t.wide.push(orge.data.Dataset { x: x.clone(), meta: d.meta.clone() }) }
+        let ranked = x.limited(t.model.limit, true)
+        t.prepare_features(ranked, d.meta)?
+        if t.steps[0] == .Approx { t.ranked.push(ranked) }
+        return t
+    }
+    let quantized = ready is .Some(_)
+    if ready is .Some(b) {
+        t.growers.push(orge.grow.Grower.new(b))
+        t.bins.push(move b)
+        t.margins = orge.predict.starting_margins(t.model, d)?
+        margins_of(t.model, orge.predict.Forest.new(t.model, 0, t.model.trees.len()), d, t.bins, file, mut t.margins)?
+    } else { t.margins = orge.predict.margins(t.model, d)? }
+    if quantized || t.pending {} else if p.booster == .GbLinear { t.linear.push(orge.linear.State.new(p, d)?) } else {
+        t.prepare_features(d.x, d.meta)?
+    }
+    t
+}
+
+// Bins or sorts the features, as the tree method needs.
+priv fn Trainer.prepare_features(mut t: Trainer, x: orge.data.Matrix, meta: orge.data.Meta) needs { std.tasks.Tasks } fails { orge.Error } {
+    let p = t.params
+    match t.steps[0] {
+        .Hist => {
+            let b = orge.bins.build(x, meta, p.max_bin, p.sparse_threshold)?
+            t.growers.push(orge.grow.Grower.new(b))
+            t.bins.push(b)
+        }
+        .Exact => {
+            for f in 0..x.cols() { if meta.is_cat(f) { fail orge.error("tree_method=exact does not support categorical features") } }
+            t.sorted.push(orge.exact.Sorted.new(x))
+        }
+        .Approx => t.columns.push(orge.exact.Sorted.new(x).to_columns())
+        _ => {}
+    }
+}
+
+// Where cat_encoding=ctr cannot work with trees that are not symmetric.
+priv fn check_statistics(p: orge.param.Params, d: orge.data.Dataset) fails { orge.Error } {
+    if p.booster == .GbLinear { fail orge.error("cat_encoding=ctr needs a tree booster") }
+    if p.update_trees { fail orge.error("cat_encoding=ctr does not work with process_type=update") }
+    if d.x.is_hollow() { fail orge.error("cat_encoding=ctr needs the data itself, not quantized batches") }
+}
+
+/// Lets Counter statistics count the rows of evaluation data as well, if the parameters say `counter_calc_method=Full`. Call it
+/// before the first round. A `Run` does this for every dataset that it watches.
+pub fn Trainer.count_too(mut t: Trainer, d: orge.data.Dataset) fails { orge.Error } {
+    if !t.pending || !t.params.counter_full || !t.params.uses_ctr() { return }
+    if d.x.cols() != t.model.features { fail orge.error("the data has ${d.x.cols()} features, the model ${t.model.features}") }
+    let maps = orge.codes.translate(t.model.categories, d.meta.categories, .Own)?
+    t.also.push(if maps.len() == 0 { d.x.clone() } else { d.x.recode(maps)? })
+}
+
+// Makes the target statistics before the first round.
+priv fn Trainer.begin(mut t: Trainer, d: orge.data.Dataset) needs { std.tasks.Tasks } fails { orge.Error } {
+    if !t.pending { return }
+    t.pending = false
+    let also = std.mem.take(mut t.also)
+    let p = t.params
+    let own = t.model.encoder.tables.len()
+    if p.grow_policy == .Symmetric {
+        let eta = if p.symmetric_eta is .Some(x) { x.to_f64() } else { orge.symmetric.default_rate(t.model.objective, p, d.x.rows(), p.planned_best, t.model.boost_from_average) }
+        t.symmetric.push(orge.symmetric.State.new(p, t.model.objective, d, t.margins, also, own, eta)?)
+        return
+    }
+    let wide = orge.statistics.widen(p, t.model.objective, d, also, mut t.model.encoder)?
+    // A statistic may be used together with other features if everything behind it may.
+    for i in 0..t.params.interaction_constraints.len() {
+        for f in t.model.features..t.model.encoder.width() {
+            let all = true
+            for o in t.model.encoder.origin(f.to_u32()) { if !t.params.interaction_constraints[i].contains(o) { all = false } }
+            if all { t.params.interaction_constraints[i].push(f.to_u32()) }
+        }
+    }
+    t.prepare_features(wide.x, wide.meta)?
+    t.wide.push(wide)
+}
+
+/// Adds one round of boosting with the objective's gradients.
+pub fn Trainer.update(mut t: Trainer, d: orge.data.Dataset, file: [u8] = []) needs { std.tasks.Tasks } fails { orge.Error } { t.next(d, .None, file)? }
+
+/// Adds one round of boosting with your own gradients: `rows * outputs` pairs of gradient and hessian, row by row.
+pub fn Trainer.update_with(mut t: Trainer, d: orge.data.Dataset, move gpair: Vec<f32>, file: [u8] = []) needs { std.tasks.Tasks } fails { orge.Error } {
+    if gpair.len() != 2 * d.x.rows() * t.model.outputs() { fail orge.error("expected ${2 * d.x.rows() * t.model.outputs()} gradient and hessian values, got ${gpair.len()}") }
+    for x in gpair { if !x.is_finite() { fail orge.error("a gradient or hessian is NaN or infinite") } }
+    if t.params.grow_policy == .Symmetric { fail orge.error("grow_policy=symmetric does not take gradients from outside") }
+    t.next(d, .Some(move gpair), file)?
+}
+
+priv fn Trainer.next(mut t: Trainer, d: orge.data.Dataset, move given: Option<Vec<f32>>, file: [u8]) needs { std.tasks.Tasks } fails { orge.Error } {
+    let n = t.params.nthread
+    if t.bins.len() > 0 { check_file(t.bins[0], file)? }
+    provide { orge.Threads(n) } {
+        t.begin(d)?
+        if t.symmetric.len() > 0 { return t.symmetric_round(d)? }
+        // Not `if` as an argument: that would copy the data.
+        if t.wide.len() == 0 { return t.round_of(d, move given, file)? }
+        let wide = std.mem.take(mut t.wide)
+        let failed: Option<orge.Error> = .None
+        t.round_of(wide[0], move given, file) catch { e => failed = .Some(e) }
+        t.wide = wide
+        if failed is .Some(e) { fail e.clone() }
+    }
+}
+
+// One symmetric tree, for all outputs.
+priv fn Trainer.symmetric_round(mut t: Trainer, d: orge.data.Dataset) needs { std.tasks.Tasks } fails { orge.Error } {
+    let tree = t.symmetric[0].next(t.params, mut t.model.objective, d, mut t.model.encoder, mut t.rng)?
+    t.model.trees.push(tree)
+    t.model.groups.push(0)
+    t.model.rounds.push(t.model.trees.len())
+    t.margins = t.symmetric[0].margins()
+    t.round += 1
+}
+
+// One round, with the objective's gradients unless others are given.
+priv fn Trainer.round_of(mut t: Trainer, d: orge.data.Dataset, move given: Option<Vec<f32>>, file: [u8]) needs { std.tasks.Tasks } fails { orge.Error } {
+    let rows = d.x.rows()
+    if t.params.seed_per_iteration { t.rng = orge.num.Mt19937.new(((t.params.seed * 127 + t.round) & 0xffff_ffff).to_u32()) }
+    let dropped = t.drop_trees()
+    if given is .Some(g) {
+        t.gpair = move g
+        return t.boost(d, file)?
+    }
+    if t.gpair.len() != 2 * t.margins.len() { t.gpair = Vec.filled<f32>(2 * t.margins.len(), 0.0f32) }
+    if dropped {
+        // Dropped trees do not count towards the gradients of this round.
+        let m = orge.predict.starting_margins(t.model, d)?
+        let f = orge.predict.Forest.new(t.model, 0, 0)
+        for i in 0..t.model.trees.len() { if !t.dropped.contains(i) { f.add(t.model.trees[i], t.model.groups[i], t.model.tree_weight(i)) } }
+        margins_of(t.model, f, d, t.bins, file, mut m)?
+        t.model.objective.gradients(m, d.meta, rows, mut t.rng, mut t.gpair)
+    } else { t.model.objective.gradients(t.margins, d.meta, rows, mut t.rng, mut t.gpair) }
+    t.boost(d, file)?
+}
+
+// Whether one tree predicts all outputs.
+priv fn Trainer.vector_leaf(t: Trainer) -> bool { t.params.vector_leaf && t.model.outputs() > 1 }
+
+priv fn Trainer.has_dropout(t: Trainer) -> bool { t.params.rate_drop != 0.0f32 || t.params.one_drop || t.params.skip_drop != 0.0f32 }
+
+// Chooses the trees that sit out this round (DART). True if there are any.
+priv fn Trainer.drop_trees(mut t: Trainer) -> bool {
+    t.dropped.clear()
+    let n = t.model.trees.len()
+    if t.params.booster == .GbLinear || n == 0 || (t.model.tree_weights.len() == 0 && !t.has_dropout()) { return false }
+    while t.model.tree_weights.len() < n { t.model.tree_weights.push(1.0) }
+    if t.params.skip_drop > 0.0f32 && t.rng.unit_f64() < t.params.skip_drop.to_f64() { return false }
+    let sum: f32 = 0.0
+    for w in t.model.tree_weights { sum += w }
+    for i in 0..n {
+        let chance = if t.params.dart_weighted { t.params.rate_drop * n.to_f32() * t.model.tree_weights[i] / sum } else { t.params.rate_drop }
+        if t.rng.unit_f64() < chance.to_f64() { t.dropped.push(i) }
+    }
+    if t.params.one_drop && t.dropped.len() == 0 {
+        if t.params.dart_weighted {
+            let total: f64 = 0.0
+            for w in t.model.tree_weights { total += w.to_f64() }
+            // The C++ library draws nothing when there is one choice.
+            let x = if n == 1 { 0.0 } else { t.rng.unit_f64() }
+            let (i, below) = (0u64, t.model.tree_weights[0].to_f64() / total)
+            while i + 1 < n && below < x {
+                i += 1
+                below += t.model.tree_weights[i].to_f64() / total
+            }
+            t.dropped.push(i)
+        } else { t.dropped.push(t.rng.below_eq(n - 1)) }
+    }
+    t.dropped.len() > 0
+}
+
+// Weighs the new trees and scales the dropped ones (DART).
+priv fn Trainer.normalize(mut t: Trainer, before: u64) {
+    if t.model.tree_weights.len() == 0 && !t.has_dropout() { return }
+    while t.model.tree_weights.len() < before { t.model.tree_weights.push(1.0) }
+    let lr = t.params.eta
+    let k = t.dropped.len().to_f32()
+    let (scale, fresh) = (1.0f32, 1.0f32)
+    if t.dropped.len() > 0 {
+        if t.params.dart_forest {
+            scale = (1.0 / (1.0f32 + lr).to_f64()).to_f32()
+            fresh = scale
+        } else {
+            scale = (1.0 * k.to_f64() / (k + lr).to_f64()).to_f32()
+            fresh = (1.0 / (k + lr).to_f64()).to_f32()
+        }
+    }
+    for i in t.dropped { t.model.tree_weights[i] *= scale }
+    for _i in before..t.model.trees.len() { t.model.tree_weights.push(fresh) }
+}
+
+priv fn Trainer.boost(mut t: Trainer, d: orge.data.Dataset, file: [u8]) needs { std.tasks.Tasks } fails { orge.Error } {
+    let k = t.model.outputs()
+    if t.params.booster == .GbLinear {
+        orge.linear.boost(mut t.linear[0], mut t.model, t.params, mut t.gpair, mut t.rng)
+        t.margins = orge.predict.starting_margins(t.model, d)?
+        orge.linear.add_to(t.model, d.x, mut t.margins)
+        t.round += 1
+        return
+    }
+    let before = t.model.trees.len()
+    if t.vector_leaf() { t.grow_vector(d, file, k)? } else { for g in 0..k {
+        if k == 1 {
+            let own = std.mem.take(mut t.gpair)
+            t.grow_group(d, file, k, g, mut own, before)?
+            t.gpair = own
+            continue
+        }
+        let own = std.mem.take(mut t.column)
+        if own.len() != t.gpair.len() / k { own = Vec.filled<f32>(t.gpair.len() / k, 0.0f32) }
+        copy_column(t.gpair, k, g, mut own)
+        t.grow_group(d, file, k, g, mut own, before)?
+        t.column = own
+    } }
+    t.model.rounds.push(t.model.trees.len())
+    t.normalize(before)
+    if t.dropped.len() > 0 {
+        t.margins = orge.predict.starting_margins(t.model, d)?
+        margins_of(t.model, orge.predict.Forest.new(t.model, 0, t.model.trees.len()), d, t.bins, file, mut t.margins)?
+    }
+    t.round += 1
+}
+
+// Grows the vector-leaf trees of one round.
+priv fn Trainer.grow_vector(mut t: Trainer, d: orge.data.Dataset, file: [u8], k: u64) needs { std.tasks.Tasks } fails { orge.Error } {
+    let p = t.params
+    let kept = (p.multi_projection_ratio * k.to_f32()).to_u64()
+    if kept == 0 { fail orge.error("multi_projection_ratio must keep at least one of the $k outputs") }
+    let projected = kept < k
+    let grads = if projected { orge.multi.project(t.gpair, k, kept, mut t.rng) } else { std.mem.take(mut t.gpair) }
+    for _i in 0..p.num_parallel_tree {
+        let sample = orge.sample.Rows.new(grads, kept, p, mut t.rng)
+        let columns = orge.sample.Columns.new(d.x.cols(), d.meta.feature_weights, p, mut t.rng)
+        // Target after target.
+        let each = std.mem.take(mut t.column)
+        if each.len() != grads.len() { each = Vec.filled<f32>(grads.len(), 0.0f32) }
+        if sample.active {
+            let some = grads.clone()
+            sample.apply(mut some, kept, p.subsample)
+            copy_columns(some, kept, mut each)
+        } else { copy_columns(grads, kept, mut each) }
+        let full: Option<Vec<f32>> = .None
+        if projected {
+            let own = t.gpair.clone()
+            sample.apply(mut own, k, p.subsample)
+            full = .Some(own)
+        }
+        let rate = p.eta / p.num_parallel_tree.to_f32()
+        let grown = orge.multi.grow(mut t.growers[0], t.bins[0], file, d.meta, each, full, k, p, rate, mut columns, mut t.rng)
+        t.column = each
+        add_vectors(grown, mut t.margins, k)
+        t.model.limit.restore(mut grown.tree)
+        t.model.trees.push(grown.tree)
+        t.model.groups.push(0)
+    }
+    if !projected { t.gpair = grads }
+}
+
+// Grows (or updates) the trees of one output from its gradient pairs.
+priv fn Trainer.grow_group(mut t: Trainer, d: orge.data.Dataset, file: [u8], k: u64, g: u64, mut gpair: Vec<f32>, before: u64) needs { std.tasks.Tasks } fails { orge.Error } {
+    let p = t.params
+    let count = p.num_parallel_tree
+    let rate = p.eta / count.to_f32()
+    let trees: Vec<orge.tree.Tree> = []
+    let changes = t.steps.len() > 1 || p.update_trees
+    if p.update_trees {
+        for i in 0..count {
+            let at = before + g * count + i
+            if at >= t.waiting.len() { fail orge.error("there are no more trees to update: process_type=update cannot run for more rounds than the model has") }
+            trees.push(std.mem.replace(mut t.waiting[at], orge.tree.Tree.empty(0, 1)))
+        }
+    }
+    match t.steps[0] {
+        .Hist => {
+            for _i in 0..count {
+                let sample = orge.sample.Rows.new(gpair, 1, p, mut t.rng)
+                let columns = orge.sample.Columns.new(d.x.cols(), d.meta.feature_weights, p, mut t.rng)
+                if sample.active {
+                    let some = gpair.clone()
+                    sample.apply(mut some, 1, p.subsample)
+                    trees.push(t.grow_scalar(d, file, g, some, rate, mut columns))
+                } else { trees.push(t.grow_scalar(d, file, g, gpair, rate, mut columns)) }
+            }
+        }
+        .Approx => {
+            // One sample of columns and rows serves all parallel trees, and the sample's hessians weigh the rows when choosing the cuts.
+            let columns = orge.sample.Columns.new(d.x.cols(), d.meta.feature_weights, p, mut t.rng)
+            let sample = orge.sample.Rows.new(gpair, 1, p, mut t.rng)
+            sample.apply(mut gpair, 1, p.subsample)
+            let constant = t.model.objective.constant_hessian()
+            if t.bins.len() == 0 || !constant {
+                let w = d.meta.row_weights(d.x.rows())
+                let hess: Vec<f32> = [gpair[2 * r + 1] * (if w.len() == 0 { 1.0f32 } else { w[r] }) for r in 0..d.x.rows()]
+                if t.ranked.len() > 0 { t.quantize(t.ranked[0], d.meta, hess, constant)? } else { t.quantize(d.x, d.meta, hess, constant)? }
+            }
+            for _i in 0..count { trees.push(t.grow_scalar(d, file, g, gpair, rate, mut columns)) }
+        }
+        .Exact => { for _i in 0..count { trees.push(orge.exact.grow(d, t.sorted[0], gpair, p, rate, mut t.rng)?) } }
+        _ => {}
+    }
+    for s in t.steps {
+        for x in mut trees {
+            match s {
+                .Prune => orge.update.prune(mut x, p, rate)?
+                .Refresh => orge.update.refresh(mut x, d.x, gpair, p, rate)?
+                _ => {}
+            }
+        }
+    }
+    if changes {
+        let f = orge.predict.Forest.new(t.model, 0, 0)
+        for x in trees { f.add(x, g.to_u32(), 1.0) }
+        f.add_to(d.x, mut t.margins)
+    }
+    for x in move trees {
+        t.model.trees.push(move x)
+        t.model.groups.push(g.to_u32())
+    }
+}
+
+// Chooses the cuts anew and bins the values, for tree_method=approx.
+priv fn Trainer.quantize(mut t: Trainer, x: orge.data.Matrix, meta: orge.data.Meta, hess: Vec<f32>, constant: bool) needs { std.tasks.Tasks } fails { orge.Error } {
+    let p = t.params
+    let (cuts, present) = if constant { orge.bins.make_cuts(x, meta, hess, p.max_bin)? } else { orge.bins.make_weighted_cuts(t.columns[0], meta, hess, p.max_bin)? }
+    let b = orge.bins.quantize(x, meta, cuts, present, p.sparse_threshold, p.max_bin)?
+    t.growers = [orge.grow.Grower.new(b)]
+    t.bins = [b]
+}
+
+// Grows a tree for output `g` from histograms and adds it to the margins, unless other steps change it first.
+priv fn Trainer.grow_scalar(mut t: Trainer, d: orge.data.Dataset, file: [u8], g: u64, gpair: Vec<f32>, rate: f32, mut columns: orge.sample.Columns) -> orge.tree.Tree needs { std.tasks.Tasks } {
+    let grown = orge.single.grow(mut t.growers[0], t.bins[0], file, d.meta, gpair, t.params, rate, mut columns, mut t.rng)
+    if t.steps.len() == 1 {
+        let k = t.model.outputs()
+        if t.row_values.len() != t.margins.len() / k { t.row_values = Vec.zeroed_atomic_u32(t.margins.len() / k) }
+        add_leaves(grown, t.row_values, mut t.margins, k, g)
+    }
+    t.model.limit.restore(mut grown.tree)
+    move grown.tree
+}
+
+// The gradient pairs of every output, one output after the other.
+priv fn copy_columns(gpair: Vec<f32>, k: u64, mut out: Vec<f32>) needs { std.tasks.Tasks } {
+    let n = gpair.len() / k
+    for g in 0..k { copy_column(gpair, k, g, mut out[g * n..(g + 1) * n]) }
+}
+
+// The gradient pairs of one output.
+priv fn copy_column(gpair: Vec<f32>, k: u64, g: u64, mut out: [f32]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut out, 16384) { c, mut xs =>
+        for i in 0..xs.len() / 2 {
+            let at = 2 * ((c * 8192 + i) * k + g)
+            xs[2 * i] = gpair[at]
+            xs[2 * i + 1] = gpair[at + 1]
+        }
+    }
+}
+
+// Adds each leaf's value to its rows. Workers handle leaves, whose rows are scattered, so the values take a detour
+// through an atomic array. Every row is in a leaf, so nothing of an earlier tree remains in it.
+priv fn add_leaves(g: orge.grow.Grown, values: Vec<std.sync.Atomic<u32>>, mut margins: Vec<f32>, k: u64, group: u64) needs { std.tasks.Tasks } {
+    let runs = g.runs()
+    std.tasks.parallel_for(runs.len()) { i =>
+        let r = runs[i]
+        let bits = g.tree.cond[r.0].to_bits()
+        for row in g.rows_of(r) { values[row.to_u64()].store(bits, .Relaxed) }
+    }
+    std.tasks.par_for_chunks_mut(mut margins, 8192 * k) { c, mut xs =>
+        for i in 0..xs.len() / k { xs[i * k + group] += std.f32.from_bits(values[c * 8192 + i].load(.Relaxed)) }
+    }
+}
+
+// The same for vector leaves: the array holds each row's leaf.
+priv fn add_vectors(g: orge.grow.Grown, mut margins: Vec<f32>, k: u64) needs { std.tasks.Tasks } {
+    let nodes = Vec.zeroed_atomic_u32(margins.len() / k)
+    let runs = g.runs()
+    std.tasks.parallel_for(runs.len()) { i => for row in g.rows_of(runs[i]) { nodes[row.to_u64()].store(runs[i].0.to_u32(), .Relaxed) } }
+    std.tasks.par_for_chunks_mut(mut margins, 8192 * k) { c, mut xs =>
+        for i in 0..xs.len() / k {
+            let n = nodes[c * 8192 + i].load(.Relaxed).to_u64()
+            for j in 0..k { xs[i * k + j] += g.tree.leaf_values[n * k + j] }
+        }
+    }
+}
+
+// ---- Evaluation ----
+
+/// The metrics on the training data.
+pub fn Trainer.score_train(t: Trainer, d: orge.data.Dataset, name: str = "train") -> Vec<Score> needs { std.tasks.Tasks } fails { orge.Error } {
+    t.score_margins(t.margins, d, name)?
+}
+
+/// The metrics on other data. `w` remembers the margins, so only new trees are evaluated.
+pub fn Trainer.score(t: Trainer, mut w: Watch, d: orge.data.Dataset) -> Vec<Score> needs { std.tasks.Tasks } fails { orge.Error } {
+    let n = t.model.trees.len()
+    if t.params.booster == .GbLinear || t.model.tree_weights.len() > 0 || w.margins.len() == 0 || n < w.trees { w.margins = orge.predict.margins(t.model, d)? } else {
+        let f = orge.predict.Forest.new(t.model, w.trees, n)
+        if orge.predict.recoded(t.model, d)? is .Some(x) { f.add_encoded(t.model.encoder, t.model.limit, x, mut w.margins) } else { f.add_encoded(t.model.encoder, t.model.limit, d.x, mut w.margins) }
+    }
+    w.trees = n
+    t.score_margins(w.margins, d, w.name)?
+}
+
+priv fn Trainer.score_margins(t: Trainer, margins: Vec<f32>, d: orge.data.Dataset, name: str) -> Vec<Score> needs { std.tasks.Tasks } fails { orge.Error } {
+    let k = t.model.outputs()
+    let out: Vec<Score> = []
+    if t.metrics.len() == 0 { return out }
+    let preds = t.model.objective.transform(margins.clone(), k, true)
+    let each = if d.x.rows() == 0 { 1u64 } else { preds.len() / d.x.rows() }
+    for m in t.metrics { out.push(Score { data: name.clone(), metric: m.name.clone(), value: m.eval(preds, d.meta, d.x.rows(), each)?, maximize: m.maximize() }) }
+    out
+}
+
+/// Changes the learning rate from the next round on.
+pub fn Trainer.set_learning_rate(mut t: Trainer, eta: f32) fails { orge.Error } {
+    if !(eta >= 0.0f32) || eta.is_infinite() { fail orge.error("the learning rate must be finite and not negative") }
+    t.params.eta = eta
+    t.params.linear_eta = eta
+    t.params.symmetric_eta = .Some(eta)
+    if t.symmetric.len() > 0 { t.symmetric[0].set_rate(eta.to_f64()) }
+}
+
+/// Trains a model for `rounds` rounds.
+pub fn train(p: orge.param.Params, d: orge.data.Dataset, rounds: u64) -> orge.model.Model needs { std.tasks.Tasks } fails { orge.Error } {
+    let t = Trainer.new(p, d)?
+    for _r in 0..rounds { t.update(d)? }
+    move t.model
+}

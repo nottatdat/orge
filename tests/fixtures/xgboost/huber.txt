@@ -1,0 +1,8 @@
+max_depth=3
+seed=1
+nthread=1
+objective=reg:pseudohubererror
+huber_slope=0.7
+label=real
+=0.21575703037043753
+ubj

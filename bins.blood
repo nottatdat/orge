@@ -1,0 +1,686 @@
+/// The quantized matrix that histogram-based training reads.
+namespace orge.bins
+
+/// Cut points of all features: `values[ptrs[f]..ptrs[f + 1]]` are the upper bounds of feature `f`'s bins.
+/// The bins of a categorical feature are its category codes.
+pub struct Cuts { ptrs: Vec<u32>, values: Vec<f32> }
+
+@inline
+pub fn Cuts.bins(c: Cuts, f: u64) -> u64 { (c.ptrs[f + 1] - c.ptrs[f]).to_u64() }
+
+pub fn Cuts.of(c: Cuts, f: u64) -> [f32] { c.values[c.ptrs[f].to_u64()..c.ptrs[f + 1].to_u64()] }
+
+/// The most bins any feature has.
+pub fn Cuts.widest(c: Cuts) -> u64 {
+    let m: u64 = 0
+    for f in 0..c.ptrs.len() - 1 { if c.bins(f) > m { m = c.bins(f) } }
+    m
+}
+
+/// The bin of `v`: the first cut above it, or the last bin.
+@inline
+@overflow(wrap)
+pub fn find_bin(cuts: [f32], v: f32) -> u64 {
+    let base: u64 = 0
+    let n = cuts.len()
+    // Branch-free binary search for the number of cuts that are <= v.
+    while n > 1 {
+        let half = n >> 1
+        base += if cuts[base + half - 1] <= v { half } else { 0u64 }
+        n -= half
+    }
+    if cuts[base] <= v { base += 1 }
+    if base == cuts.len() { base - 1 } else { base }
+}
+
+const GRID: u64 = 512
+const GRID_TOP: f32 = 511.0
+
+// Finds bins with few comparisons: the range of the cuts is divided into equal cells, and each cell knows how many cuts lie in the
+// cells before it. Those are all smaller than a value of the cell, because a larger value never gets a lower cell.
+pub struct Grid { low: f32, scale: f32, start: Vec<u16> }
+
+@inline
+priv fn Grid.cell(g: Grid, v: f32) -> u64 {
+    let x = (v - g.low) * g.scale
+    // Also for infinite values and for NaN, which infinity minus itself gives.
+    if x >= GRID_TOP { GRID - 1 } else if x > 0.0f32 { x.to_u32().to_u64() } else { 0 }
+}
+
+// None when the cuts are too unevenly spread, or too few or too many to gain anything.
+pub fn Grid.of(cuts: [f32]) -> Option<Grid> {
+    let n = cuts.len()
+    if n < 4 || n > 4096 { return .None }
+    let range = cuts[n - 1] - cuts[0]
+    let g = Grid { low: cuts[0], scale: GRID_TOP / range, start: Vec.filled<u16>(GRID + 1, 0u16) }
+    if !range.is_finite() || !(range > 0.0f32) || !g.scale.is_finite() || !(g.scale > 0.0f32) { return .None }
+    for c in cuts { g.start[g.cell(c) + 1] += 1 }
+    // The steps that a search takes if the values are spread as the cuts are.
+    let steps: u64 = 0
+    for i in 0..GRID {
+        let k = g.start[i + 1].to_u64()
+        steps += k * k
+        g.start[i + 1] += g.start[i]
+    }
+    if steps > 4 * n { .None } else { .Some(g) }
+}
+
+@inline
+pub fn Grid.find(g: Grid, cuts: [f32], v: f32) -> u64 {
+    let i = g.start[g.cell(v)].to_u64()
+    while i < cuts.len() && cuts[i] <= v { i += 1 }
+    if i == cuts.len() { i - 1 } else { i }
+}
+
+/// The largest category code that `f32` can hold exactly.
+pub const MAX_CATEGORY: f32 = 16777215.0
+
+pub fn valid_category(v: f32) -> bool { v >= 0.0f32 && v < MAX_CATEGORY }
+
+/// Values in compressed sparse columns; `rows` ascend within a column.
+pub struct Columns { ptrs: Vec<u64>, rows: Vec<u32>, values: Vec<f32> }
+
+/// Column-wise copy of the values that are present.
+pub fn Columns.of(m: orge.data.Matrix) -> Columns {
+    let ptrs = Vec.filled<u64>(m.cols() + 1, 0u64)
+    if m.is_sparse() {
+        for r in 0..m.rows() { for c in m.row_indices(r) { ptrs[c.to_u64() + 1] += 1 } }
+    } else {
+        let d = m.dense_values()
+        for r in 0..m.rows() { for c in 0..m.cols() { if !d[r * m.cols() + c].is_nan() { ptrs[c + 1] += 1 } } }
+    }
+    for c in 0..m.cols() { ptrs[c + 1] += ptrs[c] }
+    let n = ptrs[m.cols()]
+    let rows = Vec.filled<u32>(n, 0u32)
+    let values = Vec.filled<f32>(n, 0.0f32)
+    let next = ptrs.clone()
+    for r in 0..m.rows() {
+        if m.is_sparse() {
+            let idx = m.row_indices(r)
+            let val = m.row_values(r)
+            for k in 0..idx.len() {
+                let c = idx[k].to_u64()
+                rows[next[c]] = r.to_u32()
+                values[next[c]] = val[k]
+                next[c] += 1
+            }
+        } else {
+            let row = m.dense_values()[r * m.cols()..(r + 1) * m.cols()]
+            for c in 0..row.len() {
+                if row[c].is_nan() { continue }
+                rows[next[c]] = r.to_u32()
+                values[next[c]] = row[c]
+                next[c] += 1
+            }
+        }
+    }
+    Columns { ptrs, rows, values }
+}
+
+pub fn Columns.values_of(c: Columns, f: u64) -> [f32] { c.values[c.ptrs[f]..c.ptrs[f + 1]] }
+pub fn Columns.rows_of(c: Columns, f: u64) -> [u32] { c.rows[c.ptrs[f]..c.ptrs[f + 1]] }
+
+/// What the sketching pass learns about one feature.
+priv struct Sketched { cuts: Vec<f32>, present: u64, bad_category: bool }
+
+pub fn category_cuts(top: f32) -> Vec<f32> {
+    [c.to_f32() for c in 0u64..top.to_u64() + 1]
+}
+
+const SKETCH_ROWS: u64 = 1024
+
+// Neighbouring features together, because their values share cache lines. Blocks of rows are copied column by column first.
+priv fn sketch_dense(m: orge.data.Matrix, first: u64, most: u64, meta: orge.data.Meta, weights: [f32], max_bin: u64) -> Vec<Sketched> {
+    let d = m.dense_values()
+    let (rows, cols) = (m.rows(), m.cols())
+    let w = if first + most < cols { most } else { cols - first }
+    let cat: Vec<bool> = [meta.is_cat(first + k) for k in 0..w]
+    let present = Vec.filled<u64>(w, 0u64)
+    let top = Vec.filled<f32>(w, 0.0f32)
+    let bad = Vec.filled<bool>(w, false)
+    for r in 0..rows {
+        let row = d[r * cols + first..r * cols + first + w]
+        for k in 0..w {
+            let v = row[k]
+            if v.is_nan() { continue }
+            present[k] += 1
+            if cat[k] {
+                if !valid_category(v) { bad[k] = true }
+                if v > top[k] { top[k] = v }
+            }
+        }
+    }
+    let sketches: Vec<orge.sketch.Sketch> = [orge.sketch.Sketch.new(present[k], orge.sketch.epsilon(max_bin, present[k])) for k in 0..w]
+    let block = Vec.filled<f32>(w * SKETCH_ROWS, 0.0f32)
+    let from: u64 = 0
+    while from < rows {
+        let n = if from + SKETCH_ROWS < rows { SKETCH_ROWS } else { rows - from }
+        for i in 0..n {
+            let row = d[(from + i) * cols + first..(from + i) * cols + first + w]
+            for k in 0..w { block[k * SKETCH_ROWS + i] = row[k] }
+        }
+        for k in 0..w {
+            if cat[k] { continue }
+            let values = block[k * SKETCH_ROWS..k * SKETCH_ROWS + n]
+            for i in 0..n { if !values[i].is_nan() { sketches[k].push(values[i], if weights.len() == 0 { 1.0f32 } else { weights[from + i] }) } }
+        }
+        from += n
+    }
+    [Sketched {
+        cuts: if !cat[k] { sketches[k].cuts(max_bin) } else if bad[k] { [] } else { category_cuts(top[k]) }, present: present[k], bad_category: bad[k],
+    } for k in 0..w]
+}
+
+priv fn sketch_column(c: Columns, f: u64, is_cat: bool, weights: [f32], max_bin: u64) -> Sketched {
+    let vals = c.values_of(f)
+    let rows = c.rows_of(f)
+    if is_cat {
+        let top: f32 = 0.0
+        for v in vals {
+            if !valid_category(v) { return Sketched { cuts: [], present: vals.len(), bad_category: true } }
+            if v > top { top = v }
+        }
+        return Sketched { cuts: category_cuts(top), present: vals.len(), bad_category: false }
+    }
+    let s = orge.sketch.Sketch.new(vals.len(), orge.sketch.epsilon(max_bin, vals.len()))
+    for i in 0..vals.len() { s.push(vals[i], if weights.len() == 0 { 1.0f32 } else { weights[rows[i].to_u64()] }) }
+    Sketched { cuts: s.cuts(max_bin), present: vals.len(), bad_category: false }
+}
+
+/// Cut points for every feature, and how many values each feature has.
+/// `weights` is empty or has one weight per row.
+pub fn make_cuts(m: orge.data.Matrix, meta: orge.data.Meta, weights: [f32], max_bin: u64) -> (Cuts, Vec<u64>) needs { std.tasks.Tasks } fails { orge.Error } {
+    if max_bin < 2 { fail orge.error("max_bin must be at least 2") }
+    let features: Vec<u64> = [f for f in 0..m.cols()]
+    let parts: Vec<Sketched> = []
+    if m.is_sparse() {
+        let cols = Columns.of(m)
+        parts = std.tasks.par_map_dynamic(features, 1, { f => sketch_column(cols, f, meta.is_cat(f), weights, max_bin) })
+    } else {
+        // Fewer features per task when there are too few to keep all threads busy.
+        let most = m.cols() / (2 * std.tasks.Tasks.width())
+        if most < 1 { most = 1 }
+        if most > 16 { most = 16 }
+        let starts: Vec<u64> = [f for f in features if f % most == 0]
+        for some in move std.tasks.par_map_dynamic(starts, 1, { f => sketch_dense(m, f, most, meta, weights, max_bin) }) { for x in move some { parts.push(move x) } }
+    }
+    join_cuts(parts)?
+}
+
+priv fn join_cuts(parts: Vec<Sketched>) -> (Cuts, Vec<u64>) fails { orge.Error } {
+    let cuts = Cuts { ptrs: [0], values: [] }
+    let present: Vec<u64> = []
+    for f in 0..parts.len() {
+        if parts[f].bad_category {
+            fail orge.error("feature $f is categorical, but has a value that is not a whole number from 0 to 16777214")
+        }
+        cuts.values.append_copy(parts[f].cuts)
+        if cuts.values.len() > 0x7fff_ffff { fail orge.error("the data needs too many bins") }
+        cuts.ptrs.push(cuts.values.len().to_u32())
+        present.push(parts[f].present)
+    }
+    (cuts, present)
+}
+
+/// Cut points where row `i` counts with weight `weights[i]`, computed from sorted columns (`tree_method=approx`).
+/// `order` lists, for every column, the positions of its entries sorted by value.
+pub fn make_weighted_cuts(c: Columns, meta: orge.data.Meta, weights: [f32], max_bin: u64) -> (Cuts, Vec<u64>) needs { std.tasks.Tasks } fails { orge.Error } {
+    let features: Vec<u64> = [f for f in 0..c.ptrs.len() - 1]
+    let parts: Vec<Sketched> = std.tasks.par_map_dynamic(features, 1, { f =>
+        if meta.is_cat(f) { sketch_column(c, f, true, [], max_bin) } else {
+            let rows = c.rows_of(f)
+            let w: Vec<f32> = [weights[r.to_u64()] for r in rows]
+            let s = orge.sketch.Sketch.new(rows.len(), orge.sketch.epsilon(max_bin, rows.len()))
+            s.push_sorted(c.values_of(f), w, max_bin)
+            Sketched { cuts: s.cuts(max_bin), present: rows.len(), bad_category: false }
+        }
+    })
+    join_cuts(parts)?
+}
+
+/// An unsigned integer that stores a bin.
+pub trait Slot { fn index(x: Self) -> u64; fn of(i: u64) -> Self from {}; }
+
+impl Slot for u8 {
+    @inline(always)
+    fn index(x: u8) -> u64 { x.to_u64() }
+    @inline(always)
+    fn of(i: u64) -> u8 { i.to_u8() }
+}
+impl Slot for u16 {
+    @inline(always)
+    fn index(x: u16) -> u64 { x.to_u64() }
+    @inline(always)
+    fn of(i: u64) -> u16 { i.to_u16() }
+}
+impl Slot for u32 {
+    @inline(always)
+    fn index(x: u32) -> u64 { x.to_u64() }
+    @inline(always)
+    fn of(i: u64) -> u32 { i.to_u32() }
+}
+
+/// A list of bins, in memory or in a file.
+pub trait Reader {
+    fn bin(r: Self, i: u64) -> u64 from {};
+    /// The bins `lo..hi` as a list of their own; a loop over all of it needs no bounds check per bin.
+    fn part(r: Self, lo: u64, hi: u64) -> Self from { r };
+}
+
+pub struct Held<T> { bins: [T] }
+
+impl<T: Slot> Reader for Held<T> {
+    @inline(always)
+    fn bin(r: Held<T>, i: u64) -> u64 { Slot.index(r.bins[i]) }
+    @inline(always)
+    fn part(r: Held<T>, lo: u64, hi: u64) -> Held<T> { Held<T> { bins: r.bins[lo..hi] } }
+}
+
+/// The bins that start at `at` in the bytes of a file, each of `size` bytes, little-endian.
+pub struct Filed { file: [u8], size: u64, at: u64 }
+
+impl Reader for Filed {
+    @inline(always)
+    @overflow(wrap)
+    fn bin(r: Filed, i: u64) -> u64 {
+        let p = r.at + i * r.size
+        if r.size == 1 { return r.file[p].to_u64() }
+        if r.size == 2 { return r.file[p].to_u64() | (r.file[p + 1].to_u64() << 8) }
+        r.file[p].to_u64() | (r.file[p + 1].to_u64() << 8) | (r.file[p + 2].to_u64() << 16) | (r.file[p + 3].to_u64() << 24)
+    }
+    @inline(always)
+    fn part(r: Filed, lo: u64, hi: u64) -> Filed { Filed { file: r.file, size: r.size, at: r.at + lo * r.size } }
+}
+
+/// Bins of one block, row by row and column by column.
+pub enum Store {
+    Narrow(Vec<u8>, Vec<u8>)
+    Medium(Vec<u16>, Vec<u16>)
+    Wide(Vec<u32>, Vec<u32>)
+    /// In a file: bytes per bin (little-endian), and where the rows and the columns start.
+    InFile(u64, u64, u64)
+}
+
+/// Up to 64 features whose bins are stored together. Every feature gets `stride` histogram slots.
+pub struct Block {
+    features: Vec<u32>
+    stride: u64
+    store: Store
+    /// The rows once more in fewer bytes, which histograms are then made from. The store has no rows in that case.
+    packed: Option<Packed> = .None
+}
+
+/// Rows of a block in which features that never differ from their usual bin in the same row share a byte, as in LightGBM's
+/// exclusive feature bundling (see NOTICE). Columns made from one category are the common case.
+pub struct Packed { width: u64, stride: u64, by_row: Vec<u8>, members: Vec<Member> }
+
+/// Where a feature's bins are: `first + bin` in `column`. The usual bin is not stored when features share the column: rows that
+/// have it for all of them are in slot 0. `usual` is [[ALONE]] for a feature with a column of its own.
+@derive(Copy)
+pub struct Member { column: u32, first: u32, usual: u32 }
+
+pub const ALONE: u32 = 0xffff_ffff
+
+/// Where a feature lives.
+@derive(Copy)
+pub struct Place { block: u32, column: u32 }
+
+/// The quantized matrix. Dense data is kept in blocks; sparse data as rows of global bin numbers.
+pub struct Bins {
+    rows: u64
+    cols: u64
+    cuts: Cuts
+    /// Features that have at least one missing value; their missing rows use the slot after the last bin.
+    has_missing: Vec<bool>
+    blocks: Vec<Block>
+    places: Vec<Place>
+    /// Sparse storage: `entries[row_ptrs[r]..row_ptrs[r + 1]]` ascend. Empty for dense storage.
+    row_ptrs: Vec<u64>
+    entries: Vec<u32>
+    /// Sparse storage whose entries are in a file, four bytes each from the start.
+    entries_in_file: bool = false
+    max_bin: u64
+}
+
+pub fn Bins.is_sparse(b: Bins) -> bool { b.row_ptrs.len() != 0 }
+
+/// Whether training must be given the bytes of the file that holds the bins.
+pub fn Bins.needs_file(b: Bins) -> bool {
+    if b.entries_in_file { return true }
+    for x in b.blocks { if x.store is .InFile(_, _, _) { return true } }
+    false
+}
+
+/// How long the file must be.
+pub fn Bins.file_len(b: Bins) -> u64 {
+    if b.entries_in_file { return 4 * b.row_ptrs[b.rows] }
+    let n: u64 = 0
+    for x in b.blocks { if x.store is .InFile(size, _, _) { n += 2 * size * b.rows * x.features.len() } }
+    n
+}
+
+// The value that stands for a bin: it falls on the same side of every cut as the values in it.
+priv fn Cuts.value_in(c: Cuts, f: u64, bin: u64, cat: bool) -> f32 {
+    let own = c.of(f)
+    if cat { return bin.to_f32() }
+    if bin > 0 { return own[bin - 1] }
+    let first = own[0]
+    // The next smaller number.
+    if first > 0.0f32 { std.f32.from_bits(first.to_bits() - 1) } else if first < 0.0f32 { std.f32.from_bits(first.to_bits() + 1) } else { -std.f32.from_bits(1) }
+}
+
+/// Rows `from..to` as numbers that every tree grown on these bins treats like the original data.
+pub fn Bins.rows_between(b: Bins, meta: orge.data.Meta, file: [u8], from: u64, to: u64) -> orge.data.Matrix fails { orge.Error } {
+    let out = Vec.filled<f32>((to - from) * b.cols, std.f32.NAN)
+    if b.is_sparse() {
+        for r in from..to {
+            let f: u64 = 0
+            for i in b.row_ptrs[r]..b.row_ptrs[r + 1] {
+                let e = if b.entries_in_file { Filed { file, size: 4, at: 0 }.bin(i).to_u32() } else { b.entries[i] }
+                while b.cuts.ptrs[f + 1] <= e { f += 1 }
+                out[(r - from) * b.cols + f] = b.cuts.value_in(f, (e - b.cuts.ptrs[f]).to_u64(), meta.is_cat(f))
+            }
+        }
+        return orge.data.Matrix.dense(out, to - from, b.cols)?
+    }
+    for x in b.blocks {
+        let w = x.features.len()
+        for k in 0..w {
+            let f = x.features[k].to_u64()
+            let n = b.cuts.bins(f)
+            for r in from..to {
+                let bin = match x.store {
+                    .Narrow(_, v) => v[k * b.rows + r].to_u64()
+                    .Medium(_, v) => v[k * b.rows + r].to_u64()
+                    .Wide(_, v) => v[k * b.rows + r].to_u64()
+                    .InFile(size, _, at) => Filed { file, size, at }.bin(k * b.rows + r)
+                }
+                if bin < n { out[(r - from) * b.cols + f] = b.cuts.value_in(f, bin, meta.is_cat(f)) }
+            }
+        }
+    }
+    orge.data.Matrix.dense(out, to - from, b.cols)?
+}
+
+/// The number of `f64` values in the histogram of block `i`. Sparse data counts as one block.
+pub fn Bins.hist_len(b: Bins, i: u64) -> u64 {
+    if b.is_sparse() { 2 * b.cuts.values.len() } else { 2 * b.blocks[i].stride * b.blocks[i].features.len() }
+}
+
+/// The slots that feature `f` has in a histogram.
+@inline
+pub fn Bins.slots(b: Bins, f: u64) -> u64 { if b.is_sparse() { b.cuts.bins(f) } else { b.blocks[b.places[f].block.to_u64()].stride } }
+
+pub fn Bins.block_count(b: Bins) -> u64 { if b.is_sparse() { 1 } else { b.blocks.len() } }
+
+/// The offset of feature `f`'s first slot inside its block's histogram, in `f64` values.
+@inline
+pub fn Bins.hist_offset(b: Bins, f: u64) -> u64 {
+    if b.is_sparse() { return 2 * b.cuts.ptrs[f].to_u64() }
+    let p = b.places[f]
+    2 * p.column.to_u64() * b.blocks[p.block.to_u64()].stride
+}
+
+/// Bytes held by the bins themselves.
+pub fn Bins.bytes(b: Bins) -> u64 {
+    let n = 4 * b.entries.len() + 8 * b.row_ptrs.len()
+    for x in b.blocks {
+        if x.packed is .Some(p) {
+            n += b.rows * (p.width + x.features.len())
+            continue
+        }
+        n += 2 * b.rows * x.features.len() * match x.store { .Narrow(_, _) => 1u64
+            .Medium(_, _) => 2u64
+            .Wide(_, _) => 4u64
+            .InFile(size, _, _) => size }
+    }
+    n
+}
+
+const BLOCK_WIDTH: u64 = 64
+const ROW_CHUNK: u64 = 4096
+
+// Column by column within a few rows, so that both the rows and one feature's cuts stay in cache.
+priv fn fill_rows<T: Slot + std.Storable>(m: orge.data.Matrix, cuts: Cuts, grids: Vec<Option<Grid>>, cat: [bool], features: [u32], first: u64, mut out: [T]) {
+    let w = features.len()
+    let n = out.len() / w
+    let most = 65536 / (m.cols() + 1) + 16
+    let from: u64 = 0
+    while from < n {
+        let to = if from + most < n { from + most } else { n }
+        for k in 0..w {
+            let f = features[k].to_u64()
+            let c = cuts.of(f)
+            if !m.is_sparse() && !cat[f] && grids[k] is .Some(g) {
+                let d = m.dense_values()
+                for i in from..to {
+                    let v = d[(first + i) * m.cols() + f]
+                    out[i * w + k] = Slot.of(if v.is_nan() { c.len() } else { g.find(c, v) })
+                }
+                continue
+            }
+            for i in from..to {
+                let v = if m.is_sparse() { m.at(first + i, f) } else { m.dense_values()[(first + i) * m.cols() + f] }
+                let slot = if v.is_nan() { c.len() } else if cat[f] { v.to_u64() } else { find_bin(c, v) }
+                out[i * w + k] = Slot.of(slot)
+            }
+        }
+        from = to
+    }
+}
+
+// The columns from `first` on, a few at a time, because reading one costs as much as reading its neighbours.
+priv fn fill_columns<T: Slot + std.Storable>(by_row: [T], w: u64, first: u64, rows: u64, mut out: [T]) {
+    let from: u64 = 0
+    while from < rows {
+        let to = if from + 1024 < rows { from + 1024 } else { rows }
+        for k in 0..out.len() / rows { for r in from..to { out[k * rows + r] = Slot.of(Slot.index(by_row[r * w + first + k])) } }
+        from = to
+    }
+}
+
+// How many columns one task fills.
+priv fn columns_at_once(w: u64) -> u64 needs { std.tasks.Tasks } {
+    let n = w / std.tasks.Tasks.width()
+    if n < 1 { 1 } else if n > 8 { 8 } else { n }
+}
+
+// The bins of some features, row by row and column by column.
+priv fn fill<T: Slot + std.Copy + std.Portable + std.Storable>(m: orge.data.Matrix, cuts: Cuts, cat: [bool], features: [u32]) -> (Vec<T>, Vec<T>) needs { std.tasks.Tasks } {
+    let (rows, w) = (m.rows(), features.len())
+    let grids: Vec<Option<Grid>> = [Grid.of(cuts.of(f.to_u64())) for f in features]
+    let by_row = Vec.filled<T>(rows * w, Slot.of(0))
+    std.tasks.par_for_chunks_mut(mut by_row, w * ROW_CHUNK) { i, mut out => fill_rows(m, cuts, grids, cat, features, i * ROW_CHUNK, mut out) }
+    let by_col = Vec.filled<T>(rows * w, Slot.of(0))
+    let some = columns_at_once(w)
+    if rows > 0 { std.tasks.par_for_chunks_mut(mut by_col, some * rows) { i, mut out => fill_columns(by_row, w, i * some, rows, mut out) } }
+    (by_row, by_col)
+}
+
+/// Quantizes `m` with the given cuts. `present` is the number of values of each feature.
+pub fn quantize(m: orge.data.Matrix, meta: orge.data.Meta, move cuts: Cuts, present: [u64], sparse_threshold: f64, max_bin: u64) -> Bins needs { std.tasks.Tasks } fails { orge.Error } {
+    let (rows, cols) = (m.rows(), m.cols())
+    let total: u64 = 0
+    for p in present { total += p }
+    let sparse = rows > 0 && total.to_f64() < sparse_threshold * rows.to_f64() * cols.to_f64()
+    let b = quantize_part(m, meta, move cuts, [present[f] != rows for f in 0..cols], sparse, max_bin)
+    b.pack()
+    b
+}
+
+// The bin that most rows have, and a bit for every row that has another one. No bits when those are too many to share a column.
+priv struct Rare { usual: u64, bits: Vec<u64> }
+
+priv fn rare_rows(col: [u8], slots: u64) -> Rare {
+    let counts = Vec.filled<u64>(256, 0u64)
+    for x in col { counts[x.to_u64()] += 1 }
+    let usual: u64 = 0
+    for i in 1..slots { if counts[i] > counts[usual] { usual = i } }
+    if 2 * counts[usual] < col.len() { return Rare { usual, bits: [] } }
+    let bits = Vec.filled<u64>((col.len() + 63) / 64, 0u64)
+    for r in 0..col.len() { if col[r].to_u64() != usual { bits[r >> 6] = bits[r >> 6] | (1u64 << (r & 63)) } }
+    Rare { usual, bits }
+}
+
+priv fn overlap(a: Vec<u64>, b: Vec<u64>) -> bool {
+    for i in 0..a.len() { if a[i] & b[i] != 0 { return true } }
+    false
+}
+
+/// Lets features with few bins share columns where no row needs two of them. Histograms stay the same up to rounding.
+pub fn Bins.pack(mut b: Bins) needs { std.tasks.Tasks } {
+    for i in 0..b.blocks.len() {
+        let p = b.packing(i)
+        if p is .None { continue }
+        b.blocks[i].packed = p
+        if std.mem.replace(mut b.blocks[i].store, .Narrow([], [])) is .Narrow(_, cols) { b.blocks[i].store = .Narrow([], cols) }
+    }
+}
+
+priv fn Bins.packing(b: Bins, i: u64) -> Option<Packed> needs { std.tasks.Tasks } {
+    let x = b.blocks[i]
+    if x.features.len() < 2 || x.stride > 128 || b.rows < 64 || x.packed is .Some(_) { return .None }
+    if x.store is .Narrow(_, cols) { shared_columns(cols, b.rows, x.features.len(), x.stride) } else { .None }
+}
+
+priv fn shared_columns(cols: [u8], rows: u64, w: u64, stride: u64) -> Option<Packed> needs { std.tasks.Tasks } {
+    let list: Vec<u64> = [k for k in 0..w]
+    let rare: Vec<Rare> = std.tasks.par_map_dynamic(list, 1, { k => rare_rows(cols[k * rows..(k + 1) * rows], stride) })
+    let members: Vec<Member> = []
+    // The rows and the number of slots that each shared column has taken so far; no rows for a feature alone.
+    let taken: Vec<Vec<u64>> = []
+    let slots: Vec<u64> = []
+    for k in 0..w {
+        let at: Option<u64> = .None
+        if rare[k].bits.len() > 0 {
+            for c in 0..taken.len() { if at is .None && taken[c].len() > 0 && slots[c] + stride <= 256 && !overlap(taken[c], rare[k].bits) { at = .Some(c) } }
+        }
+        let c = at ?? taken.len()
+        if c == taken.len() {
+            taken.push(rare[k].bits.clone())
+            slots.push(if rare[k].bits.len() == 0 { 0 } else { 1 })
+        } else { for i in 0..rare[k].bits.len() { taken[c][i] = taken[c][i] | rare[k].bits[i] } }
+        members.push(Member { column: c.to_u32(), first: slots[c].to_u32(), usual: if rare[k].bits.len() == 0 { ALONE } else { rare[k].usual.to_u32() } })
+        slots[c] += stride
+    }
+    let width = taken.len()
+    // Half the columns must go, or the detour is not worth it.
+    if 2 * width > w { return .None }
+    let most: u64 = 0
+    for s in slots { if s > most { most = s } }
+    let by_row = Vec.filled<u8>(rows * width, 0u8)
+    std.tasks.par_for_chunks_mut(mut by_row, width * ROW_CHUNK) { i, mut out =>
+        for k in 0..w {
+            let m = members[k]
+            let col = cols[k * rows + i * ROW_CHUNK..k * rows + i * ROW_CHUNK + out.len() / width]
+            for r in 0..col.len() { if col[r].to_u32() != m.usual { out[r * width + m.column.to_u64()] = (m.first + col[r].to_u32()).to_u8() } }
+        }
+    }
+    .Some(Packed { width, stride: most, by_row, members })
+}
+
+/// Turns the histogram of packed rows into that of the block's features.
+pub fn Packed.unpack(p: Packed, hist: [f64], stride: u64, mut out: [f64]) {
+    let own = 2 * p.stride
+    let totals: Vec<(f64, f64)> = []
+    for c in 0..p.width {
+        let (g, h) = (0.0f64, 0.0f64)
+        for i in 0..p.stride {
+            g += hist[c * own + 2 * i]
+            h += hist[c * own + 2 * i + 1]
+        }
+        totals.push((g, h))
+    }
+    for k in 0..p.members.len() {
+        let m = p.members[k]
+        let from = m.column.to_u64() * own + 2 * m.first.to_u64()
+        let to = k * 2 * stride
+        for i in 0..2 * stride { out[to + i] = hist[from + i] }
+        if m.usual == ALONE { continue }
+        let (g, h) = totals[m.column.to_u64()]
+        for i in 0..stride { if i != m.usual.to_u64() {
+            g -= hist[from + 2 * i]
+            h -= hist[from + 2 * i + 1]
+        } }
+        out[to + 2 * m.usual.to_u64()] = g
+        out[to + 2 * m.usual.to_u64() + 1] = h
+    }
+}
+
+// The number, among the bins of all features, of the one that value `v` of feature `f` is in.
+@inline
+priv fn Cuts.global_bin(c: Cuts, f: u64, v: f32, cat: bool) -> u32 {
+    c.ptrs[f] + (if cat { v.to_u64() } else { find_bin(c.of(f), v) }).to_u32()
+}
+
+// Which features share a block. Those with few bins get blocks of their own, so they do not pay for the histogram of wide ones.
+priv fn block_features(slots: Vec<u64>) -> Vec<Vec<u32>> {
+    let small: u64 = 0
+    for s in slots { if s <= 16 { small += 1 } }
+    let groups: Vec<Vec<u32>> = [[], [], [], []]
+    for f in 0..slots.len() {
+        let g: u64 = if slots[f] <= 16 && small >= 8 { 0 } else if slots[f] <= 256 { 1 } else if slots[f] <= 1024 { 2 } else { 3 }
+        groups[g].push(f.to_u32())
+    }
+    let out: Vec<Vec<u32>> = []
+    for g in 0..4u64 {
+        // A feature with very many bins is alone.
+        let width = if g == 3 { 1u64 } else { BLOCK_WIDTH }
+        for k in 0..groups[g].len() {
+            if k % width == 0 { out.push([]) }
+            out[out.len() - 1].push(groups[g][k])
+        }
+    }
+    out
+}
+
+/// Quantizes some rows of a larger matrix, of which `has_missing` and `sparse` are already known.
+pub fn quantize_part(m: orge.data.Matrix, meta: orge.data.Meta, move cuts: Cuts, move has_missing: Vec<bool>, sparse: bool, max_bin: u64) -> Bins needs { std.tasks.Tasks } {
+    let (rows, cols) = (m.rows(), m.cols())
+    let cat: Vec<bool> = [meta.is_cat(f) for f in 0..cols]
+    let bins = Bins { rows, cols, cuts, has_missing, blocks: [], places: Vec.filled<Place>(cols, Place { block: 0, column: 0 }), row_ptrs: [], entries: [], max_bin }
+    if sparse {
+        bins.row_ptrs.push(0)
+        let row = Vec.filled<f32>(cols, 0.0f32)
+        for r in 0..rows {
+            if m.is_sparse() {
+                let (features, values) = (m.row_indices(r), m.row_values(r))
+                for k in 0..features.len() { bins.entries.push(bins.cuts.global_bin(features[k].to_u64(), values[k], cat[features[k].to_u64()])) }
+            } else {
+                m.fill_row(r, mut row)
+                for f in 0..cols { if !row[f].is_nan() { bins.entries.push(bins.cuts.global_bin(f, row[f], cat[f])) } }
+            }
+            bins.row_ptrs.push(bins.entries.len())
+        }
+        return bins
+    }
+    let slots: Vec<u64> = [bins.cuts.bins(f) + if bins.has_missing[f] { 1u64 } else { 0u64 } for f in 0..cols]
+    for features in block_features(slots) {
+        let stride: u64 = 0
+        for k in 0..features.len() {
+            let f = features[k].to_u64()
+            if slots[f] > stride { stride = slots[f] }
+            bins.places[f] = Place { block: bins.blocks.len().to_u32(), column: k.to_u32() }
+        }
+        let store = if stride <= 256 {
+            let (a, b) = fill<u8>(m, bins.cuts, cat, features)
+            Store.Narrow(a, b)
+        } else if stride <= 65536 {
+            let (a, b) = fill<u16>(m, bins.cuts, cat, features)
+            Store.Medium(a, b)
+        } else {
+            let (a, b) = fill<u32>(m, bins.cuts, cat, features)
+            Store.Wide(a, b)
+        }
+        bins.blocks.push(Block { features: features.clone(), stride, store })
+    }
+    bins
+}
+
+/// Sketches and quantizes a matrix, the way `QuantileDMatrix` does.
+pub fn build(m: orge.data.Matrix, meta: orge.data.Meta, max_bin: u64, sparse_threshold: f64 = 0.2) -> Bins needs { std.tasks.Tasks } fails { orge.Error } {
+    meta.check(m.rows(), m.cols())?
+    let weights = meta.row_weights(m.rows())
+    let (cuts, present) = make_cuts(m, meta, weights, max_bin)?
+    quantize(m, meta, cuts, present, sparse_threshold, max_bin)?
+}

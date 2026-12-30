@@ -1,0 +1,50 @@
+/// Updaters that change existing trees: `prune` and `refresh`.
+namespace orge.update
+
+/// Turns splits whose gain is below gamma, or that lie deeper than max_depth, back into leaves, from the bottom up.
+/// Removed nodes stay in the tree's arrays, marked as deleted, as in XGBoost.
+pub fn prune(mut t: orge.tree.Tree, p: orge.param.Params, rate: f32) fails { orge.Error } {
+    if t.targets != 1 { fail orge.error("vector-leaf trees cannot be pruned") }
+    for start in 0..t.nodes() {
+        if !t.is_leaf(start) || t.feature[start] == orge.tree.DELETED || t.parent[start] == orge.tree.NONE { continue }
+        let n = t.parent[start].to_u64()
+        let depth = t.depth_of(start)
+        loop {
+            let both = t.is_leaf(t.left[n].to_u64()) && t.is_leaf(t.right[n].to_u64())
+            let weak = t.gain[n] < p.gamma || (p.max_depth != 0 && depth > p.max_depth)
+            if !both || !weak { break }
+            t.collapse(n, rate * t.weight[n])
+            if t.parent[n] == orge.tree.NONE { break }
+            n = t.parent[n].to_u64()
+            depth -= 1
+            continue()
+        }
+    }
+}
+
+/// Recomputes the statistics of every node from new gradients, and the leaf values if `refresh_leaf` is set.
+pub fn refresh(mut t: orge.tree.Tree, x: orge.data.Matrix, gpair: [f32], p: orge.param.Params, rate: f32) fails { orge.Error } {
+    if t.targets != 1 { fail orge.error("vector-leaf trees cannot be refreshed") }
+    let reg = orge.split.Reg.of(p)
+    if reg.monotone { fail orge.error("the `refresh` updater does not support monotone constraints") }
+    let sums = Vec.filled<orge.split.Stat>(t.nodes(), orge.split.Stat { g: 0.0, h: 0.0 })
+    for r in 0..x.rows() {
+        let one = orge.split.Stat { g: gpair[2 * r].to_f64(), h: gpair[2 * r + 1].to_f64() }
+        let n: u64 = 0
+        sums[0] = sums[0].plus(one)
+        while !t.is_leaf(n) {
+            n = t.next(n, x.at(r, t.feature[n].to_u64()))
+            sums[n] = sums[n].plus(one)
+        }
+    }
+    for n in 0..t.nodes() {
+        if t.feature[n] == orge.tree.DELETED { continue }
+        t.weight[n] = reg.weight(sums[n])
+        t.cover[n] = sums[n].h.to_f32()
+        if t.is_leaf(n) {
+            if p.refresh_leaf { t.cond[n] = t.weight[n] * rate }
+        } else {
+            t.gain[n] = (reg.gain(sums[t.left[n].to_u64()]) + reg.gain(sums[t.right[n].to_u64()]) - reg.gain(sums[n])).to_f32()
+        }
+    }
+}

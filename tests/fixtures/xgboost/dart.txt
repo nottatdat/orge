@@ -1,0 +1,9 @@
+max_depth=3
+seed=5
+nthread=1
+booster=dart
+rate_drop=0.4
+skip_drop=0.2
+label=real
+=0.7651404484424104
+ubj

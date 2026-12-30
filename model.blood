@@ -1,0 +1,530 @@
+/// Trained models: prediction state, checks, and XGBoost's JSON and UBJSON model files.
+namespace orge.model
+
+pub struct Model {
+    objective: orge.obj.Objective
+    booster: orge.param.Booster
+    /// The starting prediction for each output, on the objective's output scale. A single value serves all outputs.
+    base_score: Vec<f32>
+    boost_from_average: bool
+    features: u64
+    num_class: u64
+    num_target: u64
+    parallel_trees: u64
+    trees: Vec<orge.tree.Tree>
+    /// The output each tree adds to; 0 for vector-leaf trees.
+    groups: Vec<u32>
+    /// Where each boosting round's trees start; one entry more than there are rounds.
+    rounds: Vec<u64>
+    /// DART's weight of each tree; empty means 1.
+    tree_weights: Vec<f32>
+    /// Linear booster: `outputs` weights per feature, then the biases.
+    linear: Vec<f32>
+    linear_rounds: u64
+    /// The categories behind each feature's codes, for models trained on labelled categories.
+    categories: orge.codes.Codes
+    attributes: Vec<(str, str)>
+    /// The categories that count, for models trained with `max_categories`.
+    limit: orge.limit.Limit
+    feature_names: Vec<str>
+    feature_types: Vec<orge.data.FeatureType>
+    /// Target statistics of categorical features. Trees use them as features after the original ones.
+    encoder: orge.ctr.Encoder
+}
+
+/// An untrained model.
+pub fn Model.new(p: orge.param.Params, features: u64, label_cols: u64) -> Model fails { orge.Error } {
+    let objective = orge.obj.Objective.of(p)?
+    let outputs = objective.outputs(label_cols)
+    let multiclass = objective.is_multiclass()
+    if p.base_score.len() > 1 && p.base_score.len() != outputs { fail orge.error("base_score has ${p.base_score.len()} values for $outputs outputs") }
+    Model {
+        objective, booster: p.booster, base_score: p.base_score.clone(), boost_from_average: p.estimates_base(), features,
+        num_class: if multiclass { p.num_class } else { 0 }, num_target: if multiclass { 1 } else { outputs }, parallel_trees: p.num_parallel_tree,
+        trees: [], groups: [], rounds: [0], tree_weights: [], linear: [], linear_rounds: 0, categories: orge.codes.Codes.none(), attributes: [], limit: orge.limit.Limit {},
+        feature_names: [], feature_types: [], encoder: orge.ctr.Encoder { base: features },
+    }
+}
+
+/// How many margins the model computes per row.
+pub fn Model.outputs(m: Model) -> u64 {
+    let n = if m.num_class > m.num_target { m.num_class } else { m.num_target }
+    if n == 0 { 1 } else { n }
+}
+
+/// How many boosting rounds the model holds.
+pub fn Model.boosted_rounds(m: Model) -> u64 { if m.booster == .GbLinear { m.linear_rounds } else { m.rounds.len() - 1 } }
+
+/// The margin every row starts from, one value per output.
+pub fn Model.base_margin(m: Model) -> Vec<f32> fails { orge.Error } {
+    let k = m.outputs()
+    let base: Vec<f32> = if m.base_score.len() == 0 { [0.5] } else { m.base_score.clone() }
+    if base.len() == 1 && k > 1 { base = Vec.filled<f32>(k, base[0]) }
+    if base.len() != k { fail orge.error("the model has ${base.len()} base scores for $k outputs") }
+    m.objective.to_margin(base)?
+}
+
+pub fn Model.tree_weight(m: Model, t: u64) -> f32 { if t < m.tree_weights.len() { m.tree_weights[t] } else { 1.0 } }
+
+/// Reads an attribute, such as `best_iteration`.
+pub fn Model.attribute(m: Model, key: str) -> Option<str> {
+    for kv in m.attributes { if kv.0 == key { return .Some(kv.1.clone()) } }
+    .None
+}
+
+/// Sets an attribute, or removes it when `value` is `.None`.
+pub fn Model.set_attribute(mut m: Model, key: str, value: Option<str>) {
+    let kept: Vec<(str, str)> = []
+    for kv in m.attributes { if kv.0 != key { kept.push((kv.0.clone(), kv.1.clone())) } }
+    if value is .Some(v) { kept.push((key.clone(), v.clone())) }
+    m.attributes = kept
+}
+
+/// The rounds `from..to` as a model of their own, taking every `step`-th round.
+pub fn Model.slice(m: Model, from: u64, to: u64, step: u64 = 1) -> Model fails { orge.Error } {
+    if m.booster == .GbLinear { fail orge.error("a linear model cannot be sliced") }
+    let end = if to == 0 { m.boosted_rounds() } else { to }
+    if step == 0 || from >= end || end > m.boosted_rounds() { fail orge.error("invalid slice $from..$to:$step of ${m.boosted_rounds()} rounds") }
+    let out = m.clone()
+    out.trees = []
+    out.groups = []
+    out.rounds = [0]
+    out.tree_weights = []
+    let r = from
+    while r < end {
+        for t in m.rounds[r]..m.rounds[r + 1] {
+            out.trees.push(m.trees[t].clone())
+            out.groups.push(m.groups[t])
+            if m.tree_weights.len() > 0 { out.tree_weights.push(m.tree_weight(t)) }
+        }
+        out.rounds.push(out.trees.len())
+        r += step
+    }
+    out
+}
+
+// ---- Saving ----
+
+priv fn tree_doc(t: orge.tree.Tree, id: u64, features: u64) -> orge.doc.Value {
+    let n = t.nodes()
+    let dead: i64 = 0
+    let cats: Vec<i64> = []
+    let nodes: Vec<i64> = []
+    let segments: Vec<i64> = []
+    let sizes: Vec<i64> = []
+    for i in 0..n {
+        if t.feature[i] == orge.tree.DELETED { dead += 1 }
+        if !t.is_cat[i] { continue }
+        nodes.push(i.to_i64())
+        segments.push(cats.len().to_i64())
+        let words = t.categories(i)
+        let before = cats.len()
+        for c in 0..words.len() * 32 { if orge.tree.in_set(words, c.to_f32()) { cats.push(c.to_i64()) } }
+        sizes.push((cats.len() - before).to_i64())
+    }
+    let right: Vec<i64> = [x.to_i64() for x in t.right]
+    let leaves: Vec<f32> = []
+    if t.targets > 1 {
+        // A vector leaf keeps its place in the leaf table where a split keeps its right child.
+        for i in 0..n {
+            if !t.is_leaf(i) { continue }
+            right[i] = (leaves.len() / t.targets).to_i64()
+            for k in 0..t.targets { leaves.push(t.leaf_values[i * t.targets + k]) }
+        }
+    }
+    let fields: Vec<orge.doc.Field> = [
+        orge.doc.field("tree_param", .Object([
+            orge.doc.field("num_deleted", orge.doc.text("$dead")), orge.doc.field("num_feature", orge.doc.text("$features")),
+            orge.doc.field("num_nodes", orge.doc.text("$n")), orge.doc.field("size_leaf_vector", orge.doc.text("${t.targets}")),
+        ]))
+        orge.doc.field("id", .Int(id.to_i64()))
+        orge.doc.field("split_type", .Bytes([if c { 1u8 } else { 0u8 } for c in t.is_cat]))
+        orge.doc.field("categories_segments", .Longs(segments))
+        orge.doc.field("categories_sizes", .Longs(sizes))
+        orge.doc.field("categories_nodes", .Ints(nodes))
+        orge.doc.field("categories", .Ints(cats))
+        orge.doc.field("loss_changes", .Floats(t.gain.clone()))
+        orge.doc.field("sum_hessian", .Floats(t.cover.clone()))
+        orge.doc.field("base_weights", .Floats(t.weight.clone()))
+        orge.doc.field("left_children", .Ints([x.to_i64() for x in t.left]))
+        orge.doc.field("right_children", .Ints(right))
+        orge.doc.field("parents", .Ints([if x == orge.tree.NONE && t.targets == 1 { 2147483647i64 } else { x.to_i64() } for x in t.parent]))
+        orge.doc.field("split_indices", .Ints([if x == orge.tree.DELETED { 0x7fff_ffffi64 } else { x.to_i64() } for x in t.feature]))
+        orge.doc.field("split_conditions", .Floats(t.cond.clone()))
+        orge.doc.field("default_left", .Bytes([if d { 1u8 } else { 0u8 } for d in t.default_left]))
+    ]
+    if t.targets > 1 { fields.push(orge.doc.field("leaf_weights", .Floats(leaves))) }
+    .Object(fields)
+}
+
+priv fn one(key: str, param: str, value: str) -> orge.doc.Field { orge.doc.field(key, .Object([orge.doc.field(param, orge.doc.text(value))])) }
+
+priv fn yes(b: bool) -> orge.doc.Value { orge.doc.text(if b { "1" } else { "0" }) }
+
+priv fn objective_doc(o: orge.obj.Objective) -> orge.doc.Value {
+    let fields: Vec<orge.doc.Field> = [orge.doc.field("name", orge.doc.text(o.name))]
+    match o.kind {
+        .Logistic | .Binary | .LogitRaw => fields.push(one("reg_loss_param", "scale_pos_weight", "${o.knob}"))
+        .PseudoHuber => fields.push(one("pseudo_huber_param", "huber_slope", "${o.knob}"))
+        .Tweedie => fields.push(one("tweedie_regression_param", "tweedie_variance_power", "${o.knob}"))
+        .Quantile => fields.push(one("quantile_loss_param", "quantile_alpha", list_text(o.alphas)))
+        .Expectile => fields.push(one("expectile_loss_param", "expectile_alpha", list_text(o.alphas)))
+        .SoftMax | .SoftProb => fields.push(one("softmax_multiclass_param", "num_class", "${o.num_class}"))
+        .Aft => fields.push(orge.doc.field("aft_loss_param", .Object([
+            orge.doc.field("aft_loss_distribution", orge.doc.text(match o.dist { .Normal => "normal"
+                .Logistic => "logistic"
+                .Extreme => "extreme" }))
+            orge.doc.field("aft_loss_distribution_scale", orge.doc.text("${o.knob}"))
+        ])))
+        .RankNdcg | .RankPairwise | .RankMap => {
+            let r = o.rank
+            fields.push(orge.doc.field("lambdarank_param", .Object([
+                orge.doc.field("lambdarank_pair_method", orge.doc.text(if r.topk { "topk" } else { "mean" }))
+                orge.doc.field("lambdarank_num_pair_per_sample", orge.doc.text("${r.pairs}"))
+                orge.doc.field("lambdarank_unbiased", yes(r.unbiased))
+                orge.doc.field("lambdarank_normalization", yes(r.normalize))
+                orge.doc.field("lambdarank_score_normalization", yes(r.normalize_scores))
+                orge.doc.field("lambdarank_bias_norm", orge.doc.text("${r.bias_norm}"))
+                orge.doc.field("ndcg_exp_gain", yes(r.exp_gain))
+            ])))
+            if r.unbiased {
+                fields.push(orge.doc.field("ti+", .Floats([x.to_f32() for x in o.bias.plus])))
+                fields.push(orge.doc.field("tj-", .Floats([x.to_f32() for x in o.bias.minus])))
+            }
+        }
+        _ => {}
+    }
+    .Object(fields)
+}
+
+/// Formats numbers as `[5E-1,1E0]`.
+pub fn list_text(xs: Vec<f32>) -> str {
+    let out: str = "["
+    for i in 0..xs.len() {
+        if i > 0 { out.push(",") }
+        orge.doc.write_float(xs[i], mut out)
+    }
+    out.push("]")
+    out
+}
+
+/// The model as a document in XGBoost's layout.
+pub fn Model.to_doc(m: Model) -> orge.doc.Value {
+    let attributes: Vec<orge.doc.Field> = [orge.doc.field(kv.0, orge.doc.text(kv.1)) for kv in m.attributes if !m.limit.on() || kv.0 != orge.limit.ATTRIBUTE]
+    if m.limit.on() { attributes.push(orge.doc.field(orge.limit.ATTRIBUTE, orge.doc.text(m.limit.to_text(m.categories)))) }
+    let base: Vec<f32> = if m.base_score.len() == 0 { [0.5] } else { m.base_score.clone() }
+    let inner: orge.doc.Value = .Null
+    if m.booster == .GbLinear {
+        inner = .Object([orge.doc.field("weights", .Floats(m.linear.clone())), orge.doc.field("boosted_rounds", .Int(m.linear_rounds.to_i64()))])
+    } else {
+        let fields: Vec<orge.doc.Field> = [
+            orge.doc.field("gbtree_model_param", .Object([
+                orge.doc.field("num_trees", orge.doc.text("${m.trees.len()}"))
+                orge.doc.field("num_parallel_tree", orge.doc.text("${m.parallel_trees}"))
+            ]))
+            orge.doc.field("trees", .List([tree_doc(m.trees[t], t, m.encoder.width()) for t in 0..m.trees.len()]))
+            orge.doc.field("tree_info", orge.doc.plain_ints([g.to_i64() for g in m.groups]))
+            orge.doc.field("iteration_indptr", orge.doc.plain_ints([r.to_i64() for r in m.rounds]))
+            orge.doc.field("cats", m.categories.to_doc())
+        ]
+        if m.tree_weights.len() > 0 { fields.push(orge.doc.field("weight_drop", .List([.Num(w.to_f64()) for w in m.tree_weights]))) }
+        inner = .Object(fields)
+    }
+    .Object([
+        orge.doc.field("version", orge.doc.plain_ints([3, 5, 0]))
+        orge.doc.field("learner", .Object([
+            orge.doc.field("learner_model_param", .Object([
+                orge.doc.field("base_score", orge.doc.text(list_text(base)))
+                orge.doc.field("num_feature", orge.doc.text("${m.features}"))
+                orge.doc.field("num_class", orge.doc.text("${m.num_class}"))
+                orge.doc.field("num_target", orge.doc.text("${m.num_target}"))
+                orge.doc.field("boost_from_average", orge.doc.text(if m.boost_from_average { "1" } else { "0" }))
+            ]))
+            orge.doc.field("gradient_booster", .Object([
+                orge.doc.field("name", orge.doc.text(if m.booster == .GbLinear { "gblinear" } else { "gbtree" }))
+                orge.doc.field("model", inner)
+            ]))
+            orge.doc.field("objective", objective_doc(m.objective))
+            orge.doc.field("attributes", .Object(attributes))
+            orge.doc.field("feature_names", .List([orge.doc.text(s) for s in m.feature_names]))
+            orge.doc.field("feature_types", .List([orge.doc.text(t.name()) for t in m.feature_types]))
+        ]))
+    ])
+}
+
+/// The model as an XGBoost JSON file. Fails for models with target statistics, which XGBoost does not know.
+pub fn Model.to_json(m: Model) -> str fails { orge.Error } {
+    m.exportable()?
+    orge.doc.to_json(m.to_doc())
+}
+
+/// The model as an XGBoost UBJSON file. Fails for models with target statistics.
+pub fn Model.to_ubjson(m: Model) -> Vec<u8> fails { orge.Error } {
+    m.exportable()?
+    orge.doc.to_ubjson(m.to_doc())
+}
+
+/// The model as an orge file, which can hold every model.
+pub fn Model.to_native(m: Model) -> Vec<u8> { orge.native.to_bytes(m) }
+
+priv fn Model.exportable(m: Model) fails { orge.Error } {
+    if !m.encoder.is_empty() { fail orge.error("XGBoost's format cannot hold the target statistics of this model; save it as an orge file (.orge)") }
+}
+
+// ---- Loading ----
+
+/// Loads a model file: orge's own, or XGBoost's JSON or UBJSON, told apart by content. The input is checked in full and may come from anywhere.
+pub fn load(move data: Vec<u8>) -> Model fails { orge.Error } {
+    let json = true
+    // A JSON object goes on with a string, white space or its end; a UBJSON one with a length.
+    if data.len() > 1 && data[0] == '{' && (data[1] == 'L' || data[1] == 'l' || data[1] == 'i' || data[1] == 'U' || data[1] == 'I') { json = false }
+    let d = if json { orge.doc.parse_json(move data)? } else { orge.doc.parse_ubjson(move data)? }
+    if orge.native.is_native(d) {
+        orge.native.check(d)?
+        return from_doc(d, true)?
+    }
+    from_doc(d, false)?
+}
+
+// The most features and outputs a file may name.
+const MAX_FEATURES: u64 = 0x7fff_ffff
+const MAX_OUTPUTS: u64 = 1048576
+
+priv fn params_of(o: orge.doc.Value) -> orge.param.Params fails { orge.Error } {
+    let p = orge.param.Params {}
+    p.objective = o.at("name")?.string()?
+    for group in ["reg_loss_param", "pseudo_huber_param", "tweedie_regression_param", "quantile_loss_param", "expectile_loss_param", "softmax_multiclass_param", "aft_loss_param", "lambdarank_param"] {
+        if o.find(group) is .Some(g) {
+            if g is .Object(fields) {
+                for i in 0..fields.len() {
+                    let value = fields[i].value.string()?
+                    // XGBoost writes this number when it was not set.
+                    if fields[i].key == "lambdarank_num_pair_per_sample" && value == "4294967295" { continue }
+                    p.set(fields[i].key, value)?
+                }
+            }
+        }
+    }
+    p
+}
+
+priv fn from_doc(d: orge.doc.Value, native: bool) -> Model fails { orge.Error } {
+    let learner = if native { d.at("model")?.at("learner")? } else { d.at("learner")? }
+    let lp = learner.at("learner_model_param")?
+    let p = params_of(learner.at("objective")?)?
+    let num_class = lp.at("num_class")?.count(MAX_OUTPUTS)?
+    let num_target: u64 = 1
+    if lp.find("num_target") is .Some(x) { num_target = x.count(MAX_OUTPUTS)? }
+    if p.num_class == 0 { p.num_class = num_class }
+    let features = lp.at("num_feature")?.count(MAX_FEATURES)?
+    let m = Model.new(p, features, 1)?
+    if native { m.encoder = orge.native.encoder_from(d.at("encoder")?, features)? }
+    m.num_class = num_class
+    m.num_target = num_target
+    m.base_score = orge.param.parse_floats("base_score", lp.at("base_score")?.string()?)?
+    if m.base_score.len() == 0 || (m.base_score.len() != 1 && m.base_score.len() != m.outputs()) { fail orge.error("the model has ${m.base_score.len()} base scores for ${m.outputs()} outputs") }
+    if m.objective.outputs(num_target) != m.outputs() { fail orge.error("the model's output count does not fit its objective ${m.objective.name}") }
+    if lp.find("boost_from_average") is .Some(x) { m.boost_from_average = x.boolean()? }
+    if learner.at("objective")?.find("ti+") is .Some(x) { m.objective.bias.plus = [v.to_f64() for v in x.floats()?] }
+    if learner.at("objective")?.find("tj-") is .Some(x) { m.objective.bias.minus = [v.to_f64() for v in x.floats()?] }
+    if m.objective.bias.plus.len() != m.objective.bias.minus.len() { fail orge.error("the position biases have different sizes") }
+
+    if learner.find("attributes") is .Some(a) {
+        if a is .Object(fields) { for i in 0..fields.len() { m.attributes.push((fields[i].key.clone(), fields[i].value.string()?)) } }
+    }
+    if learner.find("feature_names") is .Some(a) {
+        if a.len() > 0 { for i in 0..a.len() { m.feature_names.push(a.items()?[i].string()?) } }
+        if a.len() != 0 && a.len() != features { fail orge.error("the model has ${a.len()} feature names for $features features") }
+    }
+    if learner.find("feature_types") is .Some(a) {
+        if a.len() > 0 { for i in 0..a.len() { m.feature_types.push(orge.data.FeatureType.parse(a.items()?[i].string()?)?) } }
+        if a.len() != 0 && a.len() != features { fail orge.error("the model has ${a.len()} feature types for $features features") }
+    }
+
+    let gb = learner.at("gradient_booster")?
+    let name = gb.at("name")?.string()?
+    if name == "gblinear" {
+        m.booster = .GbLinear
+        let inner = gb.at("model")?
+        m.linear = inner.at("weights")?.floats()?
+        if m.linear.len() != 0 && m.linear.len() / m.outputs() != features + 1 { fail orge.error("the linear model has the wrong number of weights") }
+        if m.linear.len() % m.outputs() != 0 { fail orge.error("the linear model has the wrong number of weights") }
+        for w in m.linear { if !w.is_finite() { fail orge.error("a linear weight is not finite") } }
+        if inner.find("boosted_rounds") is .Some(x) { m.linear_rounds = x.count(0xffff_ffff)? }
+        return m
+    }
+    if name == "dart" {
+        // Files from before XGBoost 3 wrap the trees once more.
+        let g = gb.at("gbtree")?.at("model")?
+        load_trees(mut m, g)?
+        m.tree_weights = gb.at("weight_drop")?.floats()?
+    } else if name == "gbtree" {
+        let g = gb.at("model")?
+        load_trees(mut m, g)?
+        if g.find("weight_drop") is .Some(w) { if w.len() > 0 { m.tree_weights = w.floats()? } }
+    } else { fail orge.error("unknown booster `$name`") }
+    if m.tree_weights.len() > 0 { m.booster = .Dart }
+    if m.tree_weights.len() > m.trees.len() { fail orge.error("the model has more tree weights than trees") }
+    for w in m.tree_weights { if !w.is_finite() { fail orge.error("a tree weight is not finite") } }
+    if m.attribute(orge.limit.ATTRIBUTE) is .Some(text) {
+        if !m.encoder.is_empty() { fail orge.error("a model with target statistics cannot have the attribute `${orge.limit.ATTRIBUTE}`") }
+        m.limit = orge.limit.from_text(text, m)?
+        m.set_attribute(orge.limit.ATTRIBUTE, .None)
+        // Features without any known category had only missing values. Labels in new data are unseen then, whatever their kind.
+        for x in m.limit.known { if x.1.len() == 0 && m.categories.columns.len() > 0 { m.categories.columns[x.0.to_u64()] = .Strings([]) } }
+    }
+    m
+}
+
+priv fn load_trees(mut m: Model, g: orge.doc.Value) fails { orge.Error } {
+    let gp = g.at("gbtree_model_param")?
+    let count = gp.at("num_trees")?.count(0x7fff_ffff)?
+    if gp.find("num_parallel_tree") is .Some(x) { m.parallel_trees = x.count(0x7fff_ffff)? }
+    if m.parallel_trees == 0 { m.parallel_trees = 1 }
+    let trees = g.at("trees")?
+    if trees.len() != count { fail orge.error("the model lists ${trees.len()} trees but announces $count") }
+    let info = g.at("tree_info")?.ints()?
+    if info.len() != count { fail orge.error("tree_info has ${info.len()} entries for $count trees") }
+    let outputs = m.outputs()
+    for t in 0..count {
+        let tree = load_tree(trees.items()?[t], m.encoder.width())?
+        if tree.targets > 1 && tree.targets != outputs { fail orge.error("tree $t has ${tree.targets} values per leaf, expected $outputs") }
+        if info[t] < 0 || info[t].to_u64() >= outputs { fail orge.error("tree $t belongs to output ${info[t]}, but there are $outputs") }
+        m.trees.push(tree)
+        m.groups.push(info[t].to_u32())
+    }
+    if g.find("iteration_indptr") is .Some(r) {
+        m.rounds = []
+        for x in r.ints()? {
+            if x < 0 || (m.rounds.len() > 0 && x.to_u64() < m.rounds[m.rounds.len() - 1]) { fail orge.error("the round offsets are not ascending") }
+            m.rounds.push(x.to_u64())
+        }
+    } else {
+        let widest: u64 = 0
+        for x in m.groups { if x.to_u64() > widest { widest = x.to_u64() } }
+        let per = (widest + 1) * m.parallel_trees
+        if count % per != 0 { fail orge.error("the trees do not form whole rounds") }
+        m.rounds = [r * per for r in 0..count / per + 1]
+    }
+    if m.rounds.len() == 0 || m.rounds[0] != 0 || m.rounds[m.rounds.len() - 1] != count { fail orge.error("the round offsets do not cover all trees") }
+    if g.find("cats") is .Some(c) { m.categories = orge.codes.Codes.from_doc(c, m.features)? }
+}
+
+priv fn load_tree(d: orge.doc.Value, model_features: u64) -> orge.tree.Tree fails { orge.Error } {
+    let tp = d.at("tree_param")?
+    let n = tp.at("num_nodes")?.count(0x7fff_ffff)?
+    let features = tp.at("num_feature")?.count(MAX_FEATURES)?
+    if features > model_features { fail orge.error("a tree uses more features than the model has") }
+    let targets: u64 = 1
+    if tp.find("size_leaf_vector") is .Some(x) { targets = x.count(MAX_OUTPUTS)? }
+    if targets == 0 { targets = 1 }
+    if n == 0 { fail orge.error("a tree has no nodes") }
+
+    let left = nodes_of(d, "left_children", n)?
+    let right = nodes_of(d, "right_children", n)?
+    let feature = nodes_of(d, "split_indices", n)?
+    let cond = floats_of(d, "split_conditions", n)?
+    let default_left = nodes_of(d, "default_left", n)?
+    let split_type: Vec<i64> = if d.find("split_type") is .Some(x) { if x.len() == n { x.ints()? } else { fail orge.error("split_type has the wrong size") } } else { Vec.filled<i64>(n, 0i64) }
+    let t = orge.tree.Tree.empty(model_features, targets)
+    t.gain = floats_of(d, "loss_changes", n)?
+    t.cover = floats_of(d, "sum_hessian", n)?
+    let weights = d.at("base_weights")?.floats()?
+    // Vector-leaf trees grown on projected gradients have fewer weights per node than outputs.
+    if weights.len() > 0 && weights.len() % n == 0 && weights.len() / n <= targets { t.weight = weights } else { fail orge.error("base_weights has ${weights.len()} values for $n nodes") }
+    let leaves: Vec<f32> = if targets > 1 { d.at("leaf_weights")?.floats()? } else { [] }
+
+    t.left = Vec.filled<i32>(n, orge.tree.NONE)
+    t.right = Vec.filled<i32>(n, orge.tree.NONE)
+    t.parent = Vec.filled<i32>(n, orge.tree.NONE)
+    t.feature = Vec.filled<u32>(n, orge.tree.DELETED)
+    t.cond = cond
+    t.default_left = [x != 0 for x in default_left]
+    t.is_cat = Vec.filled<bool>(n, false)
+    t.cat_begin = Vec.filled<u32>(n, 0u32)
+    t.cat_size = Vec.filled<u32>(n, 0u32)
+    if targets > 1 { t.leaf_values = Vec.filled<f32>(n * targets, 0.0f32) }
+
+    // Walk from the root. A node reached twice means a cycle or a shared child.
+    let seen = Vec.filled<bool>(n, false)
+    seen[0] = true
+    let stack: Vec<u64> = [0]
+    while stack.try_pop() is .Some(i) {
+        t.feature[i] = 0
+        if left[i] < 0 {
+            if targets == 1 {
+                if !t.cond[i].is_finite() { fail orge.error("a leaf value is not finite") }
+                continue
+            }
+            let at = if leaves.len() == n * targets { i } else if right[i] >= 0 { right[i].to_u64() } else { fail orge.error("a leaf has no values") }
+            if at >= leaves.len() / targets { fail orge.error("a leaf points outside the leaf table") }
+            for k in 0..targets {
+                if !leaves[at * targets + k].is_finite() { fail orge.error("a leaf value is not finite") }
+                t.leaf_values[i * targets + k] = leaves[at * targets + k]
+            }
+            continue
+        }
+        if left[i] >= n.to_i64() || right[i] < 0 || right[i] >= n.to_i64() { fail orge.error("node $i has a child outside the tree") }
+        if feature[i] < 0 || feature[i] >= model_features.to_i64() { fail orge.error("node $i splits on feature ${feature[i]}, but the model has $model_features") }
+        t.feature[i] = feature[i].to_u32()
+        t.left[i] = left[i].to_i32()
+        t.right[i] = right[i].to_i32()
+        if split_type[i] != 0 && split_type[i] != 1 { fail orge.error("node $i has an unknown split type") }
+        t.is_cat[i] = split_type[i] == 1
+        if !t.is_cat[i] && t.cond[i].is_nan() { fail orge.error("node $i has no threshold") }
+        for c in [left[i].to_u64(), right[i].to_u64()] {
+            if seen[c] { fail orge.error("node $c is reached twice") }
+            seen[c] = true
+            t.parent[c] = i.to_i32()
+            stack.push(c)
+        }
+    }
+    for i in 0..n { if !seen[i] {
+        t.cond[i] = 0.0
+        t.default_left[i] = false
+    } }
+    load_categories(mut t, d, n)?
+    t
+}
+
+priv fn load_categories(mut t: orge.tree.Tree, d: orge.doc.Value, n: u64) fails { orge.Error } {
+    let any = t.has_categorical()
+    if !any { return }
+    let nodes = d.at("categories_nodes")?.ints()?
+    let segments = d.at("categories_segments")?.ints()?
+    let sizes = d.at("categories_sizes")?.ints()?
+    let cats = d.at("categories")?.ints()?
+    if segments.len() != nodes.len() || sizes.len() != nodes.len() { fail orge.error("the category tables have different sizes") }
+    let total = cats.len().to_i64()
+    let filled = Vec.filled<bool>(n, false)
+    for k in 0..nodes.len() {
+        let i = nodes[k]
+        if i < 0 || i >= n.to_i64() || segments[k] < 0 || sizes[k] <= 0 { fail orge.error("the category tables are invalid") }
+        if segments[k] > total || sizes[k] > total || segments[k] + sizes[k] > total { fail orge.error("the category tables are invalid") }
+        if filled[i.to_u64()] { fail orge.error("node $i lists its categories twice") }
+        filled[i.to_u64()] = true
+        let words: Vec<u32> = []
+        for c in cats[segments[k].to_u64()..(segments[k] + sizes[k]).to_u64()] {
+            // The bound keeps a hostile file from asking for a huge bit set.
+            if c < 0 || c >= 16777216 { fail orge.error("category $c is out of range") }
+            orge.tree.set_category(mut words, c.to_u32())
+        }
+        if t.cat_words.len() + words.len() > 0x3fff_ffff { fail orge.error("the category sets are too large") }
+        t.cat_begin[i.to_u64()] = t.cat_words.len().to_u32()
+        t.cat_size[i.to_u64()] = words.len().to_u32()
+        t.cat_words.append_copy(words)
+    }
+    for i in 0..n { if t.is_cat[i] && !filled[i] { fail orge.error("node $i lists no categories") } }
+}
+
+priv fn nodes_of(d: orge.doc.Value, key: str, n: u64) -> Vec<i64> fails { orge.Error } {
+    let v = d.at(key)?.ints()?
+    if v.len() != n { fail orge.error("`$key` has ${v.len()} entries for $n nodes") }
+    v
+}
+
+priv fn floats_of(d: orge.doc.Value, key: str, n: u64) -> Vec<f32> fails { orge.Error } {
+    let v = d.at(key)?.floats()?
+    if v.len() != n { fail orge.error("`$key` has ${v.len()} entries for $n nodes") }
+    v
+}

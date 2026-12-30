@@ -1,0 +1,59 @@
+<!-- The functions of orge for ClickHouse. Copy this file to the server's configuration directory, which loads *_function.*ml, and
+     .build/orge-clickhouse to user_scripts. Models are files in the directory after models=.
+     The model is LowCardinality so that the program gets a name once for each block and not for every row. -->
+<functions>
+    <function>
+        <type>executable_pool</type>
+        <name>orge_predict</name>
+        <argument><type>LowCardinality(String)</type><name>model</name></argument>
+        <argument><type>Array(Nullable(Float64))</type><name>features</name></argument>
+        <return_type>Float32</return_type>
+        <format>Native</format>
+        <command>orge-clickhouse predict models=/var/lib/clickhouse/user_files/orge_models</command>
+        <pool_size>16</pool_size>
+        <max_command_execution_time>600</max_command_execution_time>
+        <command_read_timeout>600000</command_read_timeout>
+        <deterministic>false</deterministic>
+    </function>
+    <function>
+        <type>executable_pool</type>
+        <name>orge_predict_map</name>
+        <argument><type>LowCardinality(String)</type><name>model</name></argument>
+        <argument><type>Map(String, Nullable(String))</type><name>features</name></argument>
+        <return_type>Float32</return_type>
+        <format>Native</format>
+        <command>orge-clickhouse predict models=/var/lib/clickhouse/user_files/orge_models</command>
+        <pool_size>16</pool_size>
+        <max_command_execution_time>600</max_command_execution_time>
+        <command_read_timeout>600000</command_read_timeout>
+        <deterministic>false</deterministic>
+    </function>
+    <function>
+        <type>executable_pool</type>
+        <name>orge_predict_list</name>
+        <argument><type>LowCardinality(String)</type><name>model</name></argument>
+        <argument><type>Array(Nullable(Float64))</type><name>features</name></argument>
+        <argument><type>String</type><name>output</name></argument>
+        <return_type>Array(Float32)</return_type>
+        <format>Native</format>
+        <command>orge-clickhouse predict_list models=/var/lib/clickhouse/user_files/orge_models</command>
+        <pool_size>16</pool_size>
+        <max_command_execution_time>600</max_command_execution_time>
+        <command_read_timeout>600000</command_read_timeout>
+        <deterministic>false</deterministic>
+    </function>
+    <function>
+        <type>executable_pool</type>
+        <name>orge_predict_map_list</name>
+        <argument><type>LowCardinality(String)</type><name>model</name></argument>
+        <argument><type>Map(String, Nullable(String))</type><name>features</name></argument>
+        <argument><type>String</type><name>output</name></argument>
+        <return_type>Array(Float32)</return_type>
+        <format>Native</format>
+        <command>orge-clickhouse predict_list models=/var/lib/clickhouse/user_files/orge_models</command>
+        <pool_size>16</pool_size>
+        <max_command_execution_time>600</max_command_execution_time>
+        <command_read_timeout>600000</command_read_timeout>
+        <deterministic>false</deterministic>
+    </function>
+</functions>

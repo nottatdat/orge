@@ -1,0 +1,8 @@
+max_depth=3
+seed=1
+nthread=1
+objective=reg:quantileerror
+quantile_alpha=[0.2,0.8]
+label=real
+=0.24782319083927482
+ubj

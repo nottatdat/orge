@@ -1,0 +1,806 @@
+/// Histogram-based tree growth: everything that does not depend on how many values a leaf has.
+/// `single.blood` and `multi.blood` add the rest, each with its own [[NodeState]].
+namespace orge.grow
+
+/// Part of a node's rows. `rows` may be longer than `len`; the rest is unused.
+pub struct Segment { rows: Vec<u32>, len: u64 }
+
+/// A finished leaf and the rows that reached it.
+pub struct Leaf { node: u64, segments: Vec<Segment> }
+
+/// A new tree and where the training rows ended up.
+pub struct Grown { tree: orge.tree.Tree, leaves: Vec<Leaf> }
+
+/// What a node knows about its gradients: sums, bounds, gain, leaf weights and the best split found so far.
+pub trait NodeState {
+    /// The state of a root whose gradients add up to `sums`, one per target.
+    fn root(sums: Vec<orge.split.Stat>, reg: orge.split.Reg) -> Self
+    /// Tries all splits on one feature and keeps the best one.
+    fn search(mut s: Self, rules: Rules, c: Column)
+    /// Takes over the best split of `o`, a copy of this state that searched other features, if it is better.
+    fn offer(mut s: Self, move o: Self)
+    /// The best split, with the gain that decides whether and when the node is split.
+    fn best(s: Self) -> orge.split.Candidate
+    /// The feature's categories in the order in which the search went through them.
+    fn order(s: Self, c: Column) -> Vec<u32>
+    /// The states of both children of the best split.
+    fn children(mut s: Self, rules: Rules) -> (Self, Self)
+    /// The sum of all hessians.
+    fn hessian(s: Self) -> f64
+    /// Puts the node's weights into those of the tree, which has one per node and target.
+    fn write(s: Self, node: u64, mut weights: Vec<f32>)
+}
+
+/// One feature's part of a node's histogram. The bins of the first target start at `at`, those of the next one `apart` later.
+pub struct Column { feature: u32, cuts: [f32], missing: bool, hist: [f64], at: u64, apart: u64 }
+
+/// A node that may still be split.
+priv struct Node<S> {
+    id: u64 = 0
+    depth: u64 = 0
+    state: S
+    segments: Vec<Segment> = []
+    count: u64 = 0
+    // One buffer per strip, with the strip's bins for the first target, then for the second, and so on. Empty when the node is never evaluated.
+    hist: Vec<Vec<f64>> = []
+    // Which features the node may use; empty means all.
+    mask: Vec<bool> = []
+    // Features used on the way to the node; kept only for interaction constraints.
+    path: Vec<u32> = []
+    // The children, when they were made before it is certain that the node is split. Its rows and histograms are then theirs.
+    kids: Vec<Kids<S>> = []
+}
+
+// Children without their numbers in the tree.
+priv struct Kids<S> { left: Node<S>, right: Node<S>, categories: Vec<u32> }
+
+/// A few neighbouring features of one block: the unit of split search.
+pub struct Strip {
+    block: u64
+    // Range within the block's histogram.
+    lo: u64
+    hi: u64
+    features: Vec<u32>
+}
+
+/// Buffers and settings that outlive one tree.
+pub struct Grower {
+    priv strips: Vec<Strip>
+    // Unused histogram buffers, by strip and by block.
+    priv spare_strips: Vec<Vec<Vec<f64>>>
+    priv spare_blocks: Vec<Vec<Vec<f64>>>
+    // What the current tree uses: whether each strip has a feature of it, and which columns of each block.
+    priv live: Vec<bool>
+    priv used: Vec<Used>
+    priv part: u64
+}
+
+/// The columns of a block that a tree uses, or `all`. Histograms of the others stay empty.
+pub struct Used { all: bool, columns: Vec<u32> }
+
+/// What the growth of one tree reads.
+pub struct Input {
+    b: view orge.bins.Bins
+    /// Needed only when [[orge.bins.Bins.needs_file]] says so.
+    file: [u8]
+    meta: view orge.data.Meta
+    /// A gradient and a hessian for every row, first all rows for the first target, then for the second, and so on.
+    gpair: [f32]
+    p: view orge.param.Params
+    /// The features that the tree may use.
+    features: Vec<u32>
+    /// The fewest rows that become a task of their own, [[MIN_PART]] or [[SMALL_PART]].
+    part: u64
+}
+
+priv fn Input.targets(x: Input) -> u64 { x.gpair.len() / (2 * x.b.rows) }
+
+priv fn Input.pairs_of(x: Input, target: u64) -> [f32] { x.gpair[2 * x.b.rows * target..2 * x.b.rows * (target + 1)] }
+
+const STRIP_SLOTS: u64 = 1024
+const MAX_PARTS: u64 = 24
+// The fewest rows that become a task of their own. Loss-guided growth has few nodes at hand, so it needs small parts to keep all
+// threads busy to the end. Depth-wise growth has many nodes and is better off with fewer histograms to add up. The size may not
+// depend on the nodes that are made together, because that depends on the number of threads.
+pub const MIN_PART: u64 = 4096
+pub const SMALL_PART: u64 = 1024
+const BATCH: u64 = 256
+// Loss-guided growth splits one node at a time, which is too little work for many threads. So the children of the next few nodes in
+// line are made together. Nearly all of them are used.
+const AHEAD_NODES: u64 = 16
+
+pub fn Grower.new(b: orge.bins.Bins) -> Grower {
+    let strips: Vec<Strip> = []
+    for i in 0..b.block_count() {
+        let count = if b.is_sparse() { b.cols } else { b.blocks[i].features.len() }
+        let open = Strip { block: i, lo: 0, hi: 0, features: [] }
+        for k in 0..count {
+            let f = if b.is_sparse() { k.to_u32() } else { b.blocks[i].features[k] }
+            open.hi += 2 * b.slots(f.to_u64())
+            open.features.push(f)
+            if open.hi - open.lo >= 2 * STRIP_SLOTS || k + 1 == count {
+                let next = Strip { block: i, lo: open.hi, hi: open.hi, features: [] }
+                strips.push(std.mem.replace(mut open, next))
+            }
+        }
+    }
+    Grower { spare_strips: [[] for _s in 0..strips.len()], spare_blocks: [[] for _i in 0..b.block_count()], live: [], used: [], part: MIN_PART, strips }
+}
+
+// Notes which strips and columns a tree with these features needs. All columns of a block in memory are read when that is no more work.
+priv fn Grower.choose(mut g: Grower, b: orge.bins.Bins, features: Vec<u32>) {
+    let on = Vec.filled<bool>(b.cols, false)
+    for f in features { on[f.to_u64()] = true }
+    // The root's sums may come from the first feature.
+    on[0] = true
+    g.live = []
+    for s in g.strips {
+        let some = false
+        for f in s.features { some = some || on[f.to_u64()] }
+        g.live.push(some)
+    }
+    if b.is_sparse() {
+        g.used = [Used { all: true, columns: [] }]
+        return
+    }
+    g.used = []
+    for x in b.blocks {
+        let columns: Vec<u32> = []
+        for k in 0..x.features.len() { if on[x.features[k].to_u64()] { columns.push(k.to_u32()) } }
+        let most = 4 * columns.len() >= 3 * x.features.len() && !(x.store is .InFile(_, _, _))
+        g.used.push(Used { all: columns.len() > 0 && (most || x.packed is .Some(_)), columns })
+    }
+}
+
+// ---- Histogram building ----
+
+const AHEAD: u64 = 32
+
+// Adds the gradient pairs of `rows` to the bins of `width` features. The rows of a deep node are far apart in memory,
+// so each batch first touches all its cache lines, which lets the loads overlap, and then does the additions.
+// Returns a value made from the touched bytes, so that the loads are not optimized away.
+@overflow(wrap)
+priv fn add_rows<T: orge.bins.Slot>(by_row: [T], width: u64, stride: u64, rows: [u32], gpair: [f32], mut out: [f64]) -> u64 {
+    let step = 2 * stride
+    let touched: u64 = 0
+    let batch: [simd<f64, 2>; 32] = [std.simd.f64x2.splat(0.0); 32]
+    let i: u64 = 0
+    while i < rows.len() {
+        let n = if rows.len() - i < AHEAD { rows.len() - i } else { AHEAD }
+        for j in 0..n {
+            let r = rows[i + j].to_u64()
+            touched ^= orge.bins.Slot.index(by_row[r * width]) ^ orge.bins.Slot.index(by_row[r * width + width - 1])
+            batch[j] = std.simd.f64x2.from_array([gpair[2 * r].to_f64(), gpair[2 * r + 1].to_f64()])
+        }
+        for j in 0..n {
+            let r = rows[i + j].to_u64()
+            let gh = batch[j]
+            let row = by_row[r * width..r * width + width]
+            let base: u64 = 0
+            for f in 0..width {
+                let at = base + 2 * orge.bins.Slot.index(row[f])
+                std.simd.f64x2.store_slice(std.simd.f64x2.add(std.simd.f64x2.load_slice(out, at), gh), mut out, at)
+                base += step
+            }
+        }
+        i += n
+    }
+    touched
+}
+
+// The same for some of the columns, or for bins in a file.
+@overflow(wrap)
+priv fn add_some<R: orge.bins.Reader>(by_row: R, width: u64, stride: u64, columns: [u32], rows: [u32], gpair: [f32], mut out: [f64]) -> u64 {
+    let step = 2 * stride
+    let touched: u64 = 0
+    let batch: [simd<f64, 2>; 32] = [std.simd.f64x2.splat(0.0); 32]
+    let i: u64 = 0
+    while i < rows.len() {
+        let n = if rows.len() - i < AHEAD { rows.len() - i } else { AHEAD }
+        for j in 0..n {
+            let r = rows[i + j].to_u64()
+            touched ^= by_row.bin(r * width) ^ by_row.bin(r * width + width - 1)
+            batch[j] = std.simd.f64x2.from_array([gpair[2 * r].to_f64(), gpair[2 * r + 1].to_f64()])
+        }
+        for j in 0..n {
+            let first = rows[i + j].to_u64() * width
+            let gh = batch[j]
+            for c in columns {
+                let f = c.to_u64()
+                let at = step * f + 2 * by_row.bin(first + f)
+                std.simd.f64x2.store_slice(std.simd.f64x2.add(std.simd.f64x2.load_slice(out, at), gh), mut out, at)
+            }
+        }
+        i += n
+    }
+    touched
+}
+
+priv fn add_held<T: orge.bins.Slot>(by_row: [T], width: u64, stride: u64, used: Used, rows: [u32], gpair: [f32], mut out: [f64]) -> u64 {
+    if used.all { add_rows(by_row, width, stride, rows, gpair, mut out) } else { add_some(orge.bins.Held<T> { bins: by_row }, width, stride, used.columns, rows, gpair, mut out) }
+}
+
+@overflow(wrap)
+priv fn add_sparse<R: orge.bins.Reader>(row_ptrs: [u64], entries: R, rows: [u32], gpair: [f32], mut out: [f64]) {
+    for i in 0..rows.len() {
+        let r = rows[i].to_u64()
+        let gh = std.simd.f64x2.from_array([gpair[2 * r].to_f64(), gpair[2 * r + 1].to_f64()])
+        let (lo, hi) = (row_ptrs[r], row_ptrs[r + 1])
+        let row = entries.part(lo, hi)
+        for e in 0..hi - lo {
+            let at = 2 * row.bin(e)
+            std.simd.f64x2.store_slice(std.simd.f64x2.add(std.simd.f64x2.load_slice(out, at), gh), mut out, at)
+        }
+    }
+}
+
+/// One block's histogram for one target over the segments `lo..hi` of a node.
+pub struct Build { pair: u64, target: u64, block: u64, lo: u64, hi: u64, out: Vec<f64>, touched: u64 = 0 }
+
+pub fn Build.run(mut t: Build, b: orge.bins.Bins, file: [u8], used: Used, segments: Vec<Segment>, gpair: [f32]) {
+    if b.is_sparse() {
+        std.slice.fill(mut t.out, 0.0)
+        for s in segments[t.lo..t.hi] {
+            let rows = s.rows[0..s.len]
+            if b.entries_in_file { add_sparse(b.row_ptrs, orge.bins.Filed { file, size: 4, at: 0 }, rows, gpair, mut t.out) } else { add_sparse(b.row_ptrs, orge.bins.Held<u32> { bins: b.entries }, rows, gpair, mut t.out) }
+        }
+        return
+    }
+    let x = b.blocks[t.block]
+    if x.packed is .Some(p) {
+        let shared = Vec.filled<f64>(2 * p.width * p.stride, 0.0)
+        for s in segments[t.lo..t.hi] { t.touched ^= add_rows<u8>(p.by_row, p.width, p.stride, s.rows[0..s.len], gpair, mut shared) }
+        p.unpack(shared, x.stride, mut t.out)
+        return
+    }
+    std.slice.fill(mut t.out, 0.0)
+    let w = x.features.len()
+    for s in segments[t.lo..t.hi] {
+        let rows = s.rows[0..s.len]
+        t.touched ^= match x.store {
+            .Narrow(bins, _) => add_held<u8>(bins, w, x.stride, used, rows, gpair, mut t.out)
+            .Medium(bins, _) => add_held<u16>(bins, w, x.stride, used, rows, gpair, mut t.out)
+            .Wide(bins, _) => add_held<u32>(bins, w, x.stride, used, rows, gpair, mut t.out)
+            .InFile(size, at, _) => add_some(orge.bins.Filed { file, size, at }, w, x.stride, used.columns, rows, gpair, mut t.out)
+        }
+    }
+}
+
+// Two siblings: rows are read for `small`; `big` comes from the parent's histogram by subtraction. The root is alone, as `small`.
+priv struct Pair<S> { small: Node<S>, big: Node<S>, small_is_left: bool }
+
+// Adds up one strip of `small`, subtracts it from the parent's, and searches both for splits, each with its own copy of the node's state.
+priv struct Eval<S> { pair: u64, strip: u64, small: Vec<f64>, big: Vec<f64>, small_state: S, big_state: S }
+
+@overflow(wrap)
+pub fn add_into(mut a: [f64], b: [f64]) {
+    let n = a.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(a, i), std.simd.f64x4.load_slice(b, i)), mut a, i)
+        i += 4
+    }
+    while i < n {
+        a[i] += b[i]
+        i += 1
+    }
+}
+
+@overflow(wrap)
+pub fn subtract(mut a: [f64], b: [f64]) {
+    let n = a.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        std.simd.f64x4.store_slice(std.simd.f64x4.sub(std.simd.f64x4.load_slice(a, i), std.simd.f64x4.load_slice(b, i)), mut a, i)
+        i += 4
+    }
+    while i < n {
+        a[i] -= b[i]
+        i += 1
+    }
+}
+
+/// What the search needs to know about the features.
+pub struct Rules { reg: orge.split.Reg, monotone: Vec<i32>, is_cat: Vec<bool>, groups: Vec<Vec<u32>> }
+
+pub fn Rules.of(p: orge.param.Params, meta: orge.data.Meta, cols: u64) -> Rules {
+    Rules {
+        reg: orge.split.Reg.of(p), monotone: p.monotone_constraints.clone(), is_cat: [meta.is_cat(f) for f in 0..cols],
+        groups: p.interaction_constraints.clone(),
+    }
+}
+
+/// The monotone constraint of feature `f`: -1, 0 or 1.
+pub fn Rules.constraint(r: Rules, f: u64) -> i32 { if f < r.monotone.len() { r.monotone[f] } else { 0 } }
+
+// Searches the features of one strip.
+priv fn search_strip<S: NodeState>(b: orge.bins.Bins, rules: Rules, strip: Strip, hist: [f64], mask: Vec<bool>, mut state: S) {
+    let at: u64 = 0
+    for fx in strip.features {
+        let f = fx.to_u64()
+        if mask.len() == 0 || mask[f] {
+            NodeState.search(mut state, rules, Column { feature: fx, cuts: b.cuts.of(f), missing: b.has_missing[f], hist, at, apart: strip.hi - strip.lo })
+        }
+        at += 2 * b.slots(f)
+    }
+}
+
+// `builds` holds the strip's block for every target, `parts` builds each.
+priv fn Eval.run<S: NodeState>(mut t: Eval<S>, b: orge.bins.Bins, rules: Rules, strip: Strip, builds: [Build], parts: u64, pair: Pair<S>) {
+    let len = strip.hi - strip.lo
+    for k in 0..builds.len() / parts {
+        let own = builds[k * parts..(k + 1) * parts]
+        let _ = std.slice.copy_from(mut t.small[k * len..(k + 1) * len], own[0].out[strip.lo..strip.hi])
+        for i in 1..parts { add_into(mut t.small[k * len..(k + 1) * len], own[i].out[strip.lo..strip.hi]) }
+    }
+    search_strip(b, rules, strip, t.small, pair.small.mask, mut t.small_state)
+    if t.big.len() != 0 {
+        subtract(mut t.big, t.small)
+        search_strip(b, rules, strip, t.big, pair.big.mask, mut t.big_state)
+    }
+}
+
+// ---- Partitioning ----
+
+/// Splits one segment: the rows that go left stay in it, the others move to `right`.
+pub struct Part { node: u64, seg: Segment, right: Segment }
+
+/// Where the rows of a split node go: `lut` has a 1 for every bin that goes left, and one entry more for missing values.
+pub struct Route { feature: u64, lut: Vec<u8> }
+
+@overflow(wrap)
+priv fn part_rows<R: orge.bins.Reader>(col: R, lut: [u8], mut rows: [u32], mut right: [u32]) -> u64 {
+    let nl: u64 = 0
+    for i in 0..rows.len() {
+        let x = rows[i]
+        let left = lut[col.bin(x.to_u64())].to_u64()
+        right[i - nl] = x
+        rows[nl] = x
+        nl += left
+    }
+    nl
+}
+
+@overflow(wrap)
+priv fn part_sparse<R: orge.bins.Reader>(b: orge.bins.Bins, entries: R, f: u64, lut: [u8], mut rows: [u32], mut right: [u32]) -> u64 {
+    let (lo, hi) = (b.cuts.ptrs[f].to_u64(), b.cuts.ptrs[f + 1].to_u64())
+    let nl: u64 = 0
+    for i in 0..rows.len() {
+        let x = rows[i]
+        // The row's first entry from this feature on.
+        let (p, end) = (b.row_ptrs[x.to_u64()], b.row_ptrs[x.to_u64() + 1])
+        let q = end
+        while p < q {
+            let m = (p + q) >> 1
+            if entries.bin(m) < lo { p = m + 1 } else { q = m }
+        }
+        let bin = if p < end { entries.bin(p) } else { hi }
+        let left = lut[if bin < hi { bin - lo } else { hi - lo }].to_u64()
+        right[i - nl] = x
+        rows[nl] = x
+        nl += left
+    }
+    nl
+}
+
+pub fn Part.run(mut t: Part, b: orge.bins.Bins, file: [u8], route: Route) {
+    let n = t.seg.len
+    let tmp = Vec.filled<u32>(n, 0u32)
+    let (f, lut) = (route.feature, route.lut[..])
+    let nl = if b.is_sparse() {
+        if b.entries_in_file { part_sparse(b, orge.bins.Filed { file, size: 4, at: 0 }, f, lut, mut t.seg.rows[0..n], mut tmp) } else { part_sparse(b, orge.bins.Held<u32> { bins: b.entries }, f, lut, mut t.seg.rows[0..n], mut tmp) }
+    } else {
+        let from = b.places[f].column.to_u64() * b.rows
+        let to = from + b.rows
+        match b.blocks[b.places[f].block.to_u64()].store {
+            .Narrow(_, bins) => part_rows(orge.bins.Held<u8> { bins: bins[from..to] }, lut, mut t.seg.rows[0..n], mut tmp)
+            .Medium(_, bins) => part_rows(orge.bins.Held<u16> { bins: bins[from..to] }, lut, mut t.seg.rows[0..n], mut tmp)
+            .Wide(_, bins) => part_rows(orge.bins.Held<u32> { bins: bins[from..to] }, lut, mut t.seg.rows[0..n], mut tmp)
+            .InFile(size, _, at) => part_rows(orge.bins.Filed { file, size, at: at + from * size }, lut, mut t.seg.rows[0..n], mut tmp)
+        }
+    }
+    t.seg.len = nl
+    // Keep the exact size: the buffer lives as long as the child does.
+    t.right = Segment { rows: std.slice.to_vec(tmp[0..n - nl]), len: n - nl }
+}
+
+// Joins the segments of a small node, so that deep nodes do not drag many tiny pieces along.
+priv fn tidy(move segments: Vec<Segment>, count: u64, part: u64) -> Vec<Segment> {
+    if segments.len() <= 1 || count > 2 * part { return segments }
+    let all: Vec<u32> = Vec.with_capacity(count)
+    for s in segments { for i in 0..s.len { all.push(s.rows[i]) } }
+    [Segment { rows: all, len: count }]
+}
+
+// ---- Growth ----
+
+// An open node in the queue. Loss-guided growth takes the one with the highest gain first; depth-wise growth, which leaves `gain` at 0,
+// and ties take the lowest id.
+priv struct Queued<S> { gain: f32, node: Node<S> }
+
+impl<S> std.Eq for Queued<S> { fn eq(a: Queued<S>, b: Queued<S>) -> bool { a.gain == b.gain && a.node.id == b.node.id } }
+
+impl<S> std.Ord for Queued<S> {
+    fn cmp(a: Queued<S>, b: Queued<S>) -> std.Ordering { if a.gain != b.gain { a.gain.cmp(b.gain) } else { b.node.id.cmp(a.node.id) } }
+    fn unordered(_v: Queued<S>) -> bool { false }
+}
+
+priv fn Grower.take_strip(mut g: Grower, s: u64, targets: u64) -> Vec<f64> {
+    g.spare_strips[s].try_pop() ?? Vec.filled<f64>((g.strips[s].hi - g.strips[s].lo) * targets, 0.0)
+}
+
+// Keeps a node's histograms for other nodes. Strips that the tree does not use have none.
+priv fn Grower.reuse(mut g: Grower, mut hist: Vec<Vec<f64>>) {
+    for s in 0..hist.len() { if hist[s].len() > 0 { g.spare_strips[s].push(std.mem.take(mut hist[s])) } }
+}
+
+priv fn Grower.take_block(mut g: Grower, b: orge.bins.Bins, i: u64) -> Vec<f64> {
+    g.spare_blocks[i].try_pop() ?? Vec.filled<f64>(b.hist_len(i), 0.0)
+}
+
+priv fn Grower.retire<S>(mut g: Grower, move n: Node<S>, mut leaves: Vec<Leaf>) {
+    g.reuse(mut n.hist)
+    let segments = std.mem.take(mut n.segments)
+    if n.kids.try_pop() is .Some(k) {
+        g.reuse(mut k.left.hist)
+        g.reuse(mut k.right.hist)
+        segments = std.mem.take(mut k.left.segments)
+        for x in move std.mem.take(mut k.right.segments) { segments.push(move x) }
+    }
+    leaves.push(Leaf { node: n.id, segments })
+}
+
+// Segment ranges of about equal size. They depend on the rows only, so results do not depend on the thread count.
+priv fn cut_parts(segments: Vec<Segment>, count: u64, blocks: u64, part: u64) -> Vec<(u64, u64)> {
+    let cap = if blocks >= MAX_PARTS { 1u64 } else { MAX_PARTS / blocks }
+    let goal = count / cap + 1
+    if goal < part { goal = part }
+    let out: Vec<(u64, u64)> = []
+    let lo: u64 = 0
+    let have: u64 = 0
+    for i in 0..segments.len() {
+        have += segments[i].len
+        if have >= goal || i + 1 == segments.len() {
+            out.push((lo, i + 1))
+            lo = i + 1
+            have = 0
+        }
+    }
+    out
+}
+
+// Builds the histograms of every pair's small node and finds the best splits of all nodes in `pairs`. Returns the root's cover if `root` is set.
+priv fn Grower.evaluate<S: NodeState + std.Clone + std.Storable>(mut g: Grower, x: Input, rules: Rules, root: bool, mut pairs: Vec<Pair<S>>) -> f32 needs { std.tasks.Tasks } {
+    let (b, targets) = (x.b, x.targets())
+    let blocks: Vec<u64> = []
+    // The position of each block among those that the tree uses.
+    let rank: Vec<u64> = []
+    for i in 0..b.block_count() {
+        rank.push(blocks.len())
+        if g.used[i].all || g.used[i].columns.len() > 0 { blocks.push(i) }
+    }
+    let builds: Vec<Build> = []
+    let cover: f32 = 0.0
+    // Index of the first build of each pair.
+    let first: Vec<u64> = []
+    let parts: Vec<u64> = []
+    let rows: u64 = 0
+    for p in 0..pairs.len() {
+        rows += pairs[p].small.count
+        let cuts = cut_parts(pairs[p].small.segments, pairs[p].small.count, blocks.len() * targets, g.part)
+        first.push(builds.len())
+        parts.push(cuts.len())
+        for i in blocks { for t in 0..targets { for c in cuts { builds.push(Build { pair: p, target: t, block: i, lo: c.0, hi: c.1, out: g.take_block(b, i) }) } } }
+    }
+    if rows * b.cols * targets < 20000 {
+        for t in mut builds { t.run(b, x.file, g.used[t.block], pairs[t.pair].small.segments, x.pairs_of(t.target)) }
+    } else {
+        std.tasks.par_for_chunks_mut(mut builds, 1) { _i, mut chunk =>
+            chunk[0].run(b, x.file, g.used[chunk[0].block], pairs[chunk[0].pair].small.segments, x.pairs_of(chunk[0].target))
+        }
+    }
+    if root { pairs[0].small.state = NodeState.root(root_sums(x, builds, mut cover), rules.reg) }
+
+    let evals: Vec<Eval<S>> = Vec.with_capacity(pairs.len() * g.strips.len())
+    for p in 0..pairs.len() {
+        for s in 0..g.strips.len() {
+            if !g.live[s] { continue }
+            let big: Vec<f64> = if root { [] } else { std.mem.take(mut pairs[p].big.hist[s]) }
+            evals.push(Eval { pair: p, strip: s, small: g.take_strip(s, targets), big, small_state: pairs[p].small.state.clone(), big_state: pairs[p].big.state.clone() })
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut evals, 1) { _i, mut chunk =>
+        let p = chunk[0].pair
+        let strip = g.strips[chunk[0].strip]
+        let width = parts[p] * targets
+        let from = first[p] + rank[strip.block] * width
+        chunk[0].run(b, rules, strip, builds[from..from + width], parts[p], pairs[p])
+    }
+    for t in mut builds { g.spare_blocks[t.block].push(std.mem.take(mut t.out)) }
+    for p in mut pairs { p.small.hist = [[] for _s in 0..g.strips.len()] }
+    for t in move evals {
+        let pair = t.pair
+        pairs[pair].small.hist[t.strip] = move t.small
+        NodeState.offer(mut pairs[pair].small.state, move t.small_state)
+        if !root {
+            pairs[pair].big.hist[t.strip] = move t.big
+            NodeState.offer(mut pairs[pair].big.state, move t.big_state)
+        }
+    }
+    cover
+}
+
+// The root's sums: for complete data XGBoost adds up the first feature's bins, otherwise all gradients. Its cover adds up the rounded hessians.
+priv fn root_sums(x: Input, builds: Vec<Build>, mut cover: f32) -> Vec<orge.split.Stat> {
+    let b = x.b
+    let complete = !b.is_sparse()
+    for m in b.has_missing { if m { complete = false } }
+    let sums: Vec<orge.split.Stat> = []
+    for k in 0..x.targets() {
+        let sum = orge.split.Stat { g: 0.0, h: 0.0 }
+        if complete {
+            let (at, block) = (b.hist_offset(0), b.places[0].block.to_u64())
+            let own: Vec<u64> = []
+            for t in 0..builds.len() { if builds[t].target == k && builds[t].block == block { own.push(t) } }
+            for i in 0..b.cuts.bins(0) {
+                let one = orge.split.Stat { g: 0.0, h: 0.0 }
+                for t in own { one = one.plus(orge.split.Stat { g: builds[t].out[at + 2 * i], h: builds[t].out[at + 2 * i + 1] }) }
+                sum = sum.plus(one)
+            }
+        } else {
+            let grads = x.pairs_of(k)
+            for i in 0..grads.len() / 2 { sum = sum.plus(orge.split.Stat { g: grads[2 * i].to_f64(), h: grads[2 * i + 1].to_f64() }) }
+        }
+        cover += sum.h.to_f32()
+        sums.push(sum)
+    }
+    sums
+}
+
+/// Which features a node at `depth` may use: the sampled ones that the interaction constraints allow after `path`.
+pub fn mask_of(allowed: Vec<u32>, features: u64, path: Vec<u32>, groups: Vec<Vec<u32>>, depth: u64) -> Vec<bool> {
+    let m = Vec.filled<bool>(features, false)
+    for f in allowed { m[f.to_u64()] = true }
+    if groups.len() == 0 || depth == 0 { return m }
+    // Interaction constraints: features already used, and every group that contains all of them.
+    let ok = Vec.filled<bool>(features, false)
+    for f in path { ok[f.to_u64()] = true }
+    for g in groups {
+        let covers = true
+        for f in path { if !g.contains(f) { covers = false } }
+        if covers { for f in g { ok[f.to_u64()] = true } }
+    }
+    for f in 0..features { m[f] = m[f] && ok[f] }
+    m
+}
+
+// The categories that go right when `n` is split.
+priv fn Grower.categories<S: NodeState>(g: Grower, b: orge.bins.Bins, n: Node<S>) -> Vec<u32> {
+    let c = NodeState.best(n.state)
+    if c.kind == .Numeric { return [] }
+    let f = c.feature.to_u64()
+    let at = b.hist_offset(f)
+    let block = if b.is_sparse() { 0u64 } else { b.places[f].block.to_u64() }
+    for s in 0..g.strips.len() {
+        let t = g.strips[s]
+        if t.block != block || at < t.lo || at >= t.hi { continue }
+        let bins = b.cuts.bins(f)
+        // A one-hot split needs no order, and sorting thousands of categories takes long.
+        if c.kind == .OneHot { return c.categories(bins, []) }
+        return c.categories(bins, NodeState.order(n.state, Column { feature: c.feature, cuts: b.cuts.of(f), missing: b.has_missing[f], hist: n.hist[s], at: at - t.lo, apart: t.hi - t.lo }))
+    }
+    []
+}
+
+// Routes the rows of the nodes in `batch` to new children and finds the best splits of those, unless `open` says that no more splits follow.
+priv fn Grower.make_children<S: NodeState + std.Clone + std.Storable>(mut g: Grower, x: Input, rules: Rules, open: bool, mut columns: orge.sample.Columns, mut rng: orge.num.Mt19937, mut batch: Vec<Node<S>>) needs { std.tasks.Tasks } {
+    let (b, p, targets) = (x.b, x.p, x.targets())
+    let min_hess = 2.0 * p.min_child_weight.to_f64() * targets.to_f64()
+    let routes: Vec<Route> = []
+    let tasks: Vec<Part> = []
+    let sets: Vec<Vec<u32>> = []
+    let rows: u64 = 0
+    for k in 0..batch.len() {
+        let c = NodeState.best(batch[k].state)
+        let cats = g.categories(b, batch[k])
+        let bins = b.cuts.bins(c.feature.to_u64())
+        let lut: Vec<u8> = Vec.with_capacity(bins + 1)
+        for i in 0..bins {
+            let left = if c.kind == .Numeric { i < c.at.to_u64() } else { !orge.tree.in_set(cats, i.to_f32()) }
+            lut.push(if left { 1 } else { 0 })
+        }
+        lut.push(if c.default_left { 1 } else { 0 })
+        routes.push(Route { feature: c.feature.to_u64(), lut })
+        sets.push(cats)
+        rows += batch[k].count
+        for s in move std.mem.take(mut batch[k].segments) { tasks.push(Part { node: k, seg: move s, right: Segment { rows: [], len: 0 } }) }
+    }
+    if rows < 8192 {
+        for t in mut tasks { t.run(b, x.file, routes[t.node]) }
+    } else {
+        std.tasks.par_for_chunks_mut(mut tasks, 1) { _i, mut chunk => chunk[0].run(b, x.file, routes[chunk[0].node]) }
+    }
+    let sides: Vec<(Vec<Segment>, Vec<Segment>)> = [([], []) for _k in 0..batch.len()]
+    for t in move tasks {
+        let k = t.node
+        sides[k].0.push(move t.seg)
+        sides[k].1.push(move t.right)
+    }
+    let pairs: Vec<Pair<S>> = []
+    // Which node each pair belongs to.
+    let owners: Vec<u64> = []
+    for k in 0..batch.len() {
+        let (ls, rs) = std.mem.replace(mut sides[k], ([], []))
+        let (left, right) = split_node(mut batch[k], rules, move ls, move rs, g.part)
+        let (lh, rh) = (NodeState.hessian(left.state), NodeState.hessian(right.state))
+        let useful = open && !(p.max_depth > 0 && left.depth >= p.max_depth) && (lh >= min_hess || rh >= min_hess)
+        let hist = std.mem.take(mut batch[k].hist)
+        if !useful {
+            g.reuse(mut hist)
+            batch[k].kids.push(Kids { left, right, categories: std.mem.take(mut sets[k]) })
+            continue
+        }
+        if !uses_all(columns, x) {
+            left.mask = mask_of(columns.at_depth(left.depth, mut rng), b.cols, left.path, rules.groups, left.depth)
+            right.mask = mask_of(columns.at_depth(right.depth, mut rng), b.cols, right.path, rules.groups, right.depth)
+        }
+        owners.push(k)
+        if rh < lh {
+            left.hist = move hist
+            pairs.push(Pair { small: right, big: left, small_is_left: false })
+        } else {
+            right.hist = move hist
+            pairs.push(Pair { small: left, big: right, small_is_left: true })
+        }
+    }
+    if pairs.len() == 0 { return }
+    let _ = g.evaluate(x, rules, false, mut pairs)
+    let i: u64 = 0
+    for pair in move pairs {
+        let k = owners[i]
+        i += 1
+        let on_left = pair.small_is_left
+        let (small, big) = (move pair.small, move pair.big)
+        let (left, right) = if on_left { (small, big) } else { (big, small) }
+        batch[k].kids.push(Kids { left, right, categories: std.mem.take(mut sets[k]) })
+    }
+}
+
+// The children of `n`, given their rows.
+priv fn split_node<S: NodeState>(mut n: Node<S>, rules: Rules, move ls: Vec<Segment>, move rs: Vec<Segment>, part: u64) -> (Node<S>, Node<S>) {
+    let feature = NodeState.best(n.state).feature
+    let path = n.path.clone()
+    if rules.groups.len() != 0 && !path.contains(feature) { path.push(feature) }
+    let (left, right) = NodeState.children(mut n.state, rules)
+    (child(n.depth + 1, move left, move ls, part, path.clone()), child(n.depth + 1, move right, move rs, part, move path))
+}
+
+priv fn child<S>(depth: u64, move state: S, move segments: Vec<Segment>, part: u64, move path: Vec<u32>) -> Node<S> {
+    let count: u64 = 0
+    for s in segments { count += s.len }
+    Node { depth, state, segments: tidy(move segments, count, part), count, path }
+}
+
+// Whether every node may use every feature.
+priv fn uses_all(columns: orge.sample.Columns, x: Input) -> bool { columns.all(x.b.cols) && x.p.interaction_constraints.len() == 0 }
+
+/// Grows one tree with `outputs` values per leaf, and leaves the thresholds and values of its leaves to the caller.
+pub fn Grower.grow<S: NodeState + std.Clone + std.Storable>(mut g: Grower, x: Input, outputs: u64, mut columns: orge.sample.Columns, mut rng: orge.num.Mt19937) -> Grown needs { std.tasks.Tasks } {
+    let (b, p, targets) = (x.b, x.p, x.targets())
+    let tree = orge.tree.Tree.new(b.cols, outputs)
+    let leaves: Vec<Leaf> = []
+    let rules = Rules.of(p, x.meta, b.cols)
+    let by_gain = p.grow_policy == .LossGuide
+    let gamma = p.gamma * (targets.to_f32() / outputs.to_f32())
+    g.choose(b, x.features)
+    g.part = x.part
+
+    let none: S = NodeState.root(Vec.filled<orge.split.Stat>(targets, orge.split.Stat { g: 0.0, h: 0.0 }), rules.reg)
+    let root = Node<S> { state: none.clone(), segments: root_segments(b.rows, g.part), count: b.rows }
+    if !uses_all(columns, x) { root.mask = mask_of(columns.at_depth(0, mut rng), b.cols, [], rules.groups, 0) }
+    let start: Vec<Pair<S>> = [Pair { small: root, big: Node<S> { state: none }, small_is_left: true }]
+    let cover = g.evaluate(x, rules, true, mut start)
+    let done = start.swap_remove(0) catch { _ => return Grown { tree, leaves } }
+    let first = move done.small
+    // One weight per node and target.
+    let weights = Vec.filled<f32>(targets, 0.0f32)
+    NodeState.write(first.state, 0, mut weights)
+    tree.cover[0] = cover
+    let queue: std.BinaryHeap<Queued<S>> = std.BinaryHeap.new()
+    if NodeState.best(first.state).gain > 0.0f32 { queue.push(Queued { gain: 0.0, node: move first }) } else { g.retire(move first, mut leaves) }
+
+    let n_leaves: u64 = 1
+    // Nodes of one level that are split together.
+    let most_nodes = if by_gain || targets > 128 { 1u64 } else { BATCH / targets }
+    while !queue.is_empty() {
+        // Take the next nodes to split.
+        let batch: Vec<Node<S>> = []
+        while batch.len() < most_nodes && queue.peek_view() is .Some(next) {
+            if batch.len() > 0 && next.node.depth != batch[0].depth { break }
+            let q = queue.pop() ?? break
+            if splittable(q.node, gamma, p) && !(p.max_leaves > 0 && n_leaves == p.max_leaves) {
+                n_leaves += 1
+                batch.push(move q.node)
+            } else { g.retire(move q.node, mut leaves) }
+        }
+        if batch.len() == 0 { continue }
+        let open = !(p.max_leaves > 0 && n_leaves >= p.max_leaves)
+        if batch[0].kids.len() == 0 {
+            // Loss-guided growth also makes the children of the next nodes in line.
+            let waiting: Vec<Node<S>> = []
+            let left = if p.max_leaves > 0 { (p.max_leaves - n_leaves) / 4 } else { AHEAD_NODES }
+            let most = if left < AHEAD_NODES { left } else { AHEAD_NODES }
+            // With features drawn per node, the order in which nodes are made decides which ones they get.
+            if !by_gain || columns.draws() || std.tasks.Tasks.width() < 2 { most = 0 }
+            for _k in 1..most {
+                let q = queue.pop() ?? break
+                if q.node.kids.len() == 0 && splittable(q.node, gamma, p) { batch.push(move q.node) } else { waiting.push(move q.node) }
+            }
+            g.make_children(x, rules, open, mut columns, mut rng, mut batch)
+            if by_gain { while batch.len() > 1 { if batch.try_pop() is .Some(n) { waiting.push(move n) } } }
+            for n in move waiting { queue.push(Queued { gain: NodeState.best(n.state).gain, node: move n }) }
+        }
+
+        // Enter the splits into the tree.
+        for n in move batch {
+            let kids = n.kids.try_pop() ?? continue
+            let c = NodeState.best(n.state)
+            let numeric = c.kind == .Numeric
+            let l = tree.split(n.id, orge.tree.Split {
+                feature: c.feature, cond: if numeric { c.cond } else { std.f32.NAN }, default_left: c.default_left, is_cat: !numeric, categories: move kids.categories, gain: c.gain,
+            })
+            for _t in 0..2 * targets { weights.push(0.0) }
+            // The node's own weights may have changed when its children were made.
+            NodeState.write(n.state, n.id, mut weights)
+            NodeState.write(kids.left.state, l, mut weights)
+            NodeState.write(kids.right.state, l + 1, mut weights)
+            let (lh, rh) = (NodeState.hessian(kids.left.state), NodeState.hessian(kids.right.state))
+            tree.cover[n.id] = (lh + rh).to_f32()
+            tree.cover[l] = lh.to_f32()
+            tree.cover[l + 1] = rh.to_f32()
+            let (left, right) = (move kids.left, move kids.right)
+            left.id = l
+            right.id = l + 1
+            let (lg, rg) = (NodeState.best(left.state).gain, NodeState.best(right.state).gain)
+            // Not `for c in [left, right]`, which would copy the rows and the histograms.
+            if lg > 0.0f32 { queue.push(Queued { gain: if by_gain { lg } else { 0.0 }, node: move left }) } else { g.retire(move left, mut leaves) }
+            if rg > 0.0f32 { queue.push(Queued { gain: if by_gain { rg } else { 0.0 }, node: move right }) } else { g.retire(move right, mut leaves) }
+        }
+    }
+    tree.weight = weights
+    Grown { tree, leaves }
+}
+
+// Whether the node may be split, apart from the number of leaves.
+priv fn splittable<S: NodeState>(n: Node<S>, gamma: f32, p: orge.param.Params) -> bool {
+    let gain = NodeState.best(n.state).gain
+    gain > 0.0f32 && gain >= gamma && !(p.max_depth > 0 && n.depth == p.max_depth)
+}
+
+priv fn root_segments(rows: u64, part: u64) -> Vec<Segment> needs { std.tasks.Tasks } {
+    let size = rows / MAX_PARTS + 1
+    if size < part { size = part }
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while at < rows {
+        starts.push(at)
+        at += size
+    }
+    std.tasks.par_map_dynamic(starts, 1, { from =>
+        let end = if from + size < rows { from + size } else { rows }
+        Segment { rows: [i.to_u32() for i in from..end], len: end - from }
+    })
+}
+
+/// Every run of rows: its leaf node, and which leaf and segment hold it.
+pub fn Grown.runs(g: Grown) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    for l in 0..g.leaves.len() { for s in 0..g.leaves[l].segments.len() { out.push((g.leaves[l].node, l, s)) } }
+    out
+}
+
+/// The rows of a run from [[Grown.runs]].
+pub fn Grown.rows_of(g: Grown, run: (u64, u64, u64)) -> [u32] {
+    let s = g.leaves[run.1].segments[run.2]
+    s.rows[0..s.len]
+}

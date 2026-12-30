@@ -1,0 +1,15 @@
+orge is under the Apache License 2.0, see LICENSE. It is an independent project, not affiliated with those named here.
+
+The algorithms, parameter names and model formats follow these projects, both under the Apache License 2.0:
+
+  XGBoost   https://github.com/dmlc/xgboost     Copyright XGBoost Contributors
+  CatBoost  https://github.com/catboost/catboost  Copyright YANDEX LLC and CatBoost Contributors
+
+Two ideas come from LightGBM (MIT License), https://github.com/microsoft/LightGBM, Copyright (c) Microsoft Corporation, Copyright (c) The LightGBM developers:
+features that are never set in the same row share a histogram column (`Packed` in `bins`), and only the most frequent categories of a feature are kept (`limit`).
+
+orge is original Blood code. Routines that follow one of these implementations step by step, so that results
+agree exactly, say so in a comment that starts with "Ported from".
+
+Modules that follow CatBoost's CPU trainer closely: `borders` (choice of borders), `ctr` (target statistics), `leaves` (leaf values)
+and `symmetric` (search for symmetric trees, folds for ordered statistics and ordered boosting, sampling, default learning rate).

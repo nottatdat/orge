@@ -1,0 +1,8 @@
+max_depth=3
+seed=1
+nthread=1
+objective=multi:softmax
+num_class=3
+label=cls
+=0.6636067859207591
+ubj

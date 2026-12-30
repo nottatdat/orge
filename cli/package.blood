@@ -1,0 +1,6 @@
+Package {
+    name: "orge-cli"
+    version: "0.1.0"
+    entry: "orge_cli.main"
+    deps: [Dep { name: "orge" }]
+}

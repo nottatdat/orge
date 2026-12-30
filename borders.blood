@@ -1,0 +1,192 @@
+/// CatBoost's ways of cutting a list of numbers into bins, used for features of symmetric trees and for targets.
+/// The methods are ports of CatBoost's `grid_creator` algorithms (see NOTICE).
+namespace orge.borders
+
+@derive(Copy, Eq, Show)
+pub enum Method { Median, GreedyLogSum, UniformAndQuantiles, MinEntropy, MaxLogSum, Uniform, GreedyMinEntropy }
+
+pub fn Method.parse(s: str) -> Method fails { orge.Error } {
+    match s {
+        "Median" => .Median
+        "GreedyLogSum" => .GreedyLogSum
+        "UniformAndQuantiles" => .UniformAndQuantiles
+        "MinEntropy" => .MinEntropy
+        "MaxLogSum" => .MaxLogSum
+        "Uniform" => .Uniform
+        "GreedyMinEntropy" => .GreedyMinEntropy
+        _ => fail orge.error("unknown border type `$s`: expected Median, GreedyLogSum, UniformAndQuantiles, MinEntropy, MaxLogSum, Uniform or GreedyMinEntropy")
+    }
+}
+
+@inline
+priv fn order(a: f32, b: f32) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+// The cost of a bin with this many values.
+priv fn cost(entropy: bool, w: f64) -> f64 {
+    let l = std.f64.ln(w + 0.00000001)
+    if entropy { w * l } else { -l }
+}
+
+/// At most `count` increasing borders for `values`, which must not contain NaN. A value belongs above a border when it is greater.
+pub fn select(move values: Vec<f32>, count: u64, method: Method) -> Vec<f32> {
+    if values.len() == 0 || count == 0 { return [] }
+    values.sort_by { a, b => order(a, b) }
+    let n = values.len()
+    if values[0] == values[n - 1] { return [] }
+    let out: Vec<f32> = []
+    match method {
+        .GreedyLogSum => out = greedy(values, count, false)
+        .GreedyMinEntropy => out = greedy(values, count, true)
+        .MinEntropy => out = best(values, count, true)
+        .MaxLogSum => out = best(values, count, false)
+        .Median => out = medians(values, count)
+        .Uniform => {
+            let (lo, hi) = (values[0], values[n - 1])
+            for i in 0..count { out.push(lo + (i + 1).to_f32() * (hi - lo) / (count + 1).to_f32()) }
+        }
+        .UniformAndQuantiles => {
+            let half = count / 2
+            let (lo, hi) = (values[0], values[n - 1])
+            out = medians(values, count - half)
+            for i in 0..half { out.push(between(lo + (i + 1).to_f32() * (hi - lo) / (half + 1).to_f32(), values)) }
+        }
+    }
+    out.sort_by { a, b => order(a, b) }
+    let kept: Vec<f32> = []
+    for b in out { if b.is_finite() && (kept.len() == 0 || kept[kept.len() - 1] != b) { kept.push(b) } }
+    kept
+}
+
+// The border in the middle between the values around `x`.
+priv fn between(x: f32, sorted: Vec<f32>) -> f32 {
+    let k = std.slice.partition_point(sorted, { v => v < x })
+    let last = sorted[sorted.len() - 1]
+    if k == sorted.len() { return if 2.0f32 * last > last + 1.0f32 { 2.0f32 * last } else { last + 1.0f32 } }
+    if k == 0 { return if 0.5f32 * sorted[0] < 2.0f32 * sorted[0] { 0.5f32 * sorted[0] } else { 2.0f32 * sorted[0] } }
+    let mid = (sorted[k - 1] + sorted[k]) * 0.5f32
+    if mid == sorted[k] { sorted[k - 1] } else { mid }
+}
+
+priv fn medians(sorted: Vec<f32>, count: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..count {
+        let k = (i + 1) * sorted.len() / (count + 1)
+        let v = sorted[if k < sorted.len() { k } else { sorted.len() - 1 }]
+        if v != sorted[0] { out.push(between(v, sorted)) }
+    }
+    out
+}
+
+// A run of sorted values and the best place to cut it near its middle.
+@derive(Copy)
+priv struct Bin { from: u64, to: u64, cut: u64, score: f64 }
+
+priv fn Bin.new(sorted: Vec<f32>, from: u64, to: u64, entropy: bool) -> Bin {
+    let mid = from + (to - from) / 2
+    let v = sorted[mid]
+    let lb = from + std.slice.partition_point(sorted[from..mid], { x => x < v })
+    let ub = mid + std.slice.partition_point(sorted[mid..to], { x => x <= v })
+    let (a, b) = (cut_score(from, to, lb, entropy), cut_score(from, to, ub, entropy))
+    if a >= b { Bin { from, to, cut: lb, score: a } } else { Bin { from, to, cut: ub, score: b } }
+}
+
+priv fn cut_score(from: u64, to: u64, cut: u64, entropy: bool) -> f64 {
+    if cut == from || cut == to { return -std.f64.INFINITY }
+    cost(entropy, (to - from).to_f64()) - cost(entropy, (cut - from).to_f64()) - cost(entropy, (to - cut).to_f64())
+}
+
+// Cuts the most promising bin near its middle, again and again. The queue is a binary heap laid out as in the C++ library,
+// because the order of equal scores decides which bins are cut before the borders run out.
+priv fn greedy(sorted: Vec<f32>, count: u64, entropy: bool) -> Vec<f32> {
+    let heap: Vec<Bin> = [Bin.new(sorted, 0, sorted.len(), entropy)]
+    while heap.len() <= count && heap[0].cut != heap[0].from && heap[0].cut != heap[0].to {
+        let top = pop(mut heap)
+        push(mut heap, Bin.new(sorted, top.from, top.cut, entropy))
+        push(mut heap, Bin.new(sorted, top.cut, top.to, entropy))
+    }
+    [0.5f32 * sorted[b.from - 1] + 0.5f32 * sorted[b.from] for b in heap if b.from > 0]
+}
+
+priv fn push(mut heap: Vec<Bin>, b: Bin) {
+    heap.push(b)
+    rise(mut heap, heap.len() - 1)
+}
+
+priv fn rise(mut heap: Vec<Bin>, start: u64) {
+    let at = start
+    let b = heap[at]
+    while at > 0 && heap[(at - 1) / 2].score < b.score {
+        heap[at] = heap[(at - 1) / 2]
+        at = (at - 1) / 2
+    }
+    heap[at] = b
+}
+
+priv fn pop(mut heap: Vec<Bin>) -> Bin {
+    let top = heap[0]
+    let n = heap.len()
+    // The hole at the top sinks to a leaf, the last element fills it and rises.
+    let hole: u64 = 0
+    while 2 * hole + 1 < n {
+        let c = 2 * hole + 1
+        if c + 1 < n && heap[c].score < heap[c + 1].score { c += 1 }
+        heap[hole] = heap[c]
+        hole = c
+    }
+    if hole != n - 1 {
+        heap[hole] = heap[n - 1]
+        rise(mut heap, hole)
+    }
+    let _ = heap.try_pop()
+    top
+}
+
+// The borders with the smallest total cost, by dynamic programming over the distinct values.
+priv fn best(sorted: Vec<f32>, count: u64, entropy: bool) -> Vec<f32> {
+    let values: Vec<f32> = []
+    // below[i]: how many values are at most values[i].
+    let below: Vec<f64> = []
+    for i in 0..sorted.len() {
+        if i == 0 || sorted[i] != sorted[i - 1] {
+            values.push(sorted[i])
+            below.push(0.0)
+        }
+        below[below.len() - 1] = (i + 1).to_f64()
+    }
+    let n = values.len()
+    if n <= count + 1 { return [(values[i] + values[i + 1]) / 2.0f32 for i in 0..n - 1] }
+    // costs[j]: the best cost of cutting values 0..=j into the current number of bins.
+    let costs: Vec<f64> = [cost(entropy, w) for w in below]
+    let choices: Vec<Vec<u32>> = []
+    for l in 1..count + 1 {
+        let next = Vec.filled<f64>(n, std.f64.INFINITY)
+        let from = Vec.filled<u32>(n, 0u32)
+        // The best last border moves right with j, so halving the range of j also halves the search.
+        let todo: Vec<(u64, u64, u64, u64)> = [(l, n, l - 1, n - 1)]
+        while todo.try_pop() is .Some(t) {
+            if t.0 >= t.1 { continue }
+            let j = t.0 + (t.1 - t.0) / 2
+            let end = if t.3 < j - 1 { t.3 } else { j - 1 }
+            let at = t.2
+            for i in t.2..end + 1 {
+                let c = costs[i] + cost(entropy, below[j] - below[i])
+                if c <= next[j] {
+                    next[j] = c
+                    at = i
+                }
+            }
+            from[j] = at.to_u32()
+            todo.push((t.0, j, t.2, at))
+            todo.push((j + 1, t.1, at, t.3))
+        }
+        choices.push(from)
+        costs = next
+    }
+    let out: Vec<f32> = []
+    let j = n - 1
+    for l in 0..count {
+        j = choices[count - 1 - l][j].to_u64()
+        out.push((values[j] + values[j + 1]) / 2.0f32)
+    }
+    out
+}

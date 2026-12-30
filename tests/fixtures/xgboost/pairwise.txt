@@ -1,0 +1,8 @@
+max_depth=3
+seed=1
+nthread=1
+objective=rank:pairwise
+label=rel
+group=group
+=0.9421314622226253
+json

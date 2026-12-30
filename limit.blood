@@ -1,0 +1,205 @@
+/// `max_categories`: every categorical feature keeps its most frequent categories, and all others count as missing.
+///
+/// Trees and files hold the same codes as without the option. Only the bins number the kept categories from 0, see [[Limit.restore]].
+namespace orge.limit
+
+/// The attribute that holds the limit in model files. XGBoost keeps attributes, but does not know this one: it takes a rare category
+/// for one that is in no set, and not for a missing value.
+pub const ATTRIBUTE: str = "orge_max_categories"
+
+pub struct Limit {
+    /// How many categories a feature keeps at most; 0 means that there is no limit.
+    most: u64 = 0
+    /// The categorical features, ascending, each with the codes that count, ascending. With labels these are 0, 1, 2 and so on.
+    known: Vec<(u32, Vec<u32>)> = []
+    /// The same codes as bit sets like those of the trees, because looking them up in every row is much faster there.
+    sets: Vec<Vec<u32>> = []
+}
+
+priv fn Limit.index(mut l: Limit) {
+    for x in l.known {
+        let set: Vec<u32> = []
+        for c in x.1 { orge.tree.set_category(mut set, c) }
+        l.sets.push(set)
+    }
+}
+
+@inline
+pub fn Limit.on(l: Limit) -> bool { l.most > 0 }
+
+/// Chooses the categories by their number of rows; of two with the same number, the one with the smaller label. The second result is
+/// the labels that remain.
+pub fn choose(d: orge.data.Dataset, most: u64) -> (Limit, orge.codes.Codes) fails { orge.Error } {
+    let out = Limit { most }
+    let slot = Vec.filled<u64>(d.x.cols(), 0u64)
+    for f in 0..d.x.cols() { if d.meta.is_cat(f) {
+        out.known.push((f.to_u32(), []))
+        slot[f] = out.known.len()
+    } }
+    let counts: Vec<Vec<u32>> = [[] for _x in out.known]
+    if d.x.is_sparse() {
+        for r in 0..d.x.rows() {
+            let (features, values) = (d.x.row_indices(r), d.x.row_values(r))
+            for i in 0..features.len() { if slot[features[i].to_u64()] > 0 { count(mut counts[slot[features[i].to_u64()] - 1], features[i], values[i])? } }
+        }
+    } else {
+        let values = d.x.dense_values()
+        for r in 0..d.x.rows() { for i in 0..out.known.len() {
+            let f = out.known[i].0
+            let v = values[r * d.x.cols() + f.to_u64()]
+            if !v.is_nan() { count(mut counts[i], f, v)? }
+        } }
+    }
+    let labels = d.meta.categories.clone()
+    for i in 0..out.known.len() {
+        let f = out.known[i].0.to_u64()
+        let kept: Vec<u32> = []
+        for c in 0..counts[i].len() { if counts[i][c] > 0 { kept.push(c.to_u32()) } }
+        let named = f < labels.columns.len() && labels.columns[f].len() > 0
+        // The place of every code in the order of the labels.
+        let place: Vec<u32> = [c.to_u32() for c in 0..counts[i].len()]
+        if named {
+            if counts[i].len() > labels.columns[f].len() { fail orge.error("feature $f has the category code ${counts[i].len() - 1}, but there are ${labels.columns[f].len()} labels") }
+            let order = labels.columns[f].order()
+            for k in 0..order.len() { if order[k].to_u64() < place.len() { place[order[k].to_u64()] = k.to_u32() } }
+        }
+        let n = counts[i]
+        kept.sort_by { a, b => if n[a.to_u64()] != n[b.to_u64()] { n[b.to_u64()].cmp(n[a.to_u64()]) } else { place[a.to_u64()].cmp(place[b.to_u64()]) } }
+        if kept.len() > most { kept.truncate(most) }
+        kept.sort_by { a, b => place[a.to_u64()].cmp(place[b.to_u64()]) }
+        if named {
+            labels.columns[f] = labels.columns[f].pick(kept)
+            kept = [k.to_u32() for k in 0..kept.len()]
+        }
+        out.known[i] = (f.to_u32(), kept)
+    }
+    out.index()
+    (out, labels)
+}
+
+priv fn count(mut counts: Vec<u32>, f: u32, v: f32) fails { orge.Error } {
+    if !orge.bins.valid_category(v) { fail orge.error("feature $f is categorical, but has a value that is not a whole number from 0 to 16777214") }
+    let c = v.to_u64()
+    while counts.len() <= c { counts.push(0) }
+    counts[c] += 1
+}
+
+/// The place of a value's category among the known ones.
+priv fn find(known: Vec<u32>, v: f32) -> Option<u64> {
+    if !orge.bins.valid_category(v) { return .None }
+    let c = v.to_u32()
+    // Labelled features count from 0, so a code is its own place.
+    if c.to_u64() < known.len() && known[c.to_u64()] == c { return .Some(c.to_u64()) }
+    let k = std.slice.partition_point(known, { x => x < c })
+    if k < known.len() && known[k] == c { .Some(k) } else { .None }
+}
+
+/// Makes the categories in a row of feature values missing that are not known.
+pub fn Limit.clean(l: Limit, mut row: [f32]) {
+    for i in 0..l.known.len() {
+        let f = l.known[i].0.to_u64()
+        if !orge.tree.in_set(l.sets[i], row[f]) { row[f] = std.f32.NAN }
+    }
+}
+
+/// Replaces the categories in a row by their places among the known ones, from 0. The others are missing. The bins hold these places.
+pub fn Limit.rank(l: Limit, mut row: [f32]) {
+    for x in l.known {
+        let f = x.0.to_u64()
+        if !row[f].is_nan() { row[f] = if find(x.1, row[f]) is .Some(k) { k.to_f32() } else { std.f32.NAN } }
+    }
+}
+
+// The known codes of a feature.
+priv fn Limit.codes(l: Limit, f: u32) -> Option<Vec<u32>> {
+    for x in l.known { if x.0 == f { return .Some(x.1.clone()) } }
+    .None
+}
+
+/// Puts the codes into a tree that was grown on [[Limit.rank]]'s numbers.
+pub fn Limit.restore(l: Limit, mut t: orge.tree.Tree) {
+    if !l.on() || !t.has_categorical() { return }
+    let words: Vec<u32> = []
+    for n in 0..t.nodes() {
+        if !t.is_cat[n] { continue }
+        let known = l.codes(t.feature[n]) ?? []
+        let set: Vec<u32> = []
+        for k in 0..known.len() { if orge.tree.in_set(t.categories(n), k.to_f32()) { orge.tree.set_category(mut set, known[k]) } }
+        t.cat_begin[n] = words.len().to_u32()
+        t.cat_size[n] = set.len().to_u32()
+        words.append_copy(set)
+    }
+    t.cat_words = words
+}
+
+// ---- Files ----
+
+/// The attribute's value: the limit, then each categorical feature without labels with the number of its
+/// codes and the codes, such as `255;0:3:1,5,7;3:2:0,2`.
+pub fn Limit.to_text(l: Limit, labels: orge.codes.Codes) -> str {
+    let out = "${l.most}"
+    for x in l.known {
+        if x.0.to_u64() < labels.columns.len() && labels.columns[x.0.to_u64()].len() > 0 { continue }
+        out.push(";${x.0}:${x.1.len()}:")
+        for i in 0..x.1.len() { out.push("${if i > 0 { "," } else { "" }}${x.1[i]}") }
+    }
+    out
+}
+
+priv fn number(text: str, max: u64) -> u64 fails { orge.Error } {
+    let n = std.num.parse_u64(text) catch { _ => fail orge.error("the attribute `$ATTRIBUTE` has `$text` where a whole number is expected") }
+    if n > max { fail orge.error("the attribute `$ATTRIBUTE` has the number $n, which is too large") }
+    n
+}
+
+priv fn pieces(text: str, by: str) -> Vec<str> { [s.clone() for s in text.split(by)] }
+
+/// Reads the attribute and checks that it fits the rest of the model.
+pub fn from_text(text: str, m: orge.model.Model) -> Limit fails { orge.Error } {
+    let parts = pieces(text, ";")
+    let out = Limit { most: number(parts[0], 0x7fff_ffff)? }
+    if out.most == 0 { fail orge.error("the attribute `$ATTRIBUTE` has the limit 0") }
+    let next: u64 = 1
+    for f in 0..m.feature_types.len() {
+        if m.feature_types[f] != .Categorical { continue }
+        let codes: Vec<u32> = []
+        if f < m.categories.columns.len() && m.categories.columns[f].len() > 0 { codes = [k.to_u32() for k in 0..m.categories.columns[f].len()] } else {
+            if next >= parts.len() || !parts[next].starts_with("$f:") { fail orge.error("the attribute `$ATTRIBUTE` lacks the categories of feature $f") }
+            let fields = pieces(parts[next], ":")
+            if fields.len() != 3 { fail orge.error("the attribute `$ATTRIBUTE` has an invalid entry for feature $f") }
+            let size = number(fields[1], 16777215)?
+            let list = pieces(fields[2], ",")
+            next += 1
+            for s in list {
+                if s.len() == 0 && list.len() == 1 { break }
+                let c = number(s, 16777214)?.to_u32()
+                if codes.len() > 0 && codes[codes.len() - 1] >= c { fail orge.error("the attribute `$ATTRIBUTE` has categories of feature $f that are not ascending") }
+                codes.push(c)
+            }
+            if codes.len() != size { fail orge.error("the attribute `$ATTRIBUTE` announces $size categories of feature $f, but has ${codes.len()}") }
+        }
+        if codes.len() > out.most { fail orge.error("feature $f has ${codes.len()} categories, but the model keeps at most ${out.most}") }
+        out.known.push((f.to_u32(), codes))
+    }
+    // There is one way to write a limit, so whatever else is there is damage.
+    if out.to_text(m.categories) != text { fail orge.error("the attribute `$ATTRIBUTE` does not fit the model's features") }
+    let slot = Vec.filled<u64>(m.feature_types.len(), 0u64)
+    for i in 0..out.known.len() { slot[out.known[i].0.to_u64()] = i + 1 }
+    for t in m.trees { for n in 0..t.nodes() {
+        if t.is_leaf(n) || t.feature[n] == orge.tree.DELETED { continue }
+        let f = t.feature[n].to_u64()
+        let at = if f < slot.len() { slot[f] } else { 0u64 }
+        if t.is_cat[n] != (at > 0) { fail orge.error("a tree does not split on feature $f as the attribute `$ATTRIBUTE` demands") }
+        if t.is_cat[n] {
+            let words = t.categories(n)
+            for w in 0..words.len() {
+                if words[w] == 0 { continue }
+                for c in 32 * w..32 * w + 32 {
+                    if orge.tree.in_set(words, c.to_f32()) && find(out.known[at - 1].1, c.to_f32()) is .None { fail orge.error("a tree splits on category $c of feature $f, which is missing in the attribute `$ATTRIBUTE`") }
+                }
+            }
+        }
+    } }
+    out.index()
+    out
+}

@@ -1,0 +1,6 @@
+max_depth=3
+seed=1
+nthread=1
+label=two
+=0.7927001170330985
+ubj
