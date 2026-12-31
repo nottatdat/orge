@@ -9,8 +9,6 @@
 ///   threads at once; data, trainers and watches serve one call at a time.
 namespace orge_c
 
-priv struct Data { set: orge.data.Dataset }
-
 priv fn say(message: str, mut error: [u8]) {
     if error.len() == 0 { return }
     let n = if message.len() < error.len() - 1 { message.len() } else { error.len() - 1 }
@@ -139,7 +137,7 @@ pub fn data_set_floats(data: u64, name: [u8], values: [f32], cols: u64, mut erro
         say(GONE, mut error)
         return 0
     }
-    let r = set_floats(mut d.set, name, values, cols) catch { e => {
+    let r = set_floats(mut d, name, values, cols) catch { e => {
         say(e.message, mut error)
         0
     } }
@@ -147,9 +145,10 @@ pub fn data_set_floats(data: u64, name: [u8], values: [f32], cols: u64, mut erro
     r
 }
 
-priv fn set_floats(mut d: orge.data.Dataset, name: [u8], values: [f32], cols: u64) -> i32 fails { orge.Error } {
+priv fn set_floats(mut d: Data, name: [u8], values: [f32], cols: u64) -> i32 fails { orge.Error } {
+    d.before(name == b"weight")?
     let v = std.slice.to_vec(values)
-    let meta = d.meta.clone()
+    let meta = d.set.meta.clone()
     match text_of(name)? {
         "label" => {
             meta.labels = v
@@ -162,8 +161,8 @@ priv fn set_floats(mut d: orge.data.Dataset, name: [u8], values: [f32], cols: u6
         "feature_weights" => meta.feature_weights = v
         _ => fail orge.error("unknown field `${text_of(name)?}`")
     }
-    meta.check(d.x.rows(), d.x.cols())?
-    d.meta = meta
+    meta.check(d.set.x.rows(), d.set.x.cols())?
+    d.set.meta = meta
     1
 }
 
@@ -174,7 +173,7 @@ pub fn data_set_groups(data: u64, sizes: [u32], mut error: [u8]) -> i32 {
         say(GONE, mut error)
         return 0
     }
-    let r = set_groups(mut d.set, sizes) catch { e => {
+    let r = set_groups(mut d, sizes) catch { e => {
         say(e.message, mut error)
         0
     } }
@@ -182,11 +181,12 @@ pub fn data_set_groups(data: u64, sizes: [u32], mut error: [u8]) -> i32 {
     r
 }
 
-priv fn set_groups(mut d: orge.data.Dataset, sizes: [u32]) -> i32 fails { orge.Error } {
-    let meta = d.meta.clone()
+priv fn set_groups(mut d: Data, sizes: [u32]) -> i32 fails { orge.Error } {
+    d.before(true)?
+    let meta = d.set.meta.clone()
     meta.group_ptr = orge.data.groups_from_sizes(sizes)?
-    meta.check(d.x.rows(), d.x.cols())?
-    d.meta = meta
+    meta.check(d.set.x.rows(), d.set.x.cols())?
+    d.set.meta = meta
     1
 }
 
@@ -197,7 +197,7 @@ pub fn data_set_text(data: u64, name: [u8], value: [u8], mut error: [u8]) -> i32
         say(GONE, mut error)
         return 0
     }
-    let r = set_text(mut d.set, name, value) catch { e => {
+    let r = set_text(mut d, name, value) catch { e => {
         say(e.message, mut error)
         0
     } }
@@ -213,7 +213,7 @@ pub fn data_set_strings(data: u64, feature: u64, offsets: [u64], bytes: [u8], mu
         say(GONE, mut error)
         return 0
     }
-    let r = set_strings(mut d.set, feature, offsets, bytes) catch { e => {
+    let r = set_strings(mut d, feature, offsets, bytes) catch { e => {
         say(e.message, mut error)
         0
     } }
@@ -221,21 +221,23 @@ pub fn data_set_strings(data: u64, feature: u64, offsets: [u64], bytes: [u8], mu
     r
 }
 
-priv fn set_strings(mut d: orge.data.Dataset, feature: u64, offsets: [u64], bytes: [u8]) -> i32 fails { orge.Error } {
-    d.set_strings(feature, unpack(offsets, bytes)?)?
+priv fn set_strings(mut d: Data, feature: u64, offsets: [u64], bytes: [u8]) -> i32 fails { orge.Error } {
+    d.before(true)?
+    d.set.set_strings(feature, unpack(offsets, bytes)?)?
     1
 }
 
-priv fn set_text(mut d: orge.data.Dataset, name: [u8], value: [u8]) -> i32 fails { orge.Error } {
-    let meta = d.meta.clone()
+priv fn set_text(mut d: Data, name: [u8], value: [u8]) -> i32 fails { orge.Error } {
+    d.before(name == b"feature_types")?
+    let meta = d.set.meta.clone()
     let parts: Vec<str> = [s.clone() for s in text_of(value)?.split(",")]
     match text_of(name)? {
         "feature_names" => meta.feature_names = parts
         "feature_types" => meta.feature_types = [orge.data.FeatureType.parse(s)? for s in parts]
         _ => fail orge.error("unknown field `${text_of(name)?}`")
     }
-    meta.check(d.x.rows(), d.x.cols())?
-    d.meta = meta
+    meta.check(d.set.x.rows(), d.set.x.cols())?
+    d.set.meta = meta
     1
 }
 
@@ -261,7 +263,7 @@ pub fn trainer_new(params: [u8], data: u64, model: u64, mut error: [u8]) -> u64 
         return 0
     }
     let made: Option<orge.train.Trainer> = .None
-    provide { std.tasks.PoolTasks } { made = prepare(params, d.set, move from) catch { e => {
+    provide { std.tasks.PoolTasks } { made = prepare(params, d, move from) catch { e => {
         say(e.message, mut error)
         .None
     } } }
@@ -269,14 +271,27 @@ pub fn trainer_new(params: [u8], data: u64, model: u64, mut error: [u8]) -> u64 
     if move made is .Some(t) { keep(move t, mut error) } else { 0 }
 }
 
-priv fn prepare(params: [u8], d: orge.data.Dataset, move from: Option<orge.model.Model>) -> Option<orge.train.Trainer> needs { std.tasks.Tasks } fails { orge.Error } {
+priv fn prepare(params: [u8], d: Data, move from: Option<orge.model.Model>) -> Option<orge.train.Trainer> needs { std.tasks.Tasks } fails { orge.Error } {
     let p = orge.param.Params {}
+    let bins_given = false
     for line in text_of(params)?.split("\n") {
         if line.len() == 0 { continue }
         let at = line.find("=") ?? fail orge.error("expected name=value, found `$line`")
         p.set(line[0..at].clone(), line[at + 1..line.len()].clone())?
+        if line[0..at] == "max_bin" || line[0..at] == "border_count" { bins_given = true }
     }
-    .Some(orge.train.Trainer.new(p, d, move from)?)
+    if move d.binned() is .Some(f) {
+        if !bins_given { p.max_bin = f.q.bins.max_bin }
+        let same = p.max_bin == f.q.bins.max_bin
+        if same && orge.train.takes_bins(p) {
+            if from is .Some(m) { f.check_model(m)? }
+            let q = provide { orge.Threads(p.nthread) } { f.hold(d.bytes)? }
+            let orge.batches.Quantized { data, bins, .. } = move q
+            return .Some(orge.train.Trainer.quantized(p, data, move bins, [], move from)?)
+        }
+        if !d.exact { fail orge.error(if same { "the file holds only bins, and these parameters need the values; convert the data with keep_values=1" } else { "the file was made with max_bin=${f.q.bins.max_bin} and holds only bins, so training cannot use max_bin=${p.max_bin}" }) }
+    }
+    .Some(orge.train.Trainer.new(p, d.set, move from)?)
 }
 
 /// Trains one more round. Pass the data that the trainer was made with.
@@ -388,6 +403,12 @@ priv fn predict_into(model: u64, data: u64, kind: i32, first: u64, last: u64, ke
     defer std.sync.Shared.release(move m)
     let d = std.hot.try_box_take<Data>(data) ?? {
         say(GONE, mut error)
+        return 0
+    }
+    let wrong = m.with { m => try d.ready_for(m) }
+    if wrong is .Err(e) {
+        let _ = std.hot.try_box_put(data, move d)
+        say(e.message, mut error)
         return 0
     }
     let linear = m.with { m => m.booster == .GbLinear }

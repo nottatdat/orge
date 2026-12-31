@@ -1,0 +1,160 @@
+/// The files with data that the `orge` command and the Python package read, with the options for them.
+namespace orge.input
+
+pub fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { orge.Error } {
+    std.sys.Fs.read(path) catch { _ => fail orge.error("cannot read `$path`") }
+}
+
+pub struct Input {
+    name: str = "test", data: str = "", label: str = "", weight: str = "", margin: str = "", group: str = "", qid: str = "", types: str = "", names: str = ""
+    feature_weights: str = "", lower: str = "", upper: str = "", delimiter: str = ",", one_based: bool = false, header: bool = false, any_size: bool = false
+    // Columns by name or number; "none" for none, and empty if not given.
+    label_column: str = "", weight_column: str = "", qid_column: str = "", ignore: Vec<str> = [], texts: Vec<str> = []
+}
+
+/// Whether the columns of the file have names.
+pub fn Input.named(i: Input) -> bool { orge.table.is_typed(i.data) || i.header && i.data.ends_with(".csv") }
+
+// The number of a column of a file without names.
+pub fn position(key: str, value: str, missing: i64) -> i64 fails { orge.Error } { if value.len() == 0 { missing } else if value == "none" { -1 } else { small(key, value)? } }
+
+pub fn Input.label_position(i: Input) -> i64 fails { orge.Error } { if i.label.len() > 0 { -1 } else { position("label_column", i.label_column, 0)? } }
+
+/// A model knows which of its features are texts. A CSV file does not.
+pub fn Input.knowing(i: Input, names: Vec<str>, c: orge.codes.Codes) -> Input {
+    let out = i.clone()
+    if !i.header || i.texts.len() > 0 || names.len() == 0 { return out }
+    for f in 0..c.columns.len() { if c.columns[f] is .Strings(_) { out.texts.push(names[f].clone()) } }
+    out
+}
+
+priv fn given(column: str) -> str { if column == "none" { "" } else { column.clone() } }
+
+pub fn Input.roles(i: Input, features: Vec<str>, lenient: bool) -> orge.table.Roles {
+    orge.table.Roles { label: if i.label.len() > 0 { "" } else { given(i.label_column) }, weight: given(i.weight_column), query: given(i.qid_column), ignore: i.ignore.clone(), features: features.clone(), lenient, any_size: i.any_size }
+}
+
+// Whether other files change what the bins depend on.
+priv fn Input.moves_cuts(i: Input) -> bool { i.weight.len() + i.group.len() + i.qid.len() + i.types.len() > 0 }
+
+pub fn Input.set(mut i: Input, key: str, value: str) -> bool fails { orge.Error } {
+    match key {
+        "data" => i.data = value.clone()
+        "label" => i.label = value.clone()
+        "weight" => i.weight = value.clone()
+        "base_margin" => i.margin = value.clone()
+        "group" => i.group = value.clone()
+        "qid" => i.qid = value.clone()
+        "feature_types" => i.types = value.clone()
+        "feature_names" => i.names = value.clone()
+        "feature_weights" => i.feature_weights = value.clone()
+        "label_lower_bound" => i.lower = value.clone()
+        "label_upper_bound" => i.upper = value.clone()
+        "label_column" => i.label_column = value.clone()
+        "weight_column" => i.weight_column = value.clone()
+        "qid_column" => i.qid_column = value.clone()
+        "ignore" => i.ignore = [s.clone() for s in value.split(",")]
+        "delimiter" => i.delimiter = if value == "tab" { "\t" } else { value.clone() }
+        "text_features" => i.texts = [s.clone() for s in value.split(",")]
+        "header" => i.header = value == "1"
+        "any_size" => i.any_size = value == "1"
+        "one_based" => i.one_based = value == "1"
+        _ => { return false }
+    }
+    true
+}
+
+pub fn number(key: str, value: str) -> u64 fails { orge.Error } { std.num.parse_u64(value) catch { _ => fail orge.error("$key must be a whole number, not `$value`") } }
+
+priv fn small(key: str, value: str) -> i64 fails { orge.Error } {
+    let n = number(key, value)?
+    if n > 0x7fff_ffff { fail orge.error("$key is too large") }
+    n.to_i64()
+}
+
+priv fn column(path: str) -> Vec<f32> needs { std.sys.Fs } fails { orge.Error } { if path.len() == 0 { [] } else { orge.io.parse_npy(read(path)?)?.values } }
+
+// Numbers that count something, stored as floats.
+priv fn counts(path: str) -> Vec<u64> needs { std.sys.Fs } fails { orge.Error } {
+    let out: Vec<u64> = []
+    for v in column(path)? {
+        if !(v >= 0.0f32 && v < 4294967296.0f32) || v != v.floor() { fail orge.error("`$path` holds $v where a whole number is expected") }
+        out.push(v.to_u64())
+    }
+    out
+}
+
+/// In files with names, the features are found by the names in `features`, if there are any.
+pub fn load(i: Input, threads: u64, cols: u64 = 0, features: Vec<str> = [], lenient: bool = false) -> orge.data.Dataset needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
+    if i.data.len() == 0 { fail orge.error("no data file given: use data=FILE") }
+    if !i.named() && (i.qid_column.len() > 0 || i.ignore.len() > 0) { fail orge.error("qid_column and ignore need a file whose columns have names, such as .parquet, or .csv with header=1") }
+    if i.delimiter.len() != 1 { fail orge.error("the delimiter must be one character") }
+    if orge.binned.open(i.data)? is .Some(f) { return described(i, f.values(i.data)?)? }
+    described(i, if i.named() && i.data.ends_with(".csv") {
+        let text = read(i.data)?
+        let h = orge.io.Header.read(text[..], i.delimiter.byte(0))?
+        let plan = i.roles(features, lenient).plan(h.fields)?
+        let texts: Vec<u64> = []
+        for name in i.texts { texts.push(orge.table.find(h.fields, name) ?? fail orge.error("there is no column `$name` for text_features")) }
+        provide { orge.Threads(threads) } { h.rows(text[..], h.body, plan, texts)? }
+    } else if i.named() {
+        if i.texts.len() > 0 { fail orge.error("text_features is not needed: the file itself says which columns hold text") }
+        let f = orge.table.File.open(orge.table.Bytes.of(i.data)?)?
+        let plan = i.roles(features, lenient).plan(f.fields())?
+        provide { orge.Threads(threads) } { f.read(plan, 0, f.parts())? }
+    } else if i.data.ends_with(".orgedata") { orge.data.from_bytes(read(i.data)?)? } else if i.data.ends_with(".npy") {
+        orge.data.Dataset.new(orge.io.parse_npy(read(i.data)?)?.to_matrix()?, orge.data.Meta {})?
+    } else if i.data.ends_with(".csv") {
+        let text = read(i.data)?
+        provide { orge.Threads(threads) } { orge.io.parse_csv_parts(text, i.delimiter.byte(0), i.label_position()?, position("weight_column", i.weight_column, -1)?, [number("text_features", s)? for s in i.texts])? }
+    } else {
+        let text = read(i.data)?
+        if orge.dmatrix.is_binary(text[..]) { orge.dmatrix.read(move text)? } else { provide { orge.Threads(threads) } { orge.io.parse_libsvm_parts(text, cols, i.one_based)? } }
+    })?
+}
+
+priv fn described(i: Input, move d: orge.data.Dataset) -> orge.data.Dataset needs { std.sys.Fs } fails { orge.Error } {
+    let meta = move d.meta
+    describe(i, mut meta)?
+    orge.data.Dataset.new(move d.x, meta)?
+}
+
+/// Data with bins and no values, if other files do not change what the bins depend on.
+pub fn only_bins(i: Input) -> Option<orge.binned.File> needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
+    if i.data.len() == 0 { return .None }
+    if orge.binned.open(i.data)? is .Some(f) {
+        if i.moves_cuts() {
+            if f.has_values() { return .None }
+            fail orge.error("`${i.data}` holds only bins, which depend on the weights, groups and feature types; give those to convert")
+        }
+        f.q.data = described(i, move f.q.data)?
+        return .Some(move f)
+    }
+    .None
+}
+
+/// In a file, numbers for a feature that the model knows as text are most likely a mistake. Whoever means the model's codes gives the types.
+pub fn check_texts(m: orge.model.Model, d: orge.data.Dataset) fails { orge.Error } {
+    if d.meta.feature_types.len() != 0 { return }
+    for f in 0..m.categories.columns.len() {
+        if m.categories.columns[f] is .Strings(_) { fail orge.error("feature $f holds text in the model but numbers in the data; use text_features=$f, or feature_types with c for codes of the model") }
+    }
+}
+
+/// Adds what the other input files hold.
+pub fn describe(i: Input, mut meta: orge.data.Meta) needs { std.sys.Fs } fails { orge.Error } {
+    if i.label.len() > 0 {
+        let a = orge.io.parse_npy(read(i.label)?)?
+        meta.label_cols = if a.shape.len() > 1 { a.shape[1] } else { 1 }
+        meta.labels = a.values
+    }
+    if i.weight.len() > 0 { meta.weights = column(i.weight)? }
+    if i.margin.len() > 0 { meta.base_margin = column(i.margin)? }
+    if i.feature_weights.len() > 0 { meta.feature_weights = column(i.feature_weights)? }
+    if i.lower.len() > 0 { meta.lower_bound = column(i.lower)? }
+    if i.upper.len() > 0 { meta.upper_bound = column(i.upper)? }
+    if i.group.len() > 0 { meta.group_ptr = orge.data.groups_from_sizes([v.to_u32() for v in counts(i.group)?])? }
+    if i.qid.len() > 0 { meta.group_ptr = orge.data.groups_from_qid(counts(i.qid)?)? }
+    if i.types.len() > 0 { meta.feature_types = [orge.data.FeatureType.parse(s)? for s in i.types.split(",")] }
+    if i.names.len() > 0 { meta.feature_names = [s.clone() for s in i.names.split(",")] }
+}

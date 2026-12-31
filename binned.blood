@@ -126,12 +126,15 @@ pub fn above(x: orge.data.Matrix, meta: orge.data.Meta, cuts: orge.bins.Cuts) ->
 }
 
 /// Quantizes data for a file.
-pub fn quantize(move d: orge.data.Dataset, max_bin: u64, sparse_threshold: f64) -> orge.batches.Quantized needs { std.tasks.Tasks } fails { orge.Error } {
+pub fn quantize(move d: orge.data.Dataset, max_bin: u64, sparse_threshold: f64) -> orge.batches.Quantized needs { std.tasks.Tasks } fails { orge.Error } { quantized(d, max_bin, sparse_threshold)? }
+
+/// The same for data that is still needed.
+pub fn quantized(d: orge.data.Dataset, max_bin: u64, sparse_threshold: f64) -> orge.batches.Quantized needs { std.tasks.Tasks } fails { orge.Error } {
     if d.x.is_hollow() { fail orge.error("the data holds no values") }
     if d.x.rows() == 0 { fail orge.error("the data has no rows") }
     let bins = orge.bins.build(d.x, d.meta, max_bin, sparse_threshold)?
     let above = above(d.x, d.meta, bins.cuts)
-    let data = orge.data.Dataset.new(orge.data.Matrix.shape(d.x.rows(), d.x.cols()), move d.meta)?
+    let data = orge.data.Dataset.new(orge.data.Matrix.shape(d.x.rows(), d.x.cols()), d.meta.clone())?
     orge.batches.Quantized { data, bins, above }
 }
 
@@ -286,7 +289,7 @@ pub fn File.check_map(f: File, bytes: [u8]) needs { std.tasks.Tasks } fails { or
 }
 
 // Whether every bin exists.
-priv fn File.check(f: File, bytes: [u8]) needs { std.tasks.Tasks } fails { orge.Error } {
+pub fn File.check(f: File, bytes: [u8]) needs { std.tasks.Tasks } fails { orge.Error } {
     let b = f.q.bins
     if bytes.len() != f.size { fail orge.error("the file with bins is incomplete") }
     if b.is_sparse() {

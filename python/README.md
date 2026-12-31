@@ -47,6 +47,35 @@ print(clf.score(X_test, y_test), clf.best_iteration_, clf.predict_proba(X_test[:
 Take these for XGBoost's parameters, text categories, ranking, early stopping on data of your own, or models that XGBoost can read. Take `orge.ensemble.HistGradientBoostingClassifier` and `HistGradientBoostingRegressor`
 where a program already uses scikit-learn's classes, or should be able to go back to them: they have scikit-learn's parameters, defaults and attributes.
 
+## Data from files
+
+`Dataset` also takes the path of a file: Parquet, Arrow, CSV, `.npy`, LibSVM, or what XGBoost's `save_binary` wrote. No other package is needed for it.
+Columns have their names in Parquet and Arrow files, and in CSV files with `header=True`:
+
+```python
+X_train.assign(sold=y_train).to_csv("train.csv", index=False)
+X_test.assign(sold=y_test).to_csv("test.csv", index=False)
+
+# The same for "train.parquet", without `header` and `cat_features`: such a file says itself which columns hold text.
+sold = orge.Dataset("train.csv", label="sold", cat_features=["city"], header=True)
+sold_later = orge.Dataset("test.csv", label="sold", header=True, reference=sold)  # finds the features by name
+model = orge.train(params, sold, 100)
+print(model.predict("test.csv")[:3])
+```
+
+If you train on the same data more than once, save what training needs. Loading that takes a fraction of the time, and the models are the same:
+
+```python
+sold.save("train.orgedata", bins=True)
+sold_later.save("test.orgedata", bins=True, reference=sold)
+
+sold, sold_later = orge.Dataset("train.orgedata"), orge.Dataset("test.orgedata")
+model = orge.train(params, sold, 100, evals=[(sold_later, "test")], verbose_eval=50)
+```
+
+Such a file has one `max_bin`, and its weights, groups and feature types are fixed. `slice`, `cv`, linear models and target statistics need the values,
+which `keep_values=True` keeps in the file. The command line program reads and writes the same files, and makes them from data that does not fit in memory.
+
 ## Categories
 
 Text columns and columns of a categorical type are categorical by themselves; name others in `cat_features`. There is nothing to encode:

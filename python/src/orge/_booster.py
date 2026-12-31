@@ -15,7 +15,7 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from . import _params, _table
-from ._data import Dataset
+from ._data import Dataset, is_path, of_file
 from ._lib import F32, Handle, OrgeError, array, call, lib, message, read_bytes
 
 Params = dict[str, Any] | list[tuple[str, Any]]
@@ -114,11 +114,12 @@ class Booster:
     def predict(self, data: Any, *, output_margin: bool = False, pred_leaf: bool = False, pred_contribs: bool = False,
                 approx_contribs: bool = False, pred_interactions: bool = False, iteration_range: tuple[int, int] = (0, 0),
                 missing: float | None = math.nan, unseen_categories: str | None = None, nthread: int | None = None) -> np.ndarray:
-        """Predicts every row of `data`: a Dataset, or directly an array or a table, which is faster.
+        """Predicts every row of `data`: a Dataset, or directly an array or a table, which is faster, or the path of a file.
 
         The result has one value per row, or rows x outputs. `output_margin` leaves out the objective's transform, `pred_leaf` gives
         the leaf of each tree, `pred_contribs` the contribution of each feature (SHAP) and the bias as last column, `pred_interactions`
-        those of pairs. `iteration_range=(a, b)` uses the rounds from a up to b; b = 0 means all. `unseen_categories` tells what a
+        those of pairs. `iteration_range=(a, b)` uses the rounds from a up to b; b = 0 means all. In a file with named columns, the features are
+        found by their names. `unseen_categories` tells what a
         category is that the model does not know: "missing", a missing value, or "error". The default is "missing" for a model with
         `max_categories` and otherwise "error"; models with target statistics have a use for such categories.
         """
@@ -126,6 +127,10 @@ class Booster:
                 else _CONTRIBS if pred_contribs else _MARGIN if output_margin else _VALUE)
         threads = _params.threads(self._params) if nthread is None else max(0, nthread)
         about = self._info
+        if is_path(data):
+            if unseen_categories is not None or missing is not None and missing == missing:
+                raise ValueError("missing and unseen_categories do not work with files")
+            data = of_file(data, self._handle().value, about["feature_names"], threads)
         if not isinstance(data, Dataset):
             # The shortest way for what needs no conversion; the general one gives the same.
             ready = type(data) is np.ndarray and data.dtype is F32 and data.ndim == 2 and data.flags.c_contiguous

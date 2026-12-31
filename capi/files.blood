@@ -1,0 +1,204 @@
+/// Files with data, for the C interface. Conventions: `lib.blood`.
+namespace orge_c
+
+// Data as [[orge.input.load]] reads it, with the bins of the file if it has some.
+//
+// If a file holds only bins, the values in `set` are absent or, once something reads them, numbers on the same side of every cut (`exact` is
+// false). Those do for training with these cuts and for models that split only there, which each use has to check.
+pub struct Data { set: orge.data.Dataset, exact: bool = true, file: Option<orge.binned.File> = .None, bytes: Vec<u8> = [] }
+
+const ONLY_BINS: str = "the file holds only bins, but this needs the values; convert the data with keep_values=1"
+
+// Before a change to the data. The bins depend on weights, groups and types.
+pub fn Data.before(mut d: Data, moves_cuts: bool) fails { orge.Error } {
+    if !moves_cuts || d.file is .None { return }
+    if !d.exact { fail orge.error("the file holds only bins, which depend on the weights, groups and feature types; set those before the bins are made") }
+    d.file = .None
+    d.bytes = []
+}
+
+// What the file says about its bins, with what was set since.
+pub fn Data.binned(d: Data) -> Option<orge.binned.File> {
+    let .Some(f) = d.file else { return .None }
+    let out = f.clone()
+    out.q.data.meta = d.set.meta.clone()
+    .Some(move out)
+}
+
+// Makes sure that there are values to read.
+pub fn Data.fill(mut d: Data) needs { std.tasks.Tasks } fails { orge.Error } {
+    if !d.set.x.is_hollow() { return }
+    if move d.binned() is .Some(f) { d.set = f.expand(d.bytes)? }
+}
+
+pub fn Data.ready_for(mut d: Data, m: orge.model.Model) needs { std.tasks.Tasks } fails { orge.Error } {
+    if d.exact { return }
+    if move d.binned() is .Some(f) { f.check_model(m)? }
+    d.fill()?
+}
+
+pub fn Data.ready_to_watch(mut d: Data, t: orge.train.Trainer) needs { std.tasks.Tasks } fails { orge.Error } {
+    if d.exact { return }
+    if move d.binned() is .Some(f) { t.check_cuts(f)? }
+    d.fill()?
+}
+
+/// Reads a file. `options` has one `name=value` per line, with the names of the `orge` command: `data` for the file, and those about its
+/// columns. `ignore` and `text_features` name one column each and can be repeated. Unlike there, no column is the label unless
+/// `label_column` says so. `like` is data, or 0, and `model` a model, or 0: a file with named columns then has to have those features, in any order.
+@export("orge_data_open")
+pub fn data_open(options: [u8], like: u64, model: u64, mut error: [u8]) -> u64 {
+    let (names, codes, cols): (Vec<str>, orge.codes.Codes, u64) = ([], orge.codes.Codes.none(), 0)
+    if model != 0 {
+        let known = with_model(model, { m => (m.feature_names.clone(), m.categories.clone(), m.features) }) ?? {
+            say(GONE, mut error)
+            return 0
+        }
+        names = known.0
+        codes = known.1
+        cols = known.2
+    } else if like != 0 {
+        let known = std.hot.try_with_box<Data, (Vec<str>, orge.codes.Codes, u64)>(like, { d => (d.set.meta.feature_names.clone(), d.set.meta.categories.clone(), d.set.x.cols()) }) ?? {
+            say(GONE, mut error)
+            return 0
+        }
+        names = known.0
+        codes = known.1
+        cols = known.2
+    }
+    let made: Option<Data> = .None
+    provide { std.sys.Host, std.tasks.PoolTasks } { made = open(options, names, codes, cols, model != 0) catch { e => {
+        say(e.message, mut error)
+        .None
+    } } }
+    let .Some(d) = move made else { return 0 }
+    if model != 0 {
+        let wrong = with_model(model, { m => {
+            let message: str = ""
+            orge.input.check_texts(m, d.set) catch { e => message = e.message }
+            message
+        } }) ?? GONE.clone()
+        if wrong.len() > 0 {
+            say(wrong, mut error)
+            return 0
+        }
+    }
+    keep(move d, mut error)
+}
+
+priv fn open(options: [u8], names: Vec<str>, codes: orge.codes.Codes, cols: u64, lenient: bool) -> Option<Data> needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
+    let i = orge.input.Input { label_column: "none" }
+    let threads: u64 = 0
+    let roles = false
+    for line in text_of(options)?.split("\n") {
+        if line.len() == 0 { continue }
+        let at = line.find("=") ?? fail orge.error("expected name=value, found `$line`")
+        let (key, value) = (line[0..at].clone(), line[at + 1..line.len()].clone())
+        match key {
+            "nthread" => threads = orge.input.number(key, value)?
+            "ignore" => i.ignore.push(value)
+            "text_features" => i.texts.push(value)
+            _ => if !i.set(key, value)? { fail orge.error("unknown option `$key`") }
+        }
+        if key.ends_with("_column") { roles = true }
+    }
+    if roles && !i.named() && !i.data.ends_with(".csv") { fail orge.error("`${i.data}` has no named columns; give the labels and the like as arrays") }
+    provide { orge.Threads(threads) } {
+        if orge.input.only_bins(i)? is .Some(f) {
+            let bytes = f.bins(i.data)?
+            f.check(bytes)?
+            let exact = f.has_values()
+            let set = if exact { f.values(i.data)? } else { f.q.data.clone() }
+            return .Some(Data { set, exact, file: .Some(f), bytes })
+        }
+        .Some(Data { set: orge.input.load(i.knowing(names, codes), threads, cols, names, lenient)? })
+    }
+}
+
+// ---- What data holds ----
+
+/// Everything about data but its values and columns of numbers, as a JSON object: rows, cols, label_cols, feature_names, feature_types
+/// and categories. Returns the size; too small an `out` is left as it is.
+@export("orge_data_describe")
+pub fn data_describe(data: u64, mut out: [u8]) -> u64 {
+    let text = std.hot.try_with_box<Data, str>(data, { d =>
+        let meta = d.set.meta
+        orge.doc.to_json(.Object([
+            orge.doc.field("rows", .Int(d.set.x.rows().to_i64()))
+            orge.doc.field("cols", .Int(d.set.x.cols().to_i64()))
+            orge.doc.field("label_cols", .Int(meta.label_cols.to_i64()))
+            orge.doc.field("feature_names", .List([orge.doc.text(s) for s in meta.feature_names]))
+            orge.doc.field("feature_types", .List([orge.doc.text(t.name()) for t in meta.feature_types]))
+            orge.doc.field("categories", .List(labels_of(meta.categories)))
+        ]))
+    }) ?? return 0
+    give(std.bytes.of_str(text), mut out)
+}
+
+/// Copies one of the fields of `orge_data_set_floats` to `out` and returns its length, 0 if it is not set; too small an `out` is left as it is.
+@export("orge_data_floats")
+pub fn data_floats(data: u64, name: [u8], mut out: [f32]) -> u64 {
+    let field = text_of(name) catch { _ => return 0 }
+    let v = std.hot.try_with_box<Data, Vec<f32>>(data, { d => match field {
+        "label" => d.set.meta.labels.clone()
+        "weight" => d.set.meta.weights.clone()
+        "base_margin" => d.set.meta.base_margin.clone()
+        "label_lower_bound" => d.set.meta.lower_bound.clone()
+        "label_upper_bound" => d.set.meta.upper_bound.clone()
+        "feature_weights" => d.set.meta.feature_weights.clone()
+        _ => []
+    } }) ?? return 0
+    if out.len() >= v.len() { for i in 0..v.len() { out[i] = v[i] } }
+    v.len()
+}
+
+/// The sizes of the query groups, in the same way.
+@export("orge_data_groups")
+pub fn data_groups(data: u64, mut out: [u32]) -> u64 {
+    let v = std.hot.try_with_box<Data, Vec<u32>>(data, { d => d.set.meta.group_ptr.clone() }) ?? return 0
+    if v.len() == 0 { return 0 }
+    if out.len() >= v.len() - 1 { for i in 0..v.len() - 1 { out[i] = v[i + 1] - v[i] } }
+    v.len() - 1
+}
+
+// ---- Writing ----
+
+/// Writes data to a file that `orge_data_open` and the `orge` command read. `what`: 0 the values, for XGBoost if `path` ends with `.buffer`;
+/// 1 the bins for training; 2 both. With `like`, not 0, the bins get the cuts of that data, for evaluation during training on it.
+/// A `max_bin` of 0 means that of `like`, or 256. Returns 1 on success.
+@export("orge_data_save")
+pub fn data_save(data: u64, path: [u8], what: i32, max_bin: u64, like: u64, mut error: [u8]) -> i32 {
+    let d = std.hot.try_box_take<Data>(data) ?? {
+        say(GONE, mut error)
+        return 0
+    }
+    let other = std.hot.try_box_take<Data>(like)
+    let r: i32 = 0
+    if like != 0 && other is .None { say(GONE, mut error) } else {
+        provide { std.sys.Host, std.tasks.PoolTasks } { r = write(d, path, what, max_bin, other) catch { e => {
+            say(e.message, mut error)
+            0
+        } } }
+    }
+    if move other is .Some(o) { let _ = std.hot.try_box_put(like, move o) }
+    let _ = std.hot.try_box_put(data, move d)
+    r
+}
+
+priv fn write(d: Data, path: [u8], what: i32, max_bin: u64, like: Option<Data>) -> i32 needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
+    if !d.exact { fail orge.error(ONLY_BINS.clone()) }
+    let name = text_of(path)?
+    if max_bin == 1 { fail orge.error("max_bin must be at least 2") }
+    let bytes = if what == 0 { if name.ends_with(".buffer") { orge.dmatrix.write(d.set)? } else { d.set.to_bytes()? } } else {
+        let usual = orge.param.Params {}
+        let (share, most) = (usual.sparse_threshold, if max_bin == 0 { usual.max_bin } else { max_bin })
+        let q = if like is .Some(l) {
+            let base = if l.file is .Some(f) { f.q.clone() } else { orge.binned.quantized(l.set, most, share)? }
+            if max_bin != 0 && base.bins.max_bin != max_bin { fail orge.error("the bins of the other data were made with max_bin=${base.bins.max_bin}") }
+            orge.binned.quantize_like(d.set.clone(), base, share)?
+        } else { orge.binned.quantized(d.set, most, share)? }
+        orge.binned.to_bytes(q, if what == 2 { d.set.to_bytes()? } else { [] })?
+    }
+    std.sys.Fs.write_atomic(name, bytes) catch { _ => fail orge.error("cannot write `$name`") }
+    1
+}

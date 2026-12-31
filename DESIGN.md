@@ -124,7 +124,8 @@ Handles are checked boxes, so a stale or wrong handle is an error and not a cras
   pointer and works without the box, so nobody waits for a prediction. Setting an attribute makes a new model and leaves the old one to the calls that use it.
 - **`orge_model_predict_on` keeps the trees packed** in the model's handle, for one range of rounds. Older functions do not make a model keep anything.
 - `capi/learn/` has the functions `ol_*` for scikit-learn's methods, which `blood build orge-c` adds; see [learn/DESIGN.md](learn/DESIGN.md).
-- `capi/lib.blood` has data, training and prediction; `capi/functions.blood` evaluation while training, descriptions, slices, dumps and importance.
+- `input.blood` finds the right reader for a file and gives each column its purpose, for the command and the Python package alike.
+- `capi/files.blood` has reading and writing files, `capi/lib.blood` other data, training and prediction; `capi/functions.blood` evaluation while training, descriptions, slices, dumps and importance.
 
 ## Extension points
 Gradients come in as a flat `[f32]` of pairs. Device or multi-machine training would replace the histogram builder and the root-sum

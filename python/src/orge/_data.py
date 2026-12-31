@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import math
+import os
 from collections.abc import Iterable, Sequence
 from typing import Any
 
@@ -10,7 +12,7 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from . import _table
-from ._lib import F32, Handle, array, call, pack
+from ._lib import F32, Handle, array, call, lib, pack, read_bytes
 from ._table import is_sparse
 
 _FLOATS = "label", "weight", "base_margin", "label_lower_bound", "label_upper_bound", "feature_weights"
@@ -29,14 +31,45 @@ class Dataset:
     takes the categorical features from another dataset, and a category that this one does not have is a missing value.
 
     The rows of a query group must follow each other. Give their sizes as `group`, or an id for each row as `qid`.
+
+    `data` can also be the path of a file: .parquet, .arrow or .feather, .csv, .npy, what `save` wrote, a file of XGBoost's `save_binary`, and
+    under any other name LibSVM. `label`, `weight` and `qid` can then be the name of a column. A CSV file has names with `header=True`;
+    otherwise its columns are numbers, from 0. `ignore` lists columns to leave out, and `cat_features` those of a CSV file that hold text. With a
+    `reference` that has names, the features are found by them, in any order. `any_size` reads files with very many rows for their size,
+    which are otherwise refused, as they may be made to fill the memory.
     """
 
-    def __init__(self, data: Any, label: ArrayLike | None = None, *, weight: ArrayLike | None = None, base_margin: ArrayLike | None = None,
-                 group: ArrayLike | None = None, qid: ArrayLike | None = None, label_lower_bound: ArrayLike | None = None,
+    def __init__(self, data: Any, label: ArrayLike | str | None = None, *, weight: ArrayLike | str | None = None, base_margin: ArrayLike | None = None,
+                 group: ArrayLike | None = None, qid: ArrayLike | str | None = None, label_lower_bound: ArrayLike | None = None,
                  label_upper_bound: ArrayLike | None = None, feature_weights: ArrayLike | None = None,
                  cat_features: Iterable[int | str] | None = None, feature_names: Sequence[str] | None = None,
                  feature_types: Sequence[str] | None = None, missing: float | None = math.nan, enable_categorical: bool = True,
-                 reference: Dataset | None = None) -> None:
+                 reference: Dataset | None = None, ignore: Iterable[int | str] = (), header: bool = False, delimiter: str = ",",
+                 any_size: bool = False) -> None:
+        if is_path(data):
+            if missing is not None and missing == missing:
+                raise ValueError("files have their own missing values: leave `missing` as it is")
+            columns = {"label_column": label, "weight_column": weight, "qid_column": qid}
+            columns = {k: v for k, v in columns.items() if isinstance(v, (str, int, np.integer))}
+            cat_features = [] if cat_features is None else [cat_features] if isinstance(cat_features, str) else list(cat_features)
+            left_out = [("ignore", i) for i in ([ignore] if isinstance(ignore, str) else ignore)]
+            options = [("data", os.fsdecode(data)), *columns.items(), *left_out, ("header", int(header)), ("delimiter", delimiter), ("any_size", int(any_size))]
+            self._open(options, cat_features, reference)
+            for i in self._labels:
+                name = self._names[i] if self._names else i
+                if not enable_categorical and i not in cat_features and name not in cat_features:
+                    raise ValueError(f"feature {name}: this column holds categories; name it in cat_features, or leave enable_categorical on")
+            if feature_names is not None:
+                self.feature_names = feature_names
+            if feature_types is not None:
+                self._types = ["c" if i in self._labels else t for i, t in enumerate(feature_types)]
+                self._call("data_set_text", b"feature_types", 13, text := ",".join(self._types).encode(), len(text))
+            label, weight, qid = (None if k in columns else v for k, v in (("label_column", label), ("weight_column", weight), ("qid_column", qid)))
+            self.set_info(label=label, weight=weight, base_margin=base_margin, group=group, qid=qid, label_lower_bound=label_lower_bound,
+                          label_upper_bound=label_upper_bound, feature_weights=feature_weights)
+            return
+        if len(list(ignore)) or header or delimiter != "," or any_size:
+            raise ValueError("ignore, header, delimiter and any_size are for files")
         if reference is not None and reference._labels:
             labels = [reference._labels.get(i) for i in range(reference.num_col())]
             table = _table.Categories(labels, reference.feature_names).read(data, missing, "missing")
@@ -65,6 +98,60 @@ class Dataset:
         self._types = types
         self.set_info(label=label, weight=weight, base_margin=base_margin, group=group, qid=qid, label_lower_bound=label_lower_bound,
                       label_upper_bound=label_upper_bound, feature_weights=feature_weights)
+
+    def _open(self, options, cat_features=(), reference=None, model=0):
+        """Reads a file. `reference` or `model`, a handle, tell which features to look for."""
+        path = options[0][1]
+        if path.endswith(".csv"):
+            options = [*options, *(("text_features", f) for f in cat_features)]
+        text = "\n".join(f"{k}={v}" for k, v in options)
+        if text.count("\n") != len(options) - 1:
+            raise ValueError("a file or column whose name has several lines cannot be read")
+        text = text.encode("utf-8", "surrogateescape")
+        if reference is None:
+            handle = call("data_open", text, len(text), 0, model)
+        else:
+            with reference._handle.lock:
+                handle = call("data_open", text, len(text), reference._handle.value, model)
+        self._handle = Handle("data", handle)
+        about = json.loads(read_bytes(lambda out, size: lib.orge_data_describe(handle, out, size)))
+        self._shape = about["rows"], about["cols"]
+        self._names, self._types = about["feature_names"] or None, about["feature_types"] or None
+        self._labels = {i: labels for i, labels in enumerate(about["categories"]) if labels is not None}
+        self._info = {}
+        for name in _FLOATS:
+            values = _numbers(lambda *out: lib.orge_data_floats(handle, name.encode(), len(name), *out), F32)
+            if values.size:
+                self._info[name] = values.reshape(-1, about["label_cols"]) if name == "label" and about["label_cols"] > 1 else values
+        sizes = _numbers(lambda *out: lib.orge_data_groups(handle, *out), np.dtype(np.uint32))
+        self._group = sizes if sizes.size else None
+        for f in () if path.endswith(".csv") else cat_features:
+            i = f if self._names is None or f not in self._names else self._names.index(f)
+            if i not in self._labels and not (self._types and isinstance(i, int) and 0 <= i < len(self._types) and self._types[i] == "c"):
+                raise ValueError(f"feature {f!r} holds no text in the file, so it cannot be a categorical feature: store it as text")
+
+    def save(self, path: str | os.PathLike, *, bins: bool = False, keep_values: bool = False, max_bin: int | None = None,
+             reference: Dataset | None = None) -> None:
+        """Writes one file that `Dataset(path)` and the `orge` command read fast, or, if its name ends with `.buffer`, one for XGBoost.
+
+        With `bins`, the file holds what training needs instead of the values, made once for `max_bin`, by default 256. Training from it starts
+        much sooner, with the same result. Data for evaluation and prediction takes the bins of the training data as `reference`. `keep_values`
+        writes the values too, for what cannot work with bins: `slice`, `cv`, another `max_bin`, linear models and target statistics.
+        """
+        if not bins and (keep_values or max_bin is not None or reference is not None):
+            raise ValueError("keep_values, max_bin and reference are for bins=True")
+        name = os.fsencode(path)
+        if bins and name.endswith(b".buffer"):
+            raise ValueError("XGBoost's files do not hold bins")
+        other = None if reference is None or reference is self else reference
+        locks = sorted({id(d): d._handle.lock for d in (self, other) if d is not None}.items())
+        for _, lock in locks:
+            lock.acquire()
+        try:
+            call("data_save", self._handle.value, name, len(name), 2 if keep_values else int(bins), max_bin or 0, other._handle.value if other else 0)
+        finally:
+            for _, lock in locks:
+                lock.release()
 
     def _call(self, name, *arguments):
         with self._handle.lock:
@@ -170,6 +257,25 @@ class Dataset:
         out._shape, out._names, out._types, out._group = (len(rows), self._shape[1]), self._names, self._types, None
         out._info = {k: v if k == "feature_weights" else v[chosen if len(v) != self._shape[0] else rows] for k, v in self._info.items()}
         return out
+
+
+def is_path(x):
+    return isinstance(x, (str, os.PathLike))
+
+
+def of_file(path, model, names, threads):
+    """The data of a file for a prediction. `model` is a handle whose features have these `names`."""
+    out, path = object.__new__(Dataset), os.fsdecode(path)
+    out._open([("data", path), ("header", int(bool(names) and path.endswith(".csv"))), ("nthread", threads)], model=model)
+    return out
+
+
+def _numbers(copy, dtype):
+    """The numbers from a function that takes an address and a length, and returns how many there are."""
+    out = np.empty(copy(None, 0), dtype)
+    if out.size:
+        copy(*array(out, dtype))
+    return out
 
 
 def _create(x):

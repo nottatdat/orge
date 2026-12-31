@@ -29,7 +29,7 @@ pub fn data_set_names(data: u64, offsets: [u64], bytes: [u8], mut error: [u8]) -
         say(GONE, mut error)
         return 0
     }
-    let r = set_names(mut d.set, offsets, bytes) catch { e => {
+    let r = set_names(mut d, offsets, bytes) catch { e => {
         say(e.message, mut error)
         0
     } }
@@ -37,10 +37,10 @@ pub fn data_set_names(data: u64, offsets: [u64], bytes: [u8], mut error: [u8]) -
     r
 }
 
-priv fn set_names(mut d: orge.data.Dataset, offsets: [u64], bytes: [u8]) -> i32 fails { orge.Error } {
+priv fn set_names(mut d: Data, offsets: [u64], bytes: [u8]) -> i32 fails { orge.Error } {
     let names = unpack(offsets, bytes)?
-    if names.len() != d.x.cols() { fail orge.error("there are ${names.len()} feature names for ${d.x.cols()} features") }
-    d.meta.feature_names = names
+    if names.len() != d.set.x.cols() { fail orge.error("there are ${names.len()} feature names for ${d.set.x.cols()} features") }
+    d.set.meta.feature_names = names
     1
 }
 
@@ -67,7 +67,12 @@ priv fn label(data: u64, f: u64, move labels: orge.codes.Labels, mut error: [u8]
     }
     let cols = d.set.x.cols()
     let r: i32 = 0
-    if f < cols {
+    let ok = true
+    d.before(true) catch { e => {
+        say(e.message, mut error)
+        ok = false
+    } }
+    if !ok {} else if f < cols {
         while d.set.meta.categories.columns.len() < cols { d.set.meta.categories.columns.push(.Empty) }
         d.set.meta.categories.columns[f] = move labels
         while d.set.meta.feature_types.len() < cols { d.set.meta.feature_types.push(.Quantitative) }
@@ -85,7 +90,7 @@ pub fn data_select(data: u64, rows: [u32], groups: i32, mut error: [u8]) -> u64 
         say(GONE, mut error)
         return 0
     }
-    let made: Option<orge.data.Dataset> = select(d.set, rows, groups) catch { e => {
+    let made: Option<orge.data.Dataset> = select(d, rows, groups) catch { e => {
         say(e.message, mut error)
         .None
     } }
@@ -93,8 +98,9 @@ pub fn data_select(data: u64, rows: [u32], groups: i32, mut error: [u8]) -> u64 
     if move made is .Some(s) { keep(Data { set: move s }, mut error) } else { 0 }
 }
 
-priv fn select(d: orge.data.Dataset, rows: [u32], groups: i32) -> Option<orge.data.Dataset> fails { orge.Error } {
-    .Some(if groups == 1 { d.select_groups(rows)? } else { d.select(rows)? })
+priv fn select(d: Data, rows: [u32], groups: i32) -> Option<orge.data.Dataset> fails { orge.Error } {
+    if !d.exact { fail orge.error(ONLY_BINS.clone()) }
+    .Some(if groups == 1 { d.set.select_groups(rows)? } else { d.set.select(rows)? })
 }
 
 // ---- Training ----
@@ -125,14 +131,19 @@ pub fn watch_new(trainer: u64, data: u64, mut error: [u8]) -> u64 {
     let ok = false
     if move std.hot.try_box_take<Data>(data) is .Some(d) {
         ok = true
-        t.count_too(d.set) catch { e => {
+        provide { std.tasks.PoolTasks, orge.Threads(t.params.nthread) } { watchable(mut d, mut t) catch { e => {
             say(e.message, mut error)
             ok = false
-        } }
+        } } }
         let _ = std.hot.try_box_put(data, move d)
     } else { say(GONE, mut error) }
     let _ = std.hot.try_box_put(trainer, move t)
     if ok { keep(Watched { watch: orge.train.Watch.new("") }, mut error) } else { 0 }
+}
+
+priv fn watchable(mut d: Data, mut t: orge.train.Trainer) needs { std.tasks.Tasks } fails { orge.Error } {
+    d.ready_to_watch(t)?
+    t.count_too(d.set)?
 }
 
 @export("orge_watch_free")
@@ -244,14 +255,18 @@ priv fn plain(all: orge.doc.Value, field: [u8]) -> Vec<u8> {
     out
 }
 
-// `kinds`: with the kind of every feature. A damaged file can announce two billion features, so nobody else pays for that.
-priv fn describe(m: orge.model.Model, kinds: bool) -> orge.doc.Value {
-    let labels = m.categories.columns
-    let categories: Vec<orge.doc.Value> = [match c {
+// A list of labels for every feature that has some.
+priv fn labels_of(c: orge.codes.Codes) -> Vec<orge.doc.Value> {
+    [match l {
         .Empty => orge.doc.Value.Null
         .Strings(s) => orge.doc.Value.List([orge.doc.text(t) for t in s])
         .Numbers(v, _) => orge.doc.plain_ints(v)
-    } for c in labels]
+    } for l in c.columns]
+}
+
+// `kinds`: with the kind of every feature. A damaged file can announce two billion features, so nobody else pays for that.
+priv fn describe(m: orge.model.Model, kinds: bool) -> orge.doc.Value {
+    let labels = m.categories.columns
     let each: Vec<orge.doc.Value> = [orge.doc.text(if f < labels.len() && labels[f] is .Strings(_) { "text" } else if f < labels.len() && labels[f] is .Numbers(_, _) { "integer" }
         else if f < m.feature_types.len() && m.feature_types[f] == .Categorical { "code" } else { "number" }) for f in 0..(if kinds { m.features } else { 0 })]
     .Object([
@@ -270,7 +285,7 @@ priv fn describe(m: orge.model.Model, kinds: bool) -> orge.doc.Value {
         orge.doc.field("feature_names", .List([orge.doc.text(s) for s in m.feature_names]))
         orge.doc.field("feature_types", .List([orge.doc.text(t.name()) for t in m.feature_types]))
         orge.doc.field("feature_kinds", .List(each))
-        orge.doc.field("categories", .List(categories))
+        orge.doc.field("categories", .List(labels_of(m.categories)))
         orge.doc.field("attributes", .Object([orge.doc.field(kv.0, orge.doc.text(kv.1)) for kv in m.attributes]))
     ])
 }
