@@ -20,13 +20,15 @@ pub struct Field { name: str, top: str }
 /// The places of the features and of the label, the weight and the query id.
 pub struct Plan { features: Vec<u64>, sides: Vec<Option<u64>>, names: Vec<str> }
 
-priv fn find(fields: Vec<Field>, name: str) -> Option<u64> {
+/// The place of the column with this name or, without one, number.
+pub fn find(fields: Vec<Field>, name: str) -> Option<u64> {
     for i in 0..fields.len() { if fields[i].name == name { return .Some(i) } }
     let i = std.num.parse_u64(name) catch { _ => return .None }
     if i < fields.len() { .Some(i) } else { .None }
 }
 
-priv fn list(names: Vec<str>) -> str {
+/// Names for an error message.
+pub fn list(names: Vec<str>) -> str {
     let out: str = ""
     for i in 0..names.len() {
         if i == 20 {

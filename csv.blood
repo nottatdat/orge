@@ -1,0 +1,171 @@
+/// CSV text whose first line names the columns. Cells may stand in quotation marks, as RFC 4180 describes: between them, delimiters
+/// and line breaks are part of the text, and two marks mean one.
+namespace orge.io
+
+pub struct Header {
+    pub fields: Vec<orge.table.Field>
+    /// Where the rows start.
+    pub body: u64
+    priv delimiter: u8
+}
+
+/// A cell: its bytes, which still have doubled marks if `marks` is true, and where the next one starts.
+priv struct Cell { from: u64, to: u64, marks: bool = false, next: u64, last: bool }
+
+// The cell that starts at `at`. None if its quotation marks are damaged.
+@inline
+priv fn cell(data: [u8], at: u64, delimiter: u8) -> Option<Cell> {
+    let c = Cell { from: at, to: at, next: 0, last: true }
+    let i = at
+    if i < data.len() && data[i] == '"' {
+        c.from = i + 1
+        loop {
+            i = std.bytes.find_byte(data, i + 1, data.len(), '"')
+            if i >= data.len() { return .None }
+            if i + 1 >= data.len() || data[i + 1] != '"' { break }
+            c.marks = true
+            i += 1
+            continue()
+        }
+        c.to = i
+        i += 1
+        if i < data.len() && data[i] == '\r' { i += 1 }
+        if i < data.len() && data[i] != delimiter && data[i] != '\n' { return .None }
+    } else {
+        while i < data.len() && data[i] != delimiter && data[i] != '\n' { i += 1 }
+        c.to = i
+        if (i == data.len() || data[i] == '\n') && i > at && data[i - 1] == '\r' { c.to = i - 1 }
+    }
+    c.last = i >= data.len() || data[i] == '\n'
+    c.next = i + 1
+    .Some(c)
+}
+
+priv fn Cell.text(c: Cell, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = c.from
+    while i < c.to {
+        out.push(data[i])
+        i += if data[i] == '"' { 2 } else { 1 }
+    }
+    out
+}
+
+priv fn Cell.code(c: Cell, data: [u8], mut names: orge.table.Names) -> f32 fails { orge.Error } { if c.marks { names.code(c.text(data)[..])? } else { names.code(data[c.from..c.to])? } }
+
+/// Reads the names. A column without a name gets the one that pandas would give it, such as `Unnamed: 0`.
+pub fn Header.read(data: [u8], delimiter: u8) -> Header fails { orge.Error } {
+    let h = Header { fields: [], body: if data.starts_with(b"\xef\xbb\xbf") { 3 } else { 0 }, delimiter }
+    loop {
+        let c = cell(data, h.body, delimiter) ?? fail orge.error("the quotation marks in line 1 are damaged")
+        let name = (if c.marks { c.text(data) } else { std.slice.to_vec(data[c.from..c.to]) }).to_str() catch { _ => fail orge.error("line 1 is not UTF-8") }
+        if name.len() == 0 { name = "Unnamed: ${h.fields.len()}" }
+        h.fields.push(orge.table.Field { name: name.clone(), top: name })
+        h.body = std.num.min(c.next, data.len())
+        if c.last { return h }
+        continue()
+    }
+}
+
+// Divides rows into parts of about `part` bytes. A line break between quotation marks does not end a row; a mark opens a cell
+// only where the cell starts.
+priv fn row_starts(data: [u8], from: u64, delimiter: u8, part: u64) -> Vec<u64> {
+    let out: Vec<u64> = [from]
+    let at = from
+    while at < data.len() {
+        let mark = std.bytes.find_byte(data, at, data.len(), '"')
+        // No marks before this one.
+        loop {
+            let want = std.num.max(at, out[out.len() - 1] + std.num.max(part, 1))
+            if want >= mark { break }
+            let next = std.bytes.find_byte(data, want, mark, '\n')
+            if next == mark { break }
+            out.push(next + 1)
+            continue()
+        }
+        if mark == data.len() { break }
+        at = mark + 1
+        if mark > from && data[mark - 1] != delimiter && data[mark - 1] != '\n' { continue }
+        while at < data.len() {
+            at = std.bytes.find_byte(data, at, data.len(), '"') + 1
+            if at >= data.len() || data[at] != '"' { break }
+            at += 1
+        }
+    }
+    if out[out.len() - 1] < data.len() { out.push(data.len()) }
+    out
+}
+
+/// What to do with a column of the file: nothing, or read numbers or texts for a place in the data set.
+priv struct Use { slot: u64, text: bool }
+
+// Reads the rows of a part. An error has the place in the text.
+priv fn named_rows(data: [u8], from: u64, h: Header, uses: Vec<Option<Use>>) -> Result<Vec<orge.table.Column>, (u64, str)> {
+    let out: Vec<orge.table.Column> = []
+    let names: Vec<orge.table.Names> = []
+    for u in uses {
+        out.push(orge.table.Column { values: [], words: [], text: if u is .Some(x) { x.text } else { false } })
+        names.push(orge.table.Names.new())
+    }
+    let at = from
+    while at < data.len() {
+        if data[at] == '\n' || data[at] == '\r' && (at + 1 == data.len() || data[at + 1] == '\n') {
+            at += if data[at] == '\n' { 1 } else { 2 }
+            continue
+        }
+        let (start, k) = (at, 0u64)
+        loop {
+            let c = cell(data, at, h.delimiter) ?? return .Err((at, "the quotation marks in column ${k + 1} are damaged"))
+            if k < uses.len() && uses[k] is .Some(u) {
+                let v = if u.text {
+                    c.code(data, mut names[k]) catch { e => return .Err((at, "column `${h.fields[k].name}`: ${e.message}")) }
+                } else {
+                    cell_number(data[c.from..c.to]) catch { _ => return .Err((at, "column `${h.fields[k].name}` is not a number; if it holds categories, add it to text_features")) }
+                }
+                out[k].values.push(v)
+            }
+            k += 1
+            at = c.next
+            if c.last { break }
+            continue()
+        }
+        if k != uses.len() { return .Err((start, "there are $k cells, the first line has ${uses.len()}")) }
+    }
+    for k in 0..out.len() { out[k].words = names[k].words() catch { e => return .Err((from, e.message.clone())) } }
+    .Ok(out)
+}
+
+/// Reads the rows from `from` on. `texts` are the columns that hold categories as text; empty cells are missing. The query id can be any text.
+pub fn Header.rows(h: Header, data: [u8], from: u64, plan: orge.table.Plan, texts: Vec<u64>, part: u64 = PART) -> orge.data.Dataset needs { std.tasks.Tasks } fails { orge.Error } {
+    let uses: Vec<Option<Use>> = [.None for _f in h.fields]
+    let cols = plan.features.len()
+    for i in 0..cols { uses[plan.features[i]] = .Some(Use { slot: i, text: texts.contains(plan.features[i]) }) }
+    for s in 0..plan.sides.len() { if plan.sides[s] is .Some(k) { uses[k] = .Some(Use { slot: cols + s, text: s == orge.table.QUERY }) } }
+    let starts = row_starts(data, from, h.delimiter, part)
+    let parts = std.tasks.par_map_dynamic([i for i in 0..starts.len() - 1], 1, { i => named_rows(data[0..starts[i + 1]], starts[i], h, uses) })
+    let pieces: Vec<orge.table.Piece> = []
+    let rows: u64 = 0
+    for p in move parts {
+        match move p {
+            .Err(e) => {
+                let line: u64 = 1
+                for b in data[0..e.0] { if b == '\n' { line += 1 } }
+                fail orge.error("${if from > 0 { "line" } else { "in a batch, line" }} $line: ${e.1}")
+            }
+            .Ok(columns) => {
+                let (k, more) = (0u64, 0u64)
+                for column in move columns {
+                    if uses[k] is .Some(u) {
+                        more = column.values.len()
+                        pieces.push(orge.table.Piece { slot: u.slot, row: rows, column })
+                    }
+                    k += 1
+                }
+                rows += more
+            }
+        }
+    }
+    let b = orge.table.Builder.new(rows, plan.clone())
+    b.put(move pieces)?
+    b.finish()?
+}

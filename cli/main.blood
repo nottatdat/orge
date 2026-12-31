@@ -85,18 +85,26 @@ priv fn save_model(path: str, m: orge.model.Model) needs { std.sys.Fs } fails { 
 
 priv struct Input {
     name: str = "test", data: str = "", label: str = "", weight: str = "", margin: str = "", group: str = "", qid: str = "", types: str = "", names: str = ""
-    feature_weights: str = "", lower: str = "", upper: str = "", delimiter: str = ",", one_based: bool = false
+    feature_weights: str = "", lower: str = "", upper: str = "", delimiter: str = ",", one_based: bool = false, header: bool = false
     // Columns by name or number; "none" for none, and empty if not given.
     label_column: str = "", weight_column: str = "", qid_column: str = "", ignore: Vec<str> = [], texts: Vec<str> = []
 }
 
 // Whether the columns of the file have names.
-priv fn Input.named(i: Input) -> bool { i.data.ends_with(".parquet") || i.data.ends_with(".pq") }
+priv fn Input.named(i: Input) -> bool { orge.io.is_parquet(i.data) || i.header && i.data.ends_with(".csv") }
 
 // The number of a column of a file without names.
 priv fn position(key: str, value: str, missing: i64) -> i64 fails { orge.Error } { if value.len() == 0 { missing } else if value == "none" { -1 } else { small(key, value)? } }
 
 priv fn Input.label_position(i: Input) -> i64 fails { orge.Error } { if i.label.len() > 0 { -1 } else { position("label_column", i.label_column, 0)? } }
+
+// A model knows which of its features are texts. A CSV file does not.
+priv fn Input.knowing(i: Input, m: orge.model.Model) -> Input {
+    let out = i.clone()
+    if !i.header || i.texts.len() > 0 || m.feature_names.len() == 0 { return out }
+    for f in 0..m.categories.columns.len() { if m.categories.columns[f] is .Strings(_) { out.texts.push(m.feature_names[f].clone()) } }
+    out
+}
 
 priv fn given(column: str) -> str { if column == "none" { "" } else { column.clone() } }
 
@@ -123,6 +131,7 @@ priv fn Input.set(mut i: Input, key: str, value: str) -> bool fails { orge.Error
         "ignore" => i.ignore = [s.clone() for s in value.split(",")]
         "delimiter" => i.delimiter = if value == "tab" { "\t" } else { value.clone() }
         "text_features" => i.texts = [s.clone() for s in value.split(",")]
+        "header" => i.header = value == "1"
         "one_based" => i.one_based = value == "1"
         _ => { return false }
     }
@@ -152,8 +161,16 @@ priv fn counts(path: str) -> Vec<u64> needs { std.sys.Fs } fails { orge.Error } 
 // In files with names, the features are found by the names in `features`, if there are any.
 priv fn load(i: Input, threads: u64, cols: u64 = 0, features: Vec<str> = [], lenient: bool = false) -> orge.data.Dataset needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
     if i.data.len() == 0 { fail orge.error("no data file given: use data=FILE") }
-    if !i.named() && (i.qid_column.len() > 0 || i.ignore.len() > 0) { fail orge.error("qid_column and ignore need a file whose columns have names, such as .parquet") }
-    let d = if i.named() {
+    if !i.named() && (i.qid_column.len() > 0 || i.ignore.len() > 0) { fail orge.error("qid_column and ignore need a file whose columns have names, such as .parquet, or .csv with header=1") }
+    if i.delimiter.len() != 1 { fail orge.error("the delimiter must be one character") }
+    let d = if i.named() && i.data.ends_with(".csv") {
+        let text = read(i.data)?
+        let h = orge.io.Header.read(text[..], i.delimiter.byte(0))?
+        let plan = i.roles(features, lenient).plan(h.fields)?
+        let texts: Vec<u64> = []
+        for name in i.texts { texts.push(orge.table.find(h.fields, name) ?? fail orge.error("there is no column `$name` for text_features")) }
+        provide { orge.Threads(threads) } { h.rows(text[..], h.body, plan, texts)? }
+    } else if i.named() {
         if i.texts.len() > 0 { fail orge.error("text_features is not needed: the file itself says which columns hold text") }
         let f = orge.parquet.File.open(i.data)?
         let plan = i.roles(features, lenient).plan(f.fields())?
@@ -161,7 +178,6 @@ priv fn load(i: Input, threads: u64, cols: u64 = 0, features: Vec<str> = [], len
     } else if i.data.ends_with(".orgedata") { orge.data.from_bytes(read(i.data)?)? } else if i.data.ends_with(".npy") {
         orge.data.Dataset.new(orge.io.parse_npy(read(i.data)?)?.to_matrix()?, orge.data.Meta {})?
     } else if i.data.ends_with(".csv") {
-        if i.delimiter.len() != 1 { fail orge.error("the delimiter must be one character") }
         let text = read(i.data)?
         provide { orge.Threads(threads) } { orge.io.parse_csv_parts(text, i.delimiter.byte(0), i.label_position()?, position("weight_column", i.weight_column, -1)?, [number("text_features", s)? for s in i.texts])? }
     } else {
@@ -305,11 +321,13 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
         j.set(args[i][0..eq].clone(), args[i][eq + 1..args[i].len()].clone(), false)?
     }
     // Evaluation data has the same columns for the same purposes, unless it says otherwise.
-    for i in 0..j.held.len() { if j.held[i].named() && j.input.named() {
+    for i in 0..j.held.len() {
+        if j.input.header { j.held[i].header = true }
+        if !j.held[i].named() || !j.input.named() { continue }
         if j.held[i].label_column.len() == 0 { j.held[i].label_column = j.input.label_column.clone() }
         if j.held[i].weight_column.len() == 0 && j.held[i].weight.len() == 0 { j.held[i].weight_column = j.input.weight_column.clone() }
         if j.held[i].qid_column.len() == 0 && j.held[i].qid.len() + j.held[i].group.len() == 0 { j.held[i].qid_column = j.input.qid_column.clone() }
-    } }
+    }
     if (args[0] == "train" || args[0] == "cv") && j.input.named() && j.input.label.len() + j.input.label_column.len() == 0 { fail orge.error("say which column is the label, with label_column=NAME") }
     provide { orge.Threads(j.params.nthread) } {
         match args[0] {
@@ -359,8 +377,9 @@ priv fn train_in_batches(j: Job) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Ta
     if i.data.len() == 0 { fail orge.error("no data file given: use data=FILE") }
     if i.texts.len() > 0 { fail orge.error("text_features does not work with batches") }
     if i.delimiter.len() != 1 { fail orge.error("the delimiter must be one character") }
+    if i.named() && i.label.len() > 0 && i.label_column.len() > 0 { fail orge.error("the label is either in a column or in a file of its own") }
     let given = i.label.len() > 0 || i.data.ends_with(".npy")
-    let source = orge.io.Source.open(i.data, (if j.batch > 0 { j.batch } else { 64u64 }) << 20, i.delimiter.byte(0), i.label_position()?, position("weight_column", i.weight_column, -1)?, 0, i.one_based)?
+    let source = orge.io.Source.open(i.data, (if j.batch > 0 { j.batch } else { 64u64 }) << 20, i.delimiter.byte(0), if i.named() { -1 } else { i.label_position()? }, if i.named() { -1 } else { position("weight_column", i.weight_column, -1)? }, 0, i.one_based, if i.named() { .Some(i.roles([], false)) } else { .None })?
     let b = orge.batches.Builder.new(j.params.max_bin, j.params.sparse_threshold)
     let meta = orge.data.Meta {}
     describe(i, mut meta)?
@@ -437,7 +456,7 @@ priv fn boost(j: Job, move r: orge.fit.Run, cols: u64, file: [u8], t0: u64, t1: 
     let t2 = std.perf.now_ns()
     if j.eval_train { r.watch_train("train") }
     for h in j.held {
-        let d = load(h, j.params.nthread, cols, r.trainer.model.feature_names)?
+        let d = load(h.knowing(r.trainer.model), j.params.nthread, cols, r.trainer.model.feature_names)?
         check_texts(r.trainer.model, d)?
         r.watch(h.name, move d)?
     }
@@ -458,7 +477,7 @@ priv fn boost(j: Job, move r: orge.fit.Run, cols: u64, file: [u8], t0: u64, t1: 
 priv fn predict(j: Job) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { orge.Error } {
     let t0 = std.perf.now_ns()
     let m = load_model(j)?
-    let d = load(j.input, j.params.nthread, m.features, m.feature_names, true)?
+    let d = load(j.input.knowing(m), j.params.nthread, m.features, m.feature_names, true)?
     check_texts(m, d)?
     let t1 = std.perf.now_ns()
     let v = match j.output {

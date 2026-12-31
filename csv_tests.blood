@@ -1,0 +1,39 @@
+namespace orge.io
+
+priv fn rows(text: str, texts: Vec<u64>, roles: orge.table.Roles, part: u64) -> orge.data.Dataset needs { std.tasks.Tasks } fails { orge.Error } {
+    let data = std.bytes.of_str(text)
+    let h = Header.read(data[..], ',')?
+    h.rows(data[..], h.body, roles.plan(h.fields)?, texts, part)?
+}
+
+test "CSV with names and quotation marks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let text = "id,\"the \"\"color\"\"\",,y\r\n7,\"red, or\nso\",1.5,1\r\n\r\n7,,\"-2\",0\n8,5\" pipe,,1\n8,\"\",3,0\n9,\"red, or\nso\",\"\"\"\",1"
+        let r = orge.table.Roles { label: "y", query: "id", ignore: ["2"] }
+        for part in 1..100u64 {
+            let d = rows(text, [1], r, part)?
+            assert d.meta.feature_names == ["the \"color\""]
+            assert d.meta.labels == [1.0f32, 0.0, 1.0, 0.0, 1.0] && d.meta.group_ptr == [0u32, 2, 4, 5]
+            let .Strings(w) = d.meta.categories.columns[0] else { fail orge.error("no texts") }
+            assert w == ["red, or\nso", "5\" pipe"]
+            assert d.x.at(0, 0) == 0.0 && d.x.at(1, 0).is_nan() && d.x.at(2, 0) == 1.0 && d.x.at(3, 0).is_nan() && d.x.at(4, 0) == 0.0
+        }
+        assert rows("a\n1\n\n2", [], orge.table.Roles {}, 1)?.x.rows() == 2 && rows("a,b", [], orge.table.Roles {}, 1)?.x.rows() == 0
+    }
+}
+
+priv fn said(text: str, texts: Vec<u64>, part: u64) -> str needs { std.tasks.Tasks } {
+    let _ = rows(text, texts, orge.table.Roles {}, part) catch { e => return e.message.clone() }
+    ""
+}
+
+test "errors in CSV with names" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for part in [1u64, 5, 1000] {
+            assert said("a,b\n1,2\n\n3,x\n4,y\n", [], part) == "line 4: column `b` is not a number; if it holds categories, add it to text_features"
+            assert said("a,b\n1,2\n3\n", [], part) == "line 3: there are 1 cells, the first line has 2"
+            assert said("a,b\n1,\"2\n3\n", [1], part) == "line 2: the quotation marks in column 2 are damaged"
+            assert said("a,a\n1,2\n", [1], part) == "two columns are called `a`"
+        }
+    }
+}

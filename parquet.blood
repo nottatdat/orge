@@ -726,6 +726,11 @@ priv fn big_endian(d: [u8]) -> f64 {
 /// The number of row groups, which can be read apart.
 pub fn File.parts(f: File) -> u64 { f.groups.len() }
 
+/// The size of the numbers in the first `cols` columns of a row group.
+pub fn File.bytes_of(f: File, part: u64, cols: u64) -> u64 { 4 * f.groups[part].rows * cols }
+
+pub fn File.is_text(f: File, column: u64) -> bool { f.leaves[column].kind == .Text }
+
 pub fn File.rows(f: File) -> u64 {
     let n: u64 = 0
     for g in f.groups { n += g.rows }

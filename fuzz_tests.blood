@@ -177,6 +177,26 @@ test "damaged Parquet files" (seed: u64) {
     }
 }
 
+// The data set as bytes, or the error.
+priv fn outcome_of(data: Vec<u8>, h: orge.io.Header, plan: orge.table.Plan, part: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let d = h.rows(data[..], h.body, plan, [1], part) catch { e => return std.bytes.of_str(e.message) }
+    d.to_bytes() catch { e => std.bytes.of_str(e.message) }
+}
+
+test "damaged CSV files with names, in parts of any size" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = orge.num.Mt19937.new(seed.to_u32() + 1)
+        let good = std.bytes.of_str("a,\"b\",c\n1,\"x\ny\",2\r\n3,\"\"\"\",4\n5,z,\"6\"\n\n7,\"p,q\",\n")
+        for _i in 0..200 {
+            let data = damage(good.clone(), mut r)
+            let h = orge.io.Header.read(data[..], ',') catch { _ => continue }
+            let plan = orge.table.Roles {}.plan(h.fields) catch { _ => continue }
+            let whole = outcome_of(data, h, plan, 1000)
+            for part in 1..20u64 { assert outcome_of(data, h, plan, part) == whole }
+        }
+    }
+}
+
 test "a configuration can be written and read back" {
     let p = orge.param.Params.from_config("# comment\nobjective = binary:logistic\neval_metric=auc  # two metrics\neval_metric=logloss\neta=0.25\n")?
     let q = orge.param.Params.from_config(p.to_config())?
