@@ -25,6 +25,8 @@ pub struct Trainer {
     priv waiting: Vec<orge.tree.Tree>
     priv dropped: Vec<u64>
     priv round: u64
+    // How many trees were grown, for the random numbers of small gradients.
+    priv salt: u64 = 0
     // The training data with target statistics as further columns, for the other growers.
     // With `max_categories`, the data without the rare categories, if anything reads values after the first round.
     priv wide: Vec<orge.data.Dataset>
@@ -170,6 +172,7 @@ priv fn prepare(p: orge.param.Params, d: orge.data.Dataset, move from: Option<or
         t.model.rounds = [0]
     }
     t.round = t.model.boosted_rounds()
+    t.salt = t.model.trees.len()
     if t.model.limit.on() {
         if ready is .Some(_) { fail orge.error("max_categories needs the data itself, not quantized batches") }
         t.margins = orge.predict.starting_margins(t.model, d)?
@@ -506,7 +509,8 @@ priv fn Trainer.quantize(mut t: Trainer, x: orge.data.Matrix, meta: orge.data.Me
 
 // Grows a tree for output `g` from histograms and adds it to the margins, unless other steps change it first.
 priv fn Trainer.grow_scalar(mut t: Trainer, d: orge.data.Dataset, file: [u8], g: u64, gpair: Vec<f32>, rate: f32, mut columns: orge.sample.Columns) -> orge.tree.Tree needs { std.tasks.Tasks } {
-    let grown = orge.single.grow(mut t.growers[0], t.bins[0], file, d.meta, gpair, t.params, rate, mut columns, mut t.rng)
+    let small = t.small(gpair)
+    let grown = orge.single.grow(mut t.growers[0], t.bins[0], file, d.meta, gpair, t.params, rate, mut columns, mut t.rng, small)
     if t.steps.len() == 1 {
         let k = t.model.outputs()
         if t.row_values.len() != t.margins.len() / k { t.row_values = Vec.zeroed_atomic_u32(t.margins.len() / k) }
@@ -514,6 +518,16 @@ priv fn Trainer.grow_scalar(mut t: Trainer, d: orge.data.Dataset, file: [u8], g:
     }
     t.model.limit.restore(mut grown.tree)
     move grown.tree
+}
+
+// The gradients of the next tree in fewer bytes, if the parameters or the size of the data ask for that.
+priv fn Trainer.small(mut t: Trainer, gpair: Vec<f32>) -> orge.small.Small needs { std.tasks.Tasks } {
+    let given = t.params.gradient_steps
+    let steps = given ?? if t.bins[0].rows >= orge.small.ROWS && t.steps[0] == .Hist { orge.small.STEPS } else { 0 }
+    t.salt += 1
+    // Numbers of rows in histograms are for exact gradients only.
+    if steps == 0 || (t.params.min_child_rows > 0 && !orge.grow.by_column(t.bins[0])) { return orge.small.none() }
+    orge.small.Small.of(gpair, steps, given is .None, (t.params.seed & 0xffff_ffff) * 0x1_0000_0000 + t.salt)
 }
 
 // The gradient pairs of every output, one output after the other.

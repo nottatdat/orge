@@ -97,7 +97,8 @@ impl orge.grow.NodeState for Many {
 /// or come from `full` if there are fewer targets than outputs (see [[set_leaves]]).
 pub fn grow(mut g: orge.grow.Grower, b: orge.bins.Bins, file: [u8], meta: orge.data.Meta, gpair: [f32], full: Option<Vec<f32>>, k: u64, p: orge.param.Params, rate: f32, mut columns: orge.sample.Columns, mut rng: orge.num.Mt19937) -> orge.grow.Grown needs { std.tasks.Tasks } {
     // Always all columns in large parts; anything else would add up the sums in another order.
-    let x = orge.grow.Input { b, file, meta, gpair, p, features: [f.to_u32() for f in 0..b.cols], part: orge.grow.MIN_PART }
+    let small = orge.small.none()
+    let x = orge.grow.Input { b, file, meta, gpair, p, features: [f.to_u32() for f in 0..b.cols], part: orge.grow.MIN_PART, small }
     let grown = g.grow<Many>(x, k, mut columns, mut rng)
     set_leaves(mut grown, full, orge.split.Reg.of(p), rate)
     grown

@@ -733,3 +733,92 @@ test "min_child_rows holds with sampling, constraints and approx, and is refused
         }
     }
 }
+
+// Pairs of whole numbers, the largest ones being those that small gradients keep as they are. Every tenth row does not take part.
+priv fn whole_pairs(seed: u64, d: orge.data.Dataset) -> Vec<f32> {
+    let rng = orge.num.Mt19937.new(seed.to_u32() + 11)
+    let out: Vec<f32> = [127.0, 254.0]
+    for r in 1..d.x.rows() {
+        let on = r % 10 != 0
+        let g = ((normal(mut rng) + d.meta.labels[r]) * 30.0f32).floor()
+        out.push(if !on { 0.0 } else if g > 127.0f32 { 127.0 } else if g < -127.0f32 { -127.0 } else { g })
+        out.push(if on { 1.0f32 + (rng.unit_f32() * 253.0f32).floor() } else { 0.0 })
+    }
+    out
+}
+
+test "small gradients give the same trees as exact ones if nothing has to be rounded" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        for kind in 0..3u64 {
+            let d = layout(seed, 3000, kind)?
+            d.meta.weights = []
+            for more in ["max_depth=6", "grow_policy=lossguide max_depth=0 max_leaves=40", "colsample_bytree=0.4 max_depth=5", "min_child_rows=30 max_depth=6", "max_bin=20 max_depth=6", "max_bin=2000 max_depth=4 monotone_constraints=(1,0,-1)"] {
+                let common = "objective=reg:squarederror base_score=0 max_cat_to_onehot=${if seed % 2 == 0 { 4u64 } else { 30u64 }} seed=${seed % 1000} $more"
+                let pairs = whole_pairs(seed, d)
+                let trees: Vec<orge.model.Model> = []
+                for how in ["gradient_steps=0 nthread=3", "gradient_steps=127 nthread=1", "gradient_steps=127 nthread=7"] {
+                    let t = orge.train.Trainer.new(params("$common $how")?, d)?
+                    for _i in 0..3 { t.update_with(d, pairs.clone())? }
+                    trees.push(t.model.clone())
+                }
+                assert trees[0].trees[0].nodes() > 3
+                assert trees[0].to_json()? == trees[1].to_json()?
+                assert trees[1].to_json()? == trees[2].to_json()?
+            }
+        }
+    }
+}
+
+test "models from small gradients do not depend on threads or on where training paused" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        for kind in 0..3u64 { for steps in [127u64, 20u64] {
+            let d = layout(seed, 3000, kind)?
+            let p = "objective=reg:squarederror gradient_steps=$steps max_depth=6 seed=${seed % 1000}"
+            let a = orge.train.train(params("$p nthread=1")?, d, 4)?
+            assert a.to_json()? == orge.train.train(params("$p nthread=7")?, d, 4)?.to_json()?
+            assert a.to_json()? != orge.train.train(params("$p nthread=7 gradient_steps=0")?, d, 4)?.to_json()?
+            // With gradients from outside, because those of a continued model may differ in the last bit.
+            let pairs = whole_pairs(seed, d)
+            for i in 0..pairs.len() { pairs[i] = pairs[i] * 0.37f32 + (if i % 2 == 0 { 0.1f32 } else { 0.0f32 }) }
+            let whole = orge.train.Trainer.new(params(p)?, d)?
+            let first = orge.train.Trainer.new(params(p)?, d)?
+            for i in 0..4 {
+                whole.update_with(d, pairs.clone())?
+                if i < 2 { first.update_with(d, pairs.clone())? }
+            }
+            let then = orge.train.Trainer.new(params(p)?, d, .Some(first.model.clone()))?
+            for _i in 0..2 { then.update_with(d, pairs.clone())? }
+            assert whole.model.to_json()? == then.model.to_json()?
+            // Every tree is rounded in its own way.
+            assert whole.model.trees[0].weight != whole.model.trees[1].weight
+        } }
+    }
+}
+
+test "rounded gradients add up to about the right sums, and are refused where they would not" {
+    provide { std.tasks.PoolTasks } {
+        let n: u64 = 200000
+        // One large pair; the others are a tenth of a step, and would all be 0 if they were rounded to the nearest one.
+        let pairs: Vec<f32> = [1.0, 1.0]
+        for _i in 1..n {
+            pairs.push(-0.1f32 / 127.0f32)
+            pairs.push(0.1f32 / 254.0f32)
+        }
+        let s = orge.small.Small.of(pairs, 127, false, 5)
+        assert s.pairs.len() == n
+        assert near(s.sum.g, 1.0 - (n - 1).to_f64() * 0.1 / 127.0, 0.02)
+        assert near(s.sum.h, 1.0 + (n - 1).to_f64() * 0.1 / 254.0, 0.02)
+        assert s.pairs != orge.small.Small.of(pairs, 127, false, 6).pairs
+        // Rounding adds far more than the small ones have.
+        assert orge.small.Small.of(pairs, 127, true, 5).pairs.len() == 0
+        for bad in [[std.f32.NAN, 1.0f32], [1.0f32, -1.0f32], [std.f32.INFINITY, 1.0f32], [0.0f32, 1.0f32], [1.0f32, 0.0f32]] {
+            pairs[0] = bad[0]
+            pairs[1] = bad[1]
+            for i in 1..n {
+                pairs[2 * i] = 0.0
+                pairs[2 * i + 1] = 0.0
+            }
+            assert orge.small.Small.of(pairs, 127, false, 5).pairs.len() == 0
+        }
+    }
+}

@@ -21,6 +21,8 @@ model = orge.train(params, train, 2000, evals=[(valid, "valid")], early_stopping
 
 In the order to try them:
 
+- **Rounded gradients** are on by default from 100,000 rows on (`gradient_steps=127`). Scores were as good as with exact gradients on all twelve data sets we tried. The more columns and leaves,
+  the more time they save. For smaller data they rarely help. `gradient_steps=0` gives XGBoost's trees.
 - **`max_bin=255` if values are missing.** Missing values need a bin of their own. With the default of 256 that makes 257, too many for one byte per value. On 300,000 rows with 5 % missing, 255 took 24 to 27 % less time.
 - **A higher `eta` with fewer rounds.** Twice the rate and half the rounds take half the time and cost little accuracy.
 - **Smaller trees.** A quarter of the leaves took 45 to 63 % of the time, but large data lost clearly in accuracy.
@@ -49,7 +51,7 @@ The score on the validation data gets worse while the one on the training data s
 
 ## What the changes did
 
-One change at a time. Time of training relative to the first row, 8 threads on a desktop processor, best of two runs; scores on test data, mean of two seeds. `higgs1m` has 1 million rows (100 rounds, 128 leaves), `california` 16,500 and `adult` 32,600 (200 rounds, 32 leaves). Differences of about 0.001 in AUC or 0.002 in RMSE are within the noise.
+One change at a time, with exact gradients. Time of training relative to the first row, 8 threads on a desktop processor, best of two runs; scores on test data, mean of two seeds. `higgs1m` has 1 million rows (100 rounds, 128 leaves), `california` 16,500 and `adult` 32,600 (200 rounds, 32 leaves). Differences of about 0.001 in AUC or 0.002 in RMSE are within the noise.
 
 | change | higgs1m time | AUC | california time | RMSE (lower is better) | adult time | AUC |
 |---|---|---|---|---|---|---|

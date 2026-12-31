@@ -1,6 +1,6 @@
 """The quick check after a change that should not alter any result: python tests/check.py [--fast] [--keep]
 1. builds .build/orge and .build/liborge.so; 2. runs `blood test`; 3. runs tests/compare/*.py against XGBoost and CatBoost;
-4. trains and predicts the cases below and compares the checksums with tests/sums.json. --fast leaves out steps 2 and 3.
+4. trains and predicts the cases below, with exact gradients unless they say otherwise, and compares the checksums with tests/sums.json. --fast leaves out steps 2 and 3.
 --keep writes the checksums instead of comparing them; do that only for a change that is meant to alter results."""
 import argparse, hashlib, json, os, re, subprocess, sys, tempfile, time, numpy as np
 R = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); PY = sys.executable
@@ -12,7 +12,8 @@ CASES = [("adult", CTR + "rounds=250"), ("kick", CTR + "rounds=60"), ("amazon", 
     ("higgs1m", LOSS + "subsample=0.7 colsample_bytree=0.5 colsample_bynode=0.7 rounds=5"), ("mq2008", "objective=rank:ndcg rounds=40"),
     ("california", "objective=reg:squarederror rounds=100"), ("california", "objective=reg:absoluteerror rounds=30"), ("california", "objective=reg:squarederror tree_method=exact rounds=20"),
     ("california", "objective=reg:squarederror tree_method=approx rounds=20"), ("california", "objective=reg:squarederror booster=dart rate_drop=0.2 rounds=30"), ("california", "objective=reg:squarederror booster=gblinear rounds=30"),
-    ("california", "objective=reg:squarederror monotone_constraints=(1,0,0,0,0,0,0,0) rounds=30"), ("abalone", "objective=count:poisson rounds=30")]
+    ("california", "objective=reg:squarederror monotone_constraints=(1,0,0,0,0,0,0,0) rounds=30"), ("abalone", "objective=count:poisson rounds=30"),
+    ("higgs1m", "gradient_steps=127 " + LOSS + "rounds=10"), ("covertype", "gradient_steps=127 objective=multi:softprob num_class=7 max_depth=6 rounds=5")]
 
 def run(*a, **k): return subprocess.run(a, capture_output=True, text=True, cwd=R, **k)
 def sha(f): return hashlib.sha256(open(f, "rb").read()).hexdigest()[:16]
@@ -38,7 +39,7 @@ def main():
             np.save(t + "/x.npy", np.ascontiguousarray(x[:n], "f4")); np.save(t + "/y.npy", z["y"][:n].astype("f4")); np.save(t + "/z.npy", np.ascontiguousarray(x[n:n + 20000], "f4"))
             types = ["feature_types=" + ",".join("c" if i in cats else "q" for i in range(x.shape[1]))] if cats else []; extra = []
             if name == "mq2008": np.save(t + "/g.npy", np.asarray(z["group"][:int(z["group_train"])], "f4")); extra = [f"group={t}/g.npy"]
-            r = run(B, "train", f"data={t}/x.npy", f"label={t}/y.npy", f"model_out={t}/m.orge", f"nthread={o.threads}", "verbose_eval=0", *types, *extra, *args.split())
+            r = run(B, "train", f"data={t}/x.npy", f"label={t}/y.npy", f"model_out={t}/m.orge", f"nthread={o.threads}", "verbose_eval=0", "gradient_steps=0", *types, *extra, *args.split())
             if r.returncode == 0: r = run(B, "predict", f"model={t}/m.orge", f"data={t}/z.npy", f"out={t}/p.npy", f"nthread={o.threads}")
             key = name + " " + args
             if r.returncode: say(key, False, (r.stderr or r.stdout)[-300:]); continue

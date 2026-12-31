@@ -2,6 +2,7 @@
 
 orge, XGBoost 3.5.0, LightGBM 4.7.0 and CatBoost 1.2.10 on 15 public datasets, with matched settings: the same number of trees, learning rate and tree size.
 Each cell has the training time in seconds and the score on the test set. The fastest time and the best score of a row are **bold**.
+orge was measured with exact gradients (`gradient_steps=0`), before a faster loop for them was added.
 
 | Dataset | orge | orge, `max_categories=255` | orge, symmetric trees | XGBoost | LightGBM | CatBoost |
 |---|---:|---:|---:|---:|---:|---:|

@@ -311,10 +311,11 @@ priv fn Search.sorted(s: Search, order: Vec<u32>, forward: bool, mut n: Counted)
     }
 }
 
-/// Grows one tree. Leaf values are weights times `rate`. `columns` says which features the tree may use.
-pub fn grow(mut g: orge.grow.Grower, b: orge.bins.Bins, file: [u8], meta: orge.data.Meta, gpair: [f32], p: orge.param.Params, rate: f32, mut columns: orge.sample.Columns, mut rng: orge.num.Mt19937) -> orge.grow.Grown needs { std.tasks.Tasks } {
+/// Grows one tree. Leaf values are weights times `rate`. `columns` says which features the tree may use. `small` may have the gradients in
+/// fewer bytes, unless rows are counted in the histograms, see [[orge.grow.by_column]].
+pub fn grow(mut g: orge.grow.Grower, b: orge.bins.Bins, file: [u8], meta: orge.data.Meta, gpair: [f32], p: orge.param.Params, rate: f32, mut columns: orge.sample.Columns, mut rng: orge.num.Mt19937, small: orge.small.Small = orge.small.none()) -> orge.grow.Grown needs { std.tasks.Tasks } {
     let part = if p.grow_policy == .LossGuide { orge.grow.SMALL_PART } else { orge.grow.MIN_PART }
-    let x = orge.grow.Input { b, file, meta, gpair, p, features: columns.of_tree(), part }
+    let x = orge.grow.Input { b, file, meta, gpair, p, features: columns.of_tree(), part, small }
     let grown = if p.min_child_rows == 0 { g.grow<One>(x, 1, mut columns, mut rng) } else if orge.grow.by_column(b) { g.grow<Lazy>(x, 1, mut columns, mut rng) } else { g.grow<Counted>(x, 1, mut columns, mut rng) }
     for n in 0..grown.tree.nodes() { if grown.tree.is_leaf(n) { grown.tree.cond[n] = grown.tree.weight[n] * rate } }
     grown

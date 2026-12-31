@@ -59,7 +59,7 @@ for name, x, meta, p in [
 ]:
     P = {**base, **p}
     yy = (y + (np.nan_to_num(x[:, 2]) > 1)).astype("f4") if P["objective"] == "multi:softprob" else y
-    a = ["train", "rounds=4", "eval_train=1", "digits=17", *[f"{k}={v}" for k, v in P.items()], *files("", x, yy, meta)]
+    a = ["train", "gradient_steps=0", "rounds=4", "eval_train=1", "digits=17", *[f"{k}={v}" for k, v in P.items()], *files("", x, yy, meta)]
     models, prints = [], []
     for extra in ([], ["batch_mb=1"], ["batch_mb=1", f"cache={T}cache"]):
         prints.append(orge(*a, *extra, f"model_out={T}m.json"))
@@ -94,7 +94,7 @@ np.savetxt(T + "a.csv", np.column_stack([y, np.nan_to_num(X)])[:40000], delimite
 for name, f, p in [("LibSVM with queries", "a.libsvm", ["objective=rank:ndcg"]), ("CSV", "a.csv", ["objective=binary:logistic"])]:
     got = []
     for extra in ([], ["batch_mb=1"], ["batch_mb=1", f"cache={T}cache"]):
-        out = orge("train", "rounds=3", "eval_train=1", "digits=17", f"data={T}{f}", f"model_out={T}m.json", *p, *extra)
+        out = orge("train", "gradient_steps=0", "rounds=3", "eval_train=1", "digits=17", f"data={T}{f}", f"model_out={T}m.json", *p, *extra)
         got.append((out, open(T + "m.json").read()))
     report(name, got[0] == got[1] == got[2])
 finish()

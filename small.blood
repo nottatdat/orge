@@ -1,0 +1,221 @@
+/// Gradients rounded to small whole numbers, after LightGBM's quantized training (Shi et al., 2022; see NOTICE). A row's pair takes two
+/// bytes in place of eight, and a bin of a histogram eight in place of sixteen. The second is what makes training faster.
+///
+/// Rounding is random, up or down, so that sums are right on average: 1000 gradients of 0.1 steps add up to about 100 steps, not 0.
+/// The random numbers depend on the row and the tree only, and whole numbers add up to the same sum in any order, so models do not
+/// depend on the number of threads.
+namespace orge.small
+
+/// A tree's gradient pairs. A gradient plus 128 is in the upper byte, a hessian in the lower one.
+///
+/// Their histograms have one 64-bit number per bin, with the sum of the gradients in the upper half and that of the hessians in the
+/// lower one. It is kept as the bits of an `f64`, never as its value, so that histograms of both kinds can use the same buffers.
+pub struct Small {
+    pairs: Vec<u16> = []
+    // The size of a step.
+    priv g: f64 = 0.0
+    priv h: f64 = 0.0
+    /// The sums over all rows.
+    sum: orge.split.Stat = orge.split.Stat { g: 0.0, h: 0.0 }
+}
+
+/// No small gradients: the exact ones are used.
+pub fn none() -> Small { Small {} }
+
+/// The steps of the largest gradient; hessians, which have no sign, get twice as many.
+pub const STEPS: u64 = 127
+// With fewer steps than this, exact gradients are used.
+priv const LEAST: u64 = 15
+/// By default, data with at least this many rows gets small gradients. With fewer, reading the histograms takes longer than making them.
+pub const ROWS: u64 = 100000
+// By default, a tree gets exact gradients if rounding adds more than this share to the sum of their squares. That happens when a few
+// gradients are far larger than the others.
+priv const NOISE: f64 = 0.01
+priv const CHUNK: u64 = 16384
+
+// Of one chunk of rows: the sums of the rounded gradients, their sizes and the hessians, and the squares of the exact values and of the errors.
+@derive(Copy)
+priv struct Seen { g: i64 = 0, size: u64 = 0, h: u64 = 0, gg: f64 = 0.0, eg: f64 = 0.0, hh: f64 = 0.0, eh: f64 = 0.0 }
+
+/// Rounds pairs of gradients and hessians to at most `steps` steps. `salt` should differ from tree to tree. Returns an empty result if
+/// the sums might not fit, or if `careful` and too much would be lost.
+pub fn Small.of(gpair: [f32], steps: u64, careful: bool, salt: u64) -> Small needs { std.tasks.Tasks } {
+    let n = gpair.len() / 2
+    let starts: Vec<u64> = [i * CHUNK for i in 0..(n + CHUNK - 1) / CHUNK]
+    let (g, h) = (0.0f32, 0.0f32)
+    let odd = false
+    for t in std.tasks.par_map_dynamic(starts, 1, { from => largest(gpair[2 * from..2 * end_of(from, n)]) }) {
+        if t.0 > g { g = t.0 }
+        if t.1 > h { h = t.1 }
+        odd = odd || t.2
+    }
+    // Objectives of the user may return anything.
+    if odd || !(g > 0.0f32) || !(h > 0.0f32) || g.is_infinite() || h.is_infinite() { return Small {} }
+    let most = steps
+    while most >= LEAST || most == steps {
+        let (ug, uh) = (most.to_f32() / g, (2 * most).to_f32() / h)
+        if ug.is_infinite() || uh.is_infinite() { return Small {} }
+        let parts = std.tasks.par_map_dynamic(starts, 1, { from =>
+            let out = Vec.filled<u16>(end_of(from, n) - from, 0u16)
+            let seen = round(gpair[2 * from..2 * end_of(from, n)], ug, uh, from, salt, mut out)
+            (out, seen)
+        })
+        let all = Seen {}
+        let pairs: Vec<u16> = Vec.with_capacity(n)
+        for (part, s) in parts {
+            pairs.append_copy(part)
+            all = Seen { g: all.g + s.g, size: all.size + s.size, h: all.h + s.h, gg: all.gg + s.gg, eg: all.eg + s.eg, hh: all.hh + s.hh, eh: all.eh + s.eh }
+        }
+        if all.size < 0x8000_0000 && all.h <= 0xffff_ffff {
+            if careful && (all.eg > NOISE * all.gg || all.eh > NOISE * all.hh) { return Small {} }
+            let (sg, sh) = (1.0 / ug.to_f64(), 1.0 / uh.to_f64())
+            return Small { pairs, g: sg, h: sh, sum: orge.split.Stat { g: all.g.to_f64() * sg, h: all.h.to_f64() * sh } }
+        }
+        most = most / 2
+    }
+    Small {}
+}
+
+priv fn end_of(from: u64, n: u64) -> u64 { if from + CHUNK < n { from + CHUNK } else { n } }
+
+// The largest gradient and hessian, and whether there is a number that cannot be rounded.
+priv fn largest(gpair: [f32]) -> (f32, f32, bool) {
+    let zero = std.simd.f32x8.splat(0.0)
+    // `odd` becomes NaN if any value is NaN or infinite.
+    let (top, low, odd) = (zero, zero, zero)
+    let i: u64 = 0
+    while i < gpair.len() {
+        let v = four(gpair, i)
+        top = std.simd.f32x8.max(top, std.simd.f32x8.abs(v))
+        low = std.simd.f32x8.min(low, v)
+        odd = std.simd.f32x8.add(odd, std.simd.f32x8.mul(v, zero))
+        i += 8
+    }
+    let (t, l, o) = (std.simd.f32x8.to_array(top), std.simd.f32x8.to_array(low), std.simd.f32x8.to_array(odd))
+    let (g, h) = (0.0f32, 0.0f32)
+    let bad = false
+    for k in 0..4 {
+        if t[2 * k] > g { g = t[2 * k] }
+        if t[2 * k + 1] > h { h = t[2 * k + 1] }
+        bad = bad || l[2 * k + 1] < 0.0f32 || o[2 * k] != 0.0f32 || o[2 * k + 1] != 0.0f32
+    }
+    (g, h, bad)
+}
+
+// Four pairs from position `at` on, with zeros after the last one.
+@inline(always)
+priv fn four(gpair: [f32], at: u64) -> simd<f32, 8> {
+    if at + 8 <= gpair.len() { return std.simd.f32x8.load_slice(gpair, at) }
+    let last: [f32; 8] = [0.0; 8]
+    for k in 0..gpair.len() - at { last[k] = gpair[at + k] }
+    std.simd.f32x8.from_array(last)
+}
+
+// Rows that are rounded together.
+priv const BLOCK: u64 = 256
+
+@overflow(wrap)
+priv fn round(gpair: [f32], ug: f32, uh: f32, first: u64, salt: u64, mut out: [u16]) -> Seen {
+    let s = Seen {}
+    let key = (salt * 0x9e37_79b9_7f4a_7c15) >> 32
+    let scale = std.simd.f32x8.from_array([ug, uh, ug, uh, ug, uh, ug, uh])
+    // Gradients are moved above 0, so that cutting off the rest rounds down.
+    let up = std.simd.f32x8.from_array([128.0, 0.0, 128.0, 0.0, 128.0, 0.0, 128.0, 0.0])
+    let most = std.simd.f32x8.splat(255.0)
+    let chance: [f32; 512] = [0.0; 512]
+    let steps: [u32; 512] = [0; 512]
+    let at: u64 = 0
+    while at < out.len() {
+        let n = if out.len() - at < BLOCK { out.len() - at } else { BLOCK }
+        // Two random numbers from 0 to below 1 for every row, in steps of 2^-16.
+        let start = ((first + at + key) & 0xffff_ffff).to_u32()
+        for i in 0..256u32 {
+            let z = (start + i) * 0x9e37_79b1
+            z = (z ^ (z >> 15)) * 0x85eb_ca77
+            z = (z ^ (z >> 13)) * 0xc2b2_ae3d
+            z = z ^ (z >> 16)
+            chance[2 * i.to_u64()] = (z & 0xffff).to_f32() * 0.0000152587890625f32
+            chance[2 * i.to_u64() + 1] = (z >> 16).to_f32() * 0.0000152587890625f32
+        }
+        let (square, error) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(0.0))
+        let i: u64 = 0
+        while i < 2 * n {
+            let v = std.simd.f32x8.mul(four(gpair[2 * at..2 * (at + n)], i), scale)
+            let moved = std.simd.f32x8.add(v, up)
+            // A whole number stays what it is, because less than 1 is added before the rest is cut off.
+            let k = std.simd.f32x8.to_u32(std.simd.f32x8.min(std.simd.f32x8.add(moved, std.simd.f32x8.load_slice(chance, i)), most))
+            std.simd.u32x8.store_slice(k, mut steps, i)
+            let d = std.simd.f32x8.sub(moved, std.simd.u32x8.to_f32(k))
+            square = std.simd.f32x8.fma(v, v, square)
+            error = std.simd.f32x8.fma(d, d, error)
+            i += 8
+        }
+        let (size, g, h) = (0u32, 0u32, 0u32)
+        for i in 0..n {
+            let (p, q) = (steps[2 * i], steps[2 * i + 1])
+            out[at + i] = (((p << 8) | q) & 0xffff).to_u16()
+            g += p
+            h += q
+            size += if p > 128 { p - 128 } else { 128 - p }
+        }
+        s.g += g.to_i64() - 128 * n.to_i64()
+        s.h += h.to_u64()
+        s.size += size.to_u64()
+        let (sq, er) = (std.simd.f32x8.to_array(square), std.simd.f32x8.to_array(error))
+        for k in 0..4 {
+            s.gg += sq[2 * k].to_f64()
+            s.hh += sq[2 * k + 1].to_f64()
+            s.eg += er[2 * k].to_f64()
+            s.eh += er[2 * k + 1].to_f64()
+        }
+        at += n
+    }
+    s
+}
+
+/// What a row adds to a bin.
+@inline(always)
+@overflow(wrap)
+pub fn term(pair: u16) -> u64 { (((pair.to_u64() >> 8) - 128) << 32) + (pair.to_u64() & 255) }
+
+/// A histogram with sums as `f64` values, a gradient and a hessian for every bin.
+@overflow(wrap)
+pub fn Small.open(x: Small, hist: [f64]) -> Vec<f64> {
+    let out = Vec.filled<f64>(2 * hist.len(), 0.0)
+    let scale = std.simd.f64x2.from_array([x.g, x.h])
+    // A whole number below 2^32 in the last bits of 2^52 makes the value 2^52 plus that number. The gradient has a sign, so 2^31 is added before.
+    let less = std.simd.f64x2.from_array([4503601774854144.0, 4503599627370496.0])
+    for i in 0..hist.len() {
+        let v = hist[i].to_bits()
+        let both = std.simd.f64x2.from_array([std.f64.from_bits(((v >> 32) ^ 0x8000_0000) | 0x4330_0000_0000_0000), std.f64.from_bits((v & 0xffff_ffff) | 0x4330_0000_0000_0000)])
+        std.simd.f64x2.store_slice(std.simd.f64x2.mul(std.simd.f64x2.sub(both, less), scale), mut out, 2 * i)
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn add_into(mut a: [f64], b: [f64]) { for i in 0..a.len() { a[i] = std.f64.from_bits(a[i].to_bits() + b[i].to_bits()) } }
+
+@overflow(wrap)
+pub fn subtract(mut a: [f64], b: [f64]) { for i in 0..a.len() { a[i] = std.f64.from_bits(a[i].to_bits() - b[i].to_bits()) } }
+
+/// [[orge.bins.Packed.unpack]] for these histograms.
+@overflow(wrap)
+pub fn unpack(p: orge.bins.Packed, hist: [f64], stride: u64, mut out: [f64]) {
+    let totals: Vec<u64> = []
+    for c in 0..p.width {
+        let all: u64 = 0
+        for i in 0..p.stride { all += hist[c * p.stride + i].to_bits() }
+        totals.push(all)
+    }
+    for k in 0..p.members.len() {
+        let m = p.members[k]
+        let from = m.column.to_u64() * p.stride + m.first.to_u64()
+        let to = k * stride
+        for i in 0..stride { out[to + i] = hist[from + i] }
+        if m.usual == orge.bins.ALONE { continue }
+        let rest = totals[m.column.to_u64()]
+        for i in 0..stride { if i != m.usual.to_u64() { rest -= hist[from + i].to_bits() } }
+        out[to + m.usual.to_u64()] = std.f64.from_bits(rest)
+    }
+}

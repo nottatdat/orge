@@ -46,7 +46,14 @@ Decisions:
 - **Missing values have their own slot** after the last bin, so the kernel has no branch.
 - **A column-major copy** serves partitioning. XGBoost keeps the same two copies.
 - **Sparse data** (density below `sparse_threshold`) uses CSR of global bin numbers.
-- **Histograms are pairs of `f64`**, as in XGBoost, because equal trees matter more than the smaller cache footprint.
+- **Exact histograms are pairs of `f64`**, as in XGBoost, so that trees are equal.
+- **With 100,000 rows or more, gradients are rounded to whole numbers of a byte each** (`small`), and a bin has one 64-bit number with both sums. The gain comes from
+  the histogram, which takes half the space; reading fewer bytes per row brought nothing by itself. For the split search a strip is turned into `f64` pairs, which is why small data does not gain.
+  The numbers are kept as the bits of `f64` values, so both kinds share buffers, and one text of the loops serves both (`grow.Term`).
+  - Rounding is random. To the nearest step, thousands of small gradients of a frequent class would all become 0.
+  - A tree gets exact gradients if rounding would add more than 1 % to the sum of squares, for example when a few targets are far from the others.
+  - The sums of all rows are known before the tree is grown. If they might not fit in 32 bits, there are fewer steps, at least 15.
+- **A feature with 129 to 255 slots gets 256**, because any byte is then a valid bin and the loop needs one check for eight features (`grow.add_eight`).
 - **Row work is cut into chunks that depend on the row count, never on the thread count.** Partial histograms are
   added in chunk order, so a model is bit-identical at any thread count. XGBoost does not promise this.
 - The smaller child is built and the sibling is the parent minus it; the parent's buffer becomes the sibling's.

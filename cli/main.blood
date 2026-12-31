@@ -41,6 +41,8 @@ train and cv
   every training parameter of XGBoost, such as objective, max_depth, eta, nthread
   max_categories=N           every categorical feature keeps its N most frequent categories; rare ones, and any that
                              training did not see, count as missing. 0, the default, keeps all; 255 is a good value
+  gradient_steps=N           round gradients to N steps, at most 127, which makes training faster; 0 keeps them exact, as in
+                             XGBoost. By default 127 for 100,000 rows or more, unless a tree would lose too much by it
   min_child_rows=N           a leaf needs N training rows, like min_data_in_leaf of LightGBM; 0, the default, does not count.
                              For trees grown from histograms with one value per leaf
   grow_policy=symmetric      CatBoost's trees and target statistics, with its parameters, such as depth, l2_leaf_reg,

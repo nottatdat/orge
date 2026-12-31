@@ -2,7 +2,8 @@
 
 Boosted trees, linear models and forests, written in [Blood](https://blood-lang.org/) for one machine and its CPU. There are two parts:
 
-- **Boosting** follows XGBoost 3.5.0 closely: the same parameters, the same trees apart from rare small differences, and the same model files. For categorical data it adds target statistics and
+- **Boosting** follows XGBoost 3.5.0 closely: the same parameters and model files, and with `gradient_steps=0` the same trees apart from rare small differences. By default, data with
+  100,000 rows or more is trained with rounded gradients, as LightGBM can do: that is faster, with equally good but not identical trees. For categorical data it adds target statistics and
   symmetric trees as in CatBoost, and a limit on the number of categories as in LightGBM. There is a library, a command, a C interface, a Python package, and extensions for DuckDB and ClickHouse.
 - **[learn/](learn)** has scikit-learn's linear models, decision trees, forests, bagging, AdaBoost and gradient boosting, with the names, parameters, defaults and fitted attributes of scikit-learn 1.10.0.
   In Python they are `orge.linear_model`, `orge.tree` and `orge.ensemble`; there is also a library, a command and a C interface.
@@ -17,7 +18,7 @@ large batches. We built orge for this: training on a par with the established li
 
 Boosting:
 
-- With the same parameters, orge reached the same scores as XGBoost 3.5.0 on 13 of 15 datasets and slightly different ones on the other two. It reads and writes XGBoost's JSON and UBJSON models.
+- With the same parameters and exact gradients, orge reached the same scores as XGBoost 3.5.0 on 13 of 15 datasets and slightly different ones on the other two. It reads and writes XGBoost's JSON and UBJSON models.
 - Categories can be text. They are split natively as in XGBoost or turned into target statistics as in CatBoost.
 - Results do not depend on the number of threads.
 - Model and data files are checked before use; a damaged file gives an error.
@@ -38,7 +39,7 @@ Both parts run on Linux on x86-64 with AVX2. There is no GPU support, and one ma
 
 This is about boosting; [learn/SPEED.md](learn/SPEED.md) compares the other models with scikit-learn: most take less time, and those that take longer are listed there with the reasons that are known.
 
-Training time in seconds and ROC AUC on the test set, with matched settings on 16 threads. The best values of a row are **bold**.
+Training time in seconds and ROC AUC on the test set, with matched settings on 16 threads. orge was measured with exact gradients, before rounded ones and a faster loop for exact ones were added. The best values of a row are **bold**.
 
 | Dataset | orge | orge, `max_categories=255` | orge, symmetric trees | XGBoost | LightGBM | CatBoost |
 |---|---:|---:|---:|---:|---:|---:|
@@ -222,7 +223,7 @@ learn/sktests/all.sh builtin                # or scipy; see learn/DESIGN.md
 orge stands on the work of others:
 
 - **[XGBoost](https://github.com/dmlc/xgboost)** (Apache 2.0): the training algorithm, the parameters and the model formats. orge is tested against it, tree by tree.
-- **[LightGBM](https://github.com/microsoft/LightGBM)** (MIT): bundling features that are never set in the same row, and the idea of keeping only the most frequent categories.
+- **[LightGBM](https://github.com/microsoft/LightGBM)** (MIT): bundling features that are never set in the same row, and the ideas of keeping only the most frequent categories and of rounding gradients.
 - **[CatBoost](https://github.com/catboost/catboost)** (Apache 2.0): target statistics, ordered boosting and symmetric trees.
 - **[scikit-learn](https://github.com/scikit-learn/scikit-learn)** (BSD 3-Clause): the methods, parameters and attributes of everything in `learn/`, and the test suite that it runs against.
 

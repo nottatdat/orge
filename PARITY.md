@@ -61,6 +61,7 @@ Unless noted, trees and margins equal XGBoost's exactly or within 1e-5 on the te
 | native categorical splits: `max_cat_to_onehot`, `max_cat_threshold` | done | T F P | |
 | category re-coding between datasets | done | T P | text for a feature that is numeric in the model, and numbers typed as such for a text feature, are errors |
 | `max_categories` | done | L P F Z | orge's own option, off by default. XGBoost loads such models, but takes rare and unseen codes for ordinary categories outside every set, not for missing values. Not with quantized batches (`cache=`, `batch_mb=`), target statistics or `gblinear` |
+| `gradient_steps` | done | P | orge's own option: gradients rounded to so many steps, like LightGBM's `use_quantized_grad`. **By default 127 with `tree_method=hist` and 100,000 rows or more, so those trees are not exactly XGBoost's; `gradient_steps=0` gives XGBoost's.** Always exact: `multi_output_tree`, `exact`, symmetric trees, `gblinear`, and `min_child_rows` with sparse data or `cache=` |
 | `min_child_rows` | done | P | orge's own option, off by default: the fewest rows in a leaf, like LightGBM's `min_data_in_leaf`. Rows with weight 0 or left out by sampling do not count. Not with `exact`, `multi_output_tree`, symmetric trees, `gblinear` or `process_type=update` |
 | `device` other than `cpu` | excluded | | |
 

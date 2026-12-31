@@ -42,7 +42,7 @@ priv fn rows(every: u64) -> Vec<orge.grow.Segment> { [orge.grow.Segment { rows: 
 priv fn histogram(mut b: std.perf.Bencher, every: u64) -> u64 needs { std.tasks.Tasks } fails { orge.Error } {
     let (x, g, s) = (binned()?, gradients(), rows(every))
     let t = orge.grow.Build { pair: 0, target: 0, block: 0, lo: 0, hi: 1, out: Vec.filled<f64>(x.hist_len(0), 0.0) }
-    while b.step() { t.run(x, [], orge.grow.Used { all: true, columns: [] }, s, g) }
+    while b.step() { t.run(x, [], orge.grow.Used { all: true, columns: [] }, s, orge.grow.Pairs { exact: g }) }
     t.out[1].to_bits()
 }
 
@@ -58,7 +58,7 @@ priv fn histogram_subtraction(mut b: std.perf.Bencher) -> u64 needs { std.tasks.
 priv fn split_search(mut b: std.perf.Bencher) -> u64 needs { std.tasks.Tasks } fails { orge.Error } {
     let (x, g) = (binned()?, gradients())
     let t = orge.grow.Build { pair: 0, target: 0, block: 0, lo: 0, hi: 1, out: Vec.filled<f64>(x.hist_len(0), 0.0) }
-    t.run(x, [], orge.grow.Used { all: true, columns: [] }, rows(1), g)
+    t.run(x, [], orge.grow.Used { all: true, columns: [] }, rows(1), orge.grow.Pairs { exact: g })
     let sum = orge.split.Stat { g: 0.0, h: 0.0 }
     for i in 0..ROWS { sum = sum.plus(orge.split.Stat { g: g[2 * i].to_f64(), h: g[2 * i + 1].to_f64() }) }
     let reg = orge.split.Reg.of(orge.param.Params {})
