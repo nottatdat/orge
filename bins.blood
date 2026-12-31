@@ -66,8 +66,15 @@ pub fn Grid.of(cuts: [f32]) -> Option<Grid> {
 }
 
 @inline
+@overflow(wrap)
 pub fn Grid.find(g: Grid, cuts: [f32], v: f32) -> u64 {
     let i = g.start[g.cell(v)].to_u64()
+    // Few cells hold more than 8 cuts. How many of them are not above `v` is counted at once, because a loop would end at a different step for every value.
+    if i + 8 <= cuts.len() {
+        let n = std.simd.boolx8.bitmask(std.simd.f32x8.load_slice(cuts, i) <= std.simd.f32x8.splat(v)).popcount().to_u64()
+        if n < 8 { return i + n }
+        i += 8
+    }
     while i < cuts.len() && cuts[i] <= v { i += 1 }
     if i == cuts.len() { i - 1 } else { i }
 }
