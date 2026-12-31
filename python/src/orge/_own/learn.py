@@ -14,7 +14,7 @@ import warnings
 from types import SimpleNamespace
 
 from .. import _table
-from .._np import np, sp
+from .._np import PLAIN, np, sp
 
 # ---- exceptions ----
 
@@ -354,11 +354,13 @@ def _wrong(values, allow_nan):
     """What is wrong with some numbers, or None."""
     if values.dtype.kind != "f":
         return None
-    total = float(values.sum())
-    if math.isfinite(total):  # Quick, and enough for clean data.
+    if PLAIN:
+        nans, infinite = np.not_finite(values)
+    elif math.isfinite(float(values.sum())):  # Quick, and enough for clean data.
         return None
-    nans, both = bool((values != values).any()), values.tolist()
-    if any(v in (math.inf, -math.inf) for v in (both if values.ndim == 1 else values.ravel().tolist())):
+    else:
+        nans, infinite = bool((values != values).any()), bool((abs(values) == math.inf).any())
+    if infinite:
         return f"infinity or a value too large for dtype('{values.dtype}')" if not nans or allow_nan else "NaN"
     return "NaN" if nans and not allow_nan else None
 

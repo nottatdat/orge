@@ -33,6 +33,10 @@ _TEXT = (c_char_p, c_size_t)
 _ERROR = (c_void_p, c_size_t)
 
 for _name, _result, *_arguments in [
+    *((f"floats_from_{k}", None, *_IN, *_IN) for k in ("doubles", "i64", "i32", "u8")),
+    *((f"doubles_from_{k}", None, *_IN, *_IN) for k in ("floats", "i64", "i32", "u8")),
+    ("look_floats", c_int32, *_IN),
+    ("look_doubles", c_int32, *_IN),
     ("data_dense", c_uint64, *_IN, c_uint64, c_uint64, c_float, *_ERROR),
     ("data_csr", c_uint64, *_IN, *_IN, *_IN, c_uint64, c_float, *_ERROR),
     ("data_set_floats", c_int32, c_uint64, *_TEXT, *_IN, c_uint64, *_ERROR),

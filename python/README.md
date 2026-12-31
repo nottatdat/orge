@@ -20,8 +20,8 @@ Models and predictions are the same either way. What changes:
 | numpy | numpy's arrays | the same |
 | scikit-learn | numpy's arrays | also work in scikit-learn's pipelines, searches and metadata routing, with its scorers |
 
-Without numpy, large data loads more slowly: 200,000 rows of 20 numbers in a buffer take 0.15 s instead of 0.01 s, and predictions for one row 11 µs instead of 7. Large data is best given as a buffer, such as
-Python's `array` in a `memoryview` with two dimensions, and not as lists. `patch_sklearn`, `plot_tree` and `export_graphviz` need scikit-learn. Without SciPy, the linear models use our own kernels, see
+Without numpy, large data loads a little more slowly: 200,000 rows of 20 numbers in a buffer take 8 ms instead of 5. Large data is best given as a buffer, such as
+Python's `array` in a `memoryview` with two dimensions: as lists, the same data takes 0.1 s with and without numpy. `patch_sklearn`, `plot_tree` and `export_graphviz` need scikit-learn. Without SciPy, the linear models use our own kernels, see
 [the matrix library](#the-matrix-library).
 
 ## Boosted trees

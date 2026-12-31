@@ -224,6 +224,8 @@ class ndarray:
             return self.copy() if copy else self
         if self.dtype.kind in "US" and d.kind == "f":
             return ndarray(_store(d.code, map(float, self._v)), self.shape, d)
+        if d.kind == "f" and len(self._v) >= _MANY and (d.code, self.dtype.code) in _QUICK:
+            return ndarray(_converted(self._v, d.code), self.shape, d)
         if d.code == "f" and self.dtype.code == "d" or d.kind == "f" and self.dtype.kind in "iu":
             return ndarray(_store(d.code, self._v), self.shape, d)
         if d.kind == "f" and self.dtype is _OBJECT:
@@ -434,6 +436,8 @@ class ndarray:
 
     def clip(self, min=None, max=None):
         low, high = -inf if min is None else min, inf if max is None else max
+        if self.dtype.kind in "iu" and self.size and low <= _min(self._v) and _max(self._v) <= high:
+            return self.copy()
         return ndarray(self.dtype._cast(v if v != v else low if v < low else high if v > high else v for v in self._v), self.shape, self.dtype)
 
 
@@ -448,6 +452,30 @@ class _LockedFlags(_Flags):
 
 
 # ---- helpers ----
+
+# Blood converts many numbers at once; for a few, the way to it takes longer than the work. By the letters of the new type and the old one.
+_MANY = 64
+_QUICK = {("f", "d"): "floats_from_doubles", ("f", "q"): "floats_from_i64", ("f", "i"): "floats_from_i32", ("f", "B"): "floats_from_u8",
+          ("d", "f"): "doubles_from_floats", ("d", "q"): "doubles_from_i64", ("d", "i"): "doubles_from_i32", ("d", "B"): "doubles_from_u8"}
+
+
+def _converted(values, code):
+    """A store of numbers as one of 32-bit or 64-bit floats."""
+    from .._lib import lib
+
+    out = _store(code, bytes(8 if code == "d" else 4)) * len(values)
+    getattr(lib, "orge_" + _QUICK[code, values.typecode])(*values.buffer_info(), *out.buffer_info())
+    return out
+
+
+def not_finite(x):
+    """Whether NaN and whether infinity is among floats."""
+    if len(x._v) < _MANY:
+        return _any(v != v for v in x._v), _any(v in (inf, -inf) for v in x._v)
+    from .._lib import lib
+
+    found = (lib.orge_look_floats if x.dtype.code == "f" else lib.orge_look_doubles)(*x._v.buffer_info())
+    return _bool(found & 1), _bool(found & 2)
 
 
 def _dtype(t):
@@ -470,10 +498,14 @@ def _total(x):
     return _sum(x)
 
 
+def _has_nan(x):
+    return _any(map(operator.ne, x, x))
+
+
 def _extreme(x, f):
     if not len(x):
         raise ValueError("the smallest or largest of no elements does not exist")
-    return nan if _any(v != v for v in x) else f(x)
+    return nan if _has_nan(x) else f(x)
 
 
 def _order(v):
@@ -481,7 +513,7 @@ def _order(v):
 
 
 def _sorted(x):
-    return sorted(x, key=_order) if _any(v != v for v in x) else sorted(x)
+    return sorted(x, key=_order) if _has_nan(x) else sorted(x)
 
 
 def _steps(shape):
@@ -491,6 +523,8 @@ def _steps(shape):
 
 def _offsets(chosen, steps):
     """The places in memory of all combinations of the chosen positions."""
+    if len(chosen) == 1 and steps[0] == 1:
+        return chosen[0]
     out = [0]
     for positions, step in zip(chosen, steps):
         out = [o + p * step for o in out for p in positions]
@@ -533,7 +567,7 @@ def _locate(shape, key):
                 p = [i for i, v in enumerate(k._v) if v]
                 sizes.append((len(p),))
             elif k.dtype.kind in "iu" or not k.size:
-                p = [_place(int(i), n) for i in k._v]
+                p = k._v if k.size and k.dtype.kind in "iu" and _min(k._v) >= 0 and _max(k._v) < n else [_place(int(i), n) for i in k._v]
                 sizes.append(k.shape)
             else:
                 raise IndexError("an array of indices must hold integers or booleans")
@@ -572,8 +606,8 @@ def asarray(x, dtype=None):
     own = _from_buffer(x)
     if own is None:
         x = _listed(x)
-        values, shape = _flatten(x)
-        own = _typed(values, shape, d)
+        values, shape, kinds = _flatten(x)
+        own = _typed(values, shape, d, kinds)
     return own if d is None or d is own.dtype else own.astype(d)
 
 
@@ -589,7 +623,7 @@ def _from_buffer(x):
         raise TypeError(f"cannot read a buffer of format {m.format!r}")
     d, shape = dtype(_LETTERS[letter]), tuple(m.shape)
     out = _store(d.code)
-    out.frombytes(m.tobytes())
+    out.frombytes(m.cast("B") if m.c_contiguous and m.nbytes else m.tobytes())
     return ndarray(out, shape, d)
 
 
@@ -606,31 +640,33 @@ def _listed(x):
 def _flatten(x):
     shape = ()
     if not isinstance(x, (list, tuple)):
-        return [x], shape
+        return [x], shape, {type(x)}
     flat = x
     while True:
         shape += (len(flat) // (math.prod(shape) or 1) if shape else len(flat),)
+        kinds = set(map(type, flat))
         if not len(flat) or not isinstance(flat[0], (list, tuple, ndarray)):
             break
-        sizes = {len(v) if isinstance(v, (list, tuple)) else v.shape if isinstance(v, ndarray) else -1 for v in flat}
+        sizes = set(map(len, flat)) if kinds <= {list, tuple} else {len(v) if isinstance(v, (list, tuple)) else v.shape if isinstance(v, ndarray) else -1 for v in flat}
         if len(sizes) != 1:
             raise ValueError("setting an array element with a sequence: the rows have different lengths")
         if isinstance(flat[0], ndarray):
             d = result_type(*(v.dtype for v in flat))
-            return ndarray(d._cast(itertools.chain.from_iterable(v._flat() for v in flat)), None, d), shape + flat[0].shape
+            return ndarray(d._cast(itertools.chain.from_iterable(v._flat() for v in flat)), None, d), shape + flat[0].shape, None
         if not len(flat[0]):
-            return [], (*shape, 0)
+            return [], (*shape, 0), set()
         flat = list(itertools.chain.from_iterable(flat))
-    if _any(isinstance(v, (list, tuple, ndarray)) for v in flat[1:]) and len(shape) >= 1:
+    if _any(issubclass(k, (list, tuple, ndarray)) for k in kinds):
         raise ValueError("setting an array element with a sequence: the rows have different lengths")
-    return flat, shape
+    return flat, shape, kinds
 
 
-def _typed(values, shape, d):
+def _typed(values, shape, d, kinds=None):
+    """Values as an array of type `d`, or of the type that fits `kinds`, the types that are among them."""
     if isinstance(values, ndarray):
         return ndarray(values._v, shape, values.dtype)
+    kinds = set(map(type, values)) if kinds is None else kinds
     if d is None:
-        kinds = set(map(type, values))
         if not values or kinds <= {float, int} and float in kinds:
             d = _F64
         elif kinds == {_bool}:
@@ -645,7 +681,7 @@ def _typed(values, shape, d):
             d = _TEXT
         else:
             d = _OBJECT
-    elif d.kind == "f" and None in values:
+    elif d.kind == "f" and type(None) in kinds:
         values = [nan if v is None else v for v in values]
     if d.kind == "f" and _any(isinstance(v, str) for v in values[:1]):
         values = [float(v) for v in values]
@@ -821,7 +857,7 @@ def diff(x):
 def unique(x, return_inverse=False):
     x = asarray(x)
     values = x._flat()
-    if x.dtype.kind == "f" and _any(v != v for v in values):
+    if x.dtype.kind == "f" and _has_nan(values):
         found = [*sorted({v for v in values if v == v}), nan]
     else:
         found = sorted(set(values))
@@ -829,6 +865,8 @@ def unique(x, return_inverse=False):
     if not return_inverse:
         return out
     codes = {v: i for i, v in enumerate(found)}
+    if x.dtype.kind != "f" or found and found[-1] == found[-1]:  # no NaN
+        return out, ndarray(_store("q", map(codes.__getitem__, values)), x.shape, _I64)
     return out, ndarray(_store("q", (codes[v] if v == v else len(found) - 1 for v in values)), x.shape, _I64)
 
 
@@ -836,7 +874,7 @@ def searchsorted(sorted_values, x):
     import bisect
 
     known, x = sorted_values._flat(), asarray(x)
-    return ndarray(_store("q", (bisect.bisect_left(known, v) for v in x._flat())), x.shape, _I64)
+    return ndarray(_store("q", map(bisect.bisect_left, itertools.repeat(known), x._flat())), x.shape, _I64)
 
 
 def unravel_index(i, shape):
@@ -861,6 +899,8 @@ def nan_to_num(x):
 def floor(x):
     x = asarray(x)
     d = x._float()
+    if x.dtype.kind == "f" and _all(map(float.is_integer, x._v)):
+        return x.copy()
     return ndarray(d._cast(v if v != v or v in (inf, -inf) else math.floor(v) for v in x._v), x.shape, d)
 
 
