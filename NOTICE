@@ -1,6 +1,6 @@
 orge is under the Apache License 2.0, see LICENSE. It is an independent project, not affiliated with those named here.
 
-The algorithms, parameter names and model formats follow these projects, both under the Apache License 2.0:
+The boosted trees, their parameter names and model formats follow these projects, both under the Apache License 2.0:
 
   XGBoost   https://github.com/dmlc/xgboost     Copyright XGBoost Contributors
   CatBoost  https://github.com/catboost/catboost  Copyright YANDEX LLC and CatBoost Contributors
@@ -14,9 +14,66 @@ agree exactly, say so in a comment that starts with "Ported from".
 Modules that follow CatBoost's CPU trainer closely: `borders` (choice of borders), `ctr` (target statistics), `leaves` (leaf values)
 and `symmetric` (search for symmetric trees, folds for ordered statistics and ordered boosting, sampling, default learning rate).
 
+`learn/`, `capi/learn` and the Python modules `orge.linear_model`, `orge.tree` and `orge.ensemble`: the estimators, their parameters, defaults, fitted attributes, scorer names and most messages are those of scikit-learn 1.10.0, https://github.com/scikit-learn/scikit-learn
+(BSD-3-Clause, licence text below). These parts follow its code closely, step by step:
+
+  learn/src/sag.blood       the updates and the postponed steps for sparse data   `linear_model/_sag_fast`
+  learn/src/cd.blood        stopping by the duality gap, safe screening           `linear_model/_cd_fast`
+  learn/src/sgd.blood       losses, step sizes, penalties, stopping               `linear_model/_sgd_fast`
+  learn/src/bayes.blood     updates and scores                                    `linear_model/_bayes.py`
+  learn/src/robust.blood    order of the checks in RANSAC; Theil-Sen's spatial    `linear_model/_ransac.py`, `linear_model/_theil_sen.py`
+                            median and choice of subsets
+  learn/src/least.blood     the errors of ridge with one row left out             notes in `linear_model/_ridge.py` (`_RidgeGCV`)
+  learn/src/grow.blood      order of the search, choice of features and random    `tree/_splitter.pyx`, `tree/_tree.pyx`
+                            thresholds, stopping rules
+  learn/src/tree.blood      cost-complexity pruning                               `tree/_tree.pyx`
+  learn/src/export.blood    layout of the text                                    `tree/_export.py`
+  learn/src/boost.blood     losses, start values, leaf values, choice of          `ensemble/_gb.py`, `ensemble/_hist_gradient_boosting`
+                            thresholds, stopping rules
+  learn/src/ensemble.blood  weights of rows and trees                             `ensemble/_weight_boosting.py`, `ensemble/_bagging.py`
+  learn/src/folds.blood     assignment of rows to folds                           `model_selection/_split.py`
+
+Tests in `learn/tests` whose names end with (sk) carry over ideas of scikit-learn's test suite. `learn/sktests` runs that suite, which is not part of this project, from an installed
+scikit-learn; the Python modules use its checks of input.
+
+Published methods: the cumulative L1 penalty of Tsuruoka, Tsujii and Ananiadou (2009); sampling without replacement by weight of Efraimidis and Spirakis (2006); BayesianRidge and ARD
+after MacKay (1992) and Tipping (2001); LARS after Efron, Hastie, Johnstone and Tibshirani (2004). The mixing function "lowbias32" is by Chris Wellons (public domain).
+
 tests/fixtures/quality has small parts of three datasets of the UCI Machine Learning Repository, converted to numbers, under CC BY 4.0
 (https://creativecommons.org/licenses/by/4.0/):
 
   Abalone             Nash, W., Sellers, T., Talbot, S., Cawthorn, A., Ford, W. (1994)   https://doi.org/10.24432/C55C7W
   Adult               Becker, B., Kohavi, R. (1996)                                      https://doi.org/10.24432/C5XW20
   Letter Recognition  Slate, D. (1991)                                                   https://doi.org/10.24432/C5ZP40
+
+scikit-learn's licence:
+
+BSD 3-Clause License
+
+Copyright (c) 2007-2026 The scikit-learn developers.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+* Neither the name of the copyright holder nor the names of its
+  contributors may be used to endorse or promote products derived from
+  this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

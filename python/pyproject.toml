@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "orge"
 version = "0.1.0"
-description = "Gradient-boosted decision trees: XGBoost's training and CatBoost's categorical features, fast on a CPU"
+description = "Boosted trees with XGBoost's training and CatBoost's categorical features, and scikit-learn's linear models, trees and forests, for the CPU"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.23"]
@@ -19,12 +19,13 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-scikit-learn = ["scikit-learn>=1.6"]
+scikit-learn = ["scikit-learn>=1.6,<1.11", "scipy>=1.8", "threadpoolctl>=3.1"]
 
-[tool.setuptools]
-package-dir = { "" = "src" }
-packages = ["orge"]
-package-data = { orge = ["liborge.so", "py.typed"] }
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+orge = ["liborge.so", "py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

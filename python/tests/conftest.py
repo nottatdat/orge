@@ -1,14 +1,19 @@
 """Shared data. The tests run against the installed package; the comparisons with the reference build need ORGE_REFERENCE, the
-directory with its `orge` and `liborge.so` (by default the project's), and are skipped without it."""
+directory with its `orge` and `liborge.so` (by default the project's), and are skipped without it. learn/ tests `orge.linear_model`, `orge.tree`
+and `orge.ensemble`, and is left out without scikit-learn."""
 
+import importlib.util
 import os
 import pathlib
 import subprocess
+import sys
+import warnings
 
 import numpy as np
 import pytest
 
 REFERENCE = pathlib.Path(os.environ.get("ORGE_REFERENCE", pathlib.Path(__file__).parents[2] / ".versions/reference"))
+collect_ignore = [] if importlib.util.find_spec("sklearn") else ["learn"]
 CITIES = np.array(["Huế", "oslo", "lima", "", "rome", "a,b"], object)
 
 
@@ -58,3 +63,16 @@ def reference(tmp_path):
 
     run.dir = tmp_path
     return run
+
+
+@pytest.fixture(autouse=True)
+def as_before(request):
+    """Tests in learn/ leave no patch and no matrix library behind, and do not show the warnings about old names."""
+    if request.path.parent.name != "learn":
+        yield
+        return
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+        yield
+    sys.modules["orge"].unpatch_sklearn()
+    sys.modules["orge._backend"]._everywhere = None

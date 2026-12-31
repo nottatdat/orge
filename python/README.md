@@ -1,12 +1,16 @@
 # orge for Python
 
-Gradient-boosted decision trees: XGBoost's training and CatBoost's categorical features in one library, for the CPU.
+Two parts in one library, for the CPU:
+
+- **`import orge`**: gradient-boosted decision trees with XGBoost's training and CatBoost's categorical features. It needs only numpy; pandas, scipy, polars, pyarrow and scikit-learn are optional.
+- **`orge.linear_model`, `orge.tree`, `orge.ensemble`**: scikit-learn's linear models, decision trees, forests and boosting under the same names. They need scikit-learn 1.6 to 1.10, see [below](#scikit-learns-models).
 
 ```sh
-pip install orge-0.1.0-py3-none-manylinux_2_34_x86_64.whl      # needs only numpy; scikit-learn, pandas, scipy, polars and pyarrow are optional
+pip install orge-0.1.0-py3-none-manylinux_2_34_x86_64.whl                      # boosting
+pip install "orge-0.1.0-py3-none-manylinux_2_34_x86_64.whl[scikit-learn]"      # everything
 ```
 
-## Start
+## Boosted trees
 
 ```python
 import numpy as np
@@ -39,6 +43,9 @@ print(clf.score(X_test, y_test), clf.best_iteration_, clf.predict_proba(X_test[:
 ```
 
 `OrgeRegressor` and `OrgeRanker` work alike, also in `Pipeline`, `GridSearchCV` and `clone`.
+
+Take these for XGBoost's parameters, text categories, ranking, early stopping on data of your own, or models that XGBoost can read. Take `orge.ensemble.HistGradientBoostingClassifier` and `HistGradientBoostingRegressor`
+where a program already uses scikit-learn's classes, or should be able to go back to them: they have scikit-learn's parameters, defaults and attributes.
 
 ## Categories
 
@@ -130,7 +137,128 @@ Good to know:
   in the project). Models can be exchanged in its JSON and UBJSON formats. LightGBM's and CatBoost's model files are not read.
 - Results do not depend on the number of threads. Predictions are 32-bit floats.
 
-## Speed
+## scikit-learn's models
+
+These follow scikit-learn, from which the names, parameters and much of the methods come. orge is an independent project, not affiliated with it.
+
+```python
+from orge.linear_model import Ridge              # was: from sklearn.linear_model import Ridge
+from orge.ensemble import RandomForestClassifier # was: from sklearn.ensemble import ...
+```
+
+Nothing else in your program changes: 50 estimators, 7 path functions and the tree exports of `sklearn.linear_model`, `sklearn.tree` and `sklearn.ensemble` have the parameters, defaults, attributes, shapes,
+number types and errors of scikit-learn 1.10, and take the older names of 1.6 to 1.9. They work inside its pipelines, searches, ensembles, metadata routing and inspection tools, with pandas and SciPy's sparse matrices, and with pickle and joblib.
+For everything else, such as scalers, metrics and `train_test_split`, go on using scikit-learn. It is needed anyway.
+
+### Three ways to switch
+1. **Change the import**, as above. `from orge.ensemble import IsolationForest` tells you that this one stays in scikit-learn.
+2. **Run a program unchanged:** `python -m orge script.py`, or `python -m orge -m package.module`.
+3. **Replace the classes in a running program:**
+
+```python
+import orge
+orge.patch_sklearn()             # or patch_sklearn(["Ridge", "Lasso"])
+...
+orge.unpatch_sklearn()
+
+with orge.patched():
+    ...
+```
+
+   This changes the three public modules of scikit-learn and every module that had already imported a class from them. Objects that exist stay what they are.
+   scikit-learn's own parts keep their classes: the default models inside `StackingClassifier`, for instance. Processes that joblib starts do not inherit the patch, but estimators sent to them stay ours.
+
+Importing alone never changes scikit-learn.
+
+### The matrix library
+Linear models multiply and factorize matrices with the BLAS and LAPACK that SciPy uses, as numpy programs do: OpenBLAS with pip, OpenBLAS or Intel's MKL with conda.
+
+```python
+orge.show_backend()                      # library, version, threads, file
+orge.set_config(backend="builtin")       # or the environment variable ORGE_BACKEND, or `with orge.config_context(backend=...)`
+```
+
+- `"auto"`, the default, takes SciPy's library. If its functions are not what we expect, it takes `"builtin"`, and `show_backend()` gives the reason. The last digits can depend on the library and on the number of threads.
+- `"builtin"` is our own code: the same result with any number of threads.
+- Small products, and shapes for which our own code was clearly faster, always use our own code.
+- `"mkl"` loads Intel's library although SciPy uses another one: `pip install mkl` is enough. `pip install mkl` alone changes nothing in SciPy.
+
+A process that forks while another of its threads computes with OpenBLAS can hang, with numpy too; not with `"builtin"`. Processes of joblib read the environment variable, not `set_config`.
+Trees, forests and boosting do not multiply matrices, so this does not concern them.
+
+Which one is fastest depends on the shape: in our measurements (`bench/backends.py` in the project, 3 threads, AMD processor) OpenBLAS won with many columns, and `"builtin"` with few columns and many rows.
+
+### Threads
+`n_jobs=None` means all processors, or `OMP_NUM_THREADS`, as in scikit-learn's histogram boosting; inside a joblib job it means that job's share. Random forests therefore use threads without being asked.
+Other Python threads run during a fit. Calls on the same model wait for each other.
+
+### From older versions of scikit-learn
+The interface is always that of 1.10, whatever version is installed. Names that 1.10 removed and that 1.6 to 1.9 took still work. They give the same model as the new spelling and one `FutureWarning` that names it
+(not if your scikit-learn is so old that the name is still the normal one). `get_params`, `clone` and `GridSearchCV` keep the names that you wrote. If the old and the new parameter contradict each other, `fit` raises an error.
+
+| before | the same with 1.10 |
+|---|---|
+| `LogisticRegression(penalty="l2")`, `"l1"` | nothing, `l1_ratio=1` |
+| `LogisticRegression(penalty="elasticnet", l1_ratio=0.5)` | `l1_ratio=0.5` |
+| `LogisticRegression(penalty=None)` | `alpha=0` |
+| `LogisticRegression(l1_ratio=None)`, `(n_jobs=2)` | leave it out |
+| `LogisticRegressionCV(penalty="l1")`, `(l1_ratios=None)` | `l1_ratios=[1]`, leave it out |
+| `LogisticRegression*(multi_class="auto")`, `"multinomial"` for three classes or more, `"ovr"` for two | leave it out |
+| `LogisticRegression(C=10)`, `LogisticRegressionCV(Cs=[1, 10])` | `alpha=0.1`, `alphas=[1, 0.1]` (1.10 takes the old names too) |
+| `LassoCV`, `ElasticNetCV`, `MultiTaskLassoCV`, `MultiTaskElasticNetCV`: `(n_alphas=50)`, `(alphas=None)` | `alphas=50`, `alphas=100` |
+| `RidgeCV`, `RidgeClassifierCV`: `(store_cv_values=True)`, then `cv_values_` | `store_cv_results=True`, `cv_results_` |
+| `TheilSenRegressor(copy_X=...)`, `AdaBoostClassifier(algorithm="SAMME")` | leave it out |
+| `SGDClassifier(eta0=0.0)` with the "optimal" learning rate, `SGD*(average=0)`, `SGD*(power_t=-0.5)` | leave it out, `average=False`, no negative exponent |
+
+These are errors that say what to use, because no parameter gives that model any more:
+
+| before | instead |
+|---|---|
+| `LogisticRegression*(multi_class="ovr")` for three classes or more | `OneVsRestClassifier(LogisticRegression())` |
+| `LogisticRegression*(multi_class="multinomial")` for two classes | leave it out; with an L2 penalty, half the `alpha` gives the same probabilities |
+| `AdaBoostClassifier(algorithm="SAMME.R")` | leave it out; the rounds are then those of "SAMME" |
+| `PassiveAggressiveClassifier(C=1)` | `SGDClassifier(loss="hinge", penalty=None, learning_rate="pa1", eta0=1)` |
+
+Two things to know: `LogisticRegression("l1")` without the name of the parameter is an error, and `penalty="l1"` together with an `l1_ratio` other than 1 is one too, where older versions ignored `l1_ratio`.
+
+### Differences from scikit-learn
+Where something is not possible, `fit` raises an error with the parameter and its value. Nothing falls back to scikit-learn silently.
+
+**Errors instead of a result**
+- Python functions inside a fit: a scorer that is not one of scikit-learn's named ones, `RANSACRegressor(is_data_valid=, is_model_valid=, loss=<function>)`, `GradientBoosting*.fit(monitor=)`.
+- `RANSACRegressor`, `Bagging*`, `AdaBoost*` and `init` of `GradientBoosting*` take only estimators of this package: RANSAC the linear ones, Bagging and AdaBoost the trees. No pipelines, no subclasses of yours.
+
+**Other results**
+- Random numbers come from another generator. The same `random_state` gives the same model every time, but not scikit-learn's: forests, bagging, subsampling, SGD, RANSAC and Theil-Sen agree in quality, not number by number.
+- Iterative solvers stop within the same tolerance, not at the same digits. `n_iter_` can differ, and is 0 if a start from the last fit was already good enough.
+- `max_features` in histogram boosting, and in gradient boosting, does not replace drawn features that are constant in a node.
+- `max_leaf_nodes` together with `min_samples_split` or `min_impurity_decrease` in `GradientBoosting*` cuts nodes afterwards.
+- A named scorer for early stopping in histogram boosting sees all training rows, not 10 000 of them.
+
+**No effect**
+- `verbose` prints nothing, and `solver_options` of `QuantileRegressor` is ignored; both warn. `copy_X=False` never overwrites X.
+
+**Attributes**
+- `estimators_` holds our trees and is read-only: `forest.estimators_ = ...` is an error, and changing the list does not change the forest. Arrays of `tree_` are read-only too.
+- `init_` of gradient boosting and `eps_` of the multi-task models do not exist, nor do names that start with an underscore.
+- `coef_` and `intercept_` can be changed after a fit, but not set on a model that was never fitted.
+- Callbacks (`set_callbacks`) and array API input such as CuPy are not supported.
+- `isinstance(model, sklearn.linear_model.Ridge)` is false. `is_classifier`, `is_regressor` and tags work.
+- `partial_dependence` uses its general method, which is slower than the special one for trees, and gives the average with `response_method` instead of the raw one.
+
+### Small calls
+Microseconds for one call, median, one thread, one set of runs (`bench/overhead.py`):
+
+| | predict 1 row, here / scikit-learn | predict 100 rows | fit 100 rows |
+|---|---|---|---|
+| Ridge | 67 / 46 | 69 / 47 | 251 / 351 |
+| LogisticRegression | 72 / 77 | 73 / 80 | 436 / 1199 |
+| DecisionTreeClassifier | 61 / 57 | 65 / 60 | 503 / 552 |
+| RandomForestRegressor, 100 trees | 67 / 3654 | 246 / 4002 | 8637 / 57212 |
+| GradientBoostingRegressor | 63 / 124 | 142 / 180 | 3428 / 32958 |
+| HistGradientBoostingClassifier | 64 / 531 | 249 / 847 | 2667 / 15121 |
+
+## Speed of boosting
 
 - C-contiguous float32 arrays are used without a copy. `Dataset` makes one copy.
 - The booster keeps a packed form of its trees, so calls are cheap from the second one on. All threads share it.
@@ -141,6 +269,7 @@ Good to know:
 ## Requirements
 
 - Linux with glibc 2.34 or newer (RHEL 9, Ubuntu 22.04, Debian 12), Python 3.10 or newer.
+- For scikit-learn's models: scikit-learn 1.6 to 1.10. Tested with 1.10.0 (Python 3.12, 3.13, 3.14), 1.9.1 (3.13), 1.8.0 (3.12), 1.7.2 (3.11) and 1.6.1 (3.10); with OpenBLAS from pip and conda-forge, and MKL from conda-forge and pip.
 - An x86-64-v3 processor (AVX2, BMI2, FMA: Intel since Haswell, AMD since Excavator and Zen). On an older one, `import orge` raises an ImportError that says so.
 
 Other platforms need a build of `liborge.so` and their own wheel tag in `setup.py`: Linux on ARM a build with Blood for that target; Alpine a build against
@@ -148,8 +277,8 @@ musl; macOS and Windows also the library's name (`.dylib`, `.dll`) in `_lib.py` 
 
 ## Not there
 
-`trees_to_dataframe`, plots, `coef_` and `intercept_` of linear models, scoring a finished model with orge's metrics (`Booster.eval`), training on data that does not fit in
-memory (the command line program can), random-forest estimators, Dask and Spark, GPUs.
+Of XGBoost's Python package: `trees_to_dataframe`, plots, `coef_` and `intercept_` of linear models, scoring a finished model with orge's metrics (`Booster.eval`), training on data that does not fit in
+memory (the command line program can), Dask and Spark, GPUs. Of scikit-learn: see "Differences" above.
 
 ## Development
 
@@ -158,3 +287,6 @@ sh native/build.sh                    # makes src/orge/liborge.so; needs Blood a
 python -m pytest                      # with the package installed, or PYTHONPATH=src
 python -m build --wheel
 ```
+
+`tests/learn/` checks scikit-learn's models: signatures and attributes against the installed scikit-learn, its `check_estimator` for every class, copies, processes, threads, patches and matrix libraries.
+scikit-learn's own test files run against them with `learn/sktests/all.sh` in the project; `learn/sktests/expected.txt` names every failure and its reason.

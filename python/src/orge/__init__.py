@@ -5,10 +5,17 @@
     model.predict(X_new)
 
 `orge.OrgeClassifier`, `OrgeRegressor` and `OrgeRanker` are the same for scikit-learn, which they need.
+
+`orge.linear_model`, `orge.tree` and `orge.ensemble` have scikit-learn's linear models, trees, forests and boosting under scikit-learn's names, computed in Blood:
+
+    from sklearn.linear_model import Ridge   ->   from orge.linear_model import Ridge
+
+They need the extra `orge[scikit-learn]`. Nothing is replaced in scikit-learn unless you call `patch_sklearn()` or run `python -m orge script.py`.
 """
 
 from __future__ import annotations
 
+import importlib
 from typing import TYPE_CHECKING, Any
 
 from . import callback
@@ -18,16 +25,33 @@ from ._lib import OrgeError
 from ._training import cv, train
 
 if TYPE_CHECKING:
+    from . import ensemble, linear_model, tree
+    from ._backend import backend_info, config_context, get_config, set_config, show_backend
+    from ._patch import patch_sklearn, patched, unpatch_sklearn
     from .sklearn import OrgeClassifier, OrgeRanker, OrgeRegressor
 
 __version__ = "0.1.0"
-__all__ = ["Booster", "Dataset", "OrgeClassifier", "OrgeError", "OrgeRanker", "OrgeRegressor", "callback", "cv", "train"]
+__all__ = [
+    "Booster", "Dataset", "OrgeClassifier", "OrgeError", "OrgeRanker", "OrgeRegressor", "backend_info", "callback", "config_context", "cv", "ensemble", "get_config", "linear_model",
+    "patch_sklearn", "patched", "set_config", "show_backend", "train", "tree", "unpatch_sklearn",
+]
+
+# These need scikit-learn, which takes a second to import, so they wait until they are asked for.
+_MODULES = ("ensemble", "linear_model", "tree")
+_LATER = {
+    **dict.fromkeys(("OrgeClassifier", "OrgeRanker", "OrgeRegressor"), "sklearn"),
+    **dict.fromkeys(("backend_info", "config_context", "get_config", "set_config", "show_backend"), "_backend"),
+    **dict.fromkeys(("patch_sklearn", "patched", "unpatch_sklearn"), "_patch"),
+}
 
 
 def __getattr__(name: str) -> Any:
-    # scikit-learn takes a second to import, so it waits until it is needed.
-    if name in ("OrgeClassifier", "OrgeRegressor", "OrgeRanker"):
-        from . import sklearn
-
-        return getattr(sklearn, name)
+    if name in _MODULES:
+        return importlib.import_module(f"orge.{name}")
+    if name in _LATER:
+        return getattr(importlib.import_module(f"orge.{_LATER[name]}"), name)
     raise AttributeError(f"module 'orge' has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *_MODULES, *_LATER})

@@ -1,0 +1,134 @@
+# Every test of scikit-learn 1.10.0 that does not pass with our estimators, with one reason.
+#
+# TEST | number of failing cases | reason | words
+#
+# Reasons: private internals; out of scope; equality (bit-for-bit or random stream, with a word on why a looser comparison holds); their bug;
+# not implemented; our bug. The last two are open work.
+
+linear_model/tests/test_base.py::test_inplace_data_preprocessing | 2 | out of scope | asserts that `copy_X=False` overwrites X; our data are never changed
+linear_model/tests/test_ridge.py::test_ridge_classifier_with_scoring | 6 | not implemented | a Python function as scorer
+linear_model/tests/test_ridge.py::test_ridge_regression_custom_scoring | 6 | not implemented | a Python function as scorer
+linear_model/tests/test_ridge.py::test_dense_sparse | 2 | not implemented | a Python function as scorer (`_test_ridge_loo` only)
+linear_model/tests/test_ridge.py::test_ridgecv_store_cv_results | 1 | not implemented | a Python function as scorer
+linear_model/tests/test_ridge.py::test_ridge_classifier_cv_store_cv_results | 1 | not implemented | a Python function as scorer
+linear_model/tests/test_ridge.py::test_ridge_cv_custom_multioutput_scorer | 2 | not implemented | a Python function as scorer
+linear_model/tests/test_ridge.py::test_lbfgs_solver_error | 1 | equality | expects L-BFGS-B to stop after one iteration; our active set method ends at the exact optimum, which test_ridge_ground_truth_positive_test checks
+
+linear_model/tests/test_logistic.py::test_liblinear_dual_random_state | 1 | equality | expects an inexact dual solution that depends on the seed; we solve the same problem exactly
+linear_model/tests/test_logistic.py::test_logreg_l1 | 2 | equality | two identical columns: only the sum of their coefficients is determined, and it agrees; liblinear is compared coefficient by coefficient
+linear_model/tests/test_logistic.py::test_large_sparse_matrix | 8 | equality | expects a refusal of 64-bit indices; we accept them
+linear_model/tests/test_logistic.py::test_liblinear_with_large_values | 1 | equality | expects a refusal of values above 1e30, which freeze liblinear but not our solver
+linear_model/tests/test_logistic.py::test_logistic_cv_mock_scorer | 1 | not implemented | a Python function as scorer
+linear_model/tests/test_logistic.py::test_logistic_cv_multinomial_score | 5 | private internals | sets coefficients on an estimator that was never fitted; own test: test_looser.py test_scores_of_a_fold
+linear_model/tests/test_logistic.py::test_logreg_predict_proba_multinomial | 1 | private internals | calls `_predict_proba_lr`; own test: test_looser.py test_probabilities_of_all_classes_together
+linear_model/tests/test_logistic.py::test_get_default_scorer | 1 | private internals | calls `_get_scorer`; own test: test_looser.py test_scores_of_a_fold
+linear_model/tests/test_logistic.py::test_lr_cv_scores_differ_when_sample_weight_is_requested | 1 | out of scope | Python metadata routing
+linear_model/tests/test_logistic.py::test_passing_params_without_enabling_metadata_routing | 1 | out of scope | Python metadata routing
+linear_model/tests/test_logistic.py::test_logistic_regression_passing_params_without_enabling_metadata_routing | 1 | out of scope | Python metadata routing
+linear_model/tests/test_logistic.py::test_logistic_regression_callback_support | 3 | out of scope | Python callbacks
+linear_model/tests/test_logistic.py::test_logistic_regression_callback_fitted_estimator | 4 | out of scope | Python callbacks
+linear_model/tests/test_logistic.py::test_logistic_regression_fit_stopped_by_callback | 1 | out of scope | Python callbacks
+linear_model/tests/test_logistic.py::test_logistic_regression_callback_max_iter_convergence_warning | 1 | out of scope | Python callbacks
+linear_model/tests/test_logistic.py::test_logistic_regression_callback_support_warning | 1 | out of scope | Python callbacks
+linear_model/tests/test_logistic.py::test_logistic_regression_callback_metadata | 1 | out of scope | Python callbacks
+linear_model/tests/test_logistic.py::test_logistic_regression_callbacks_receive_sample_weight | 1 | out of scope | Python callbacks
+linear_model/tests/test_coordinate_descent.py::test_lassoCV_does_not_set_precompute | 3 | private internals | counts calls of a mocked `Lasso.fit` inside `LassoCV`; our `LassoCV` does not use the Python class
+linear_model/tests/test_coordinate_descent.py::test_check_input_false | 1 | out of scope | expects an error for C order with `check_input=False`; we read any order
+linear_model/tests/test_coordinate_descent.py::test_enet_copy_X_False_check_input_False | 1 | out of scope | asserts that `copy_X=False` overwrites X; our data are never changed
+linear_model/tests/test_least_angle.py::test_lasso_lars_copyX_behaviour | 1 | out of scope | asserts that `copy_X=False` overwrites X; our data are never changed
+linear_model/tests/test_least_angle.py::test_lasso_lars_fit_copyX_behaviour | 1 | out of scope | asserts that `copy_X=False` overwrites X; our data are never changed
+linear_model/tests/test_least_angle.py::test_lars_with_jitter | 2 | their bug | demands that the fit without jitter differs from the right one: with two features that arrive together scikit-learn misses the optimum (objective 1.57, ours 0.005); our fit is right without jitter, see `features that arrive together enter together`; own test: test_looser.py test_jitter_changes_little
+linear_model/tests/test_sgd.py::test_validation_set_not_used_for_training | 4 | equality | It refits on the rows that scikit-learn's own ShuffleSplit draws for the seed; ours holds out other rows. That held-out rows have no influence is tested in tests/sgd_tests.blood "rows held out do not change the coefficients"; quality over 600 seeds in sktests/compare_b.py sgd_seeds.
+linear_model/tests/test_sgd.py::test_validation_mask_correctly_subsets | 1 | private internals | It replaces the private class _ValidationScoreCallback and looks at the arguments it gets.
+linear_model/tests/test_ransac.py::test_ransac_is_data_valid | 1 | not implemented | A Python function as is_data_valid.
+linear_model/tests/test_ransac.py::test_ransac_is_model_valid | 1 | not implemented | A Python function as is_model_valid.
+linear_model/tests/test_ransac.py::test_ransac_no_valid_data | 1 | not implemented | A Python function as is_data_valid.
+linear_model/tests/test_ransac.py::test_ransac_no_valid_model | 1 | not implemented | A Python function as is_model_valid.
+linear_model/tests/test_ransac.py::test_ransac_exceed_max_skips | 1 | not implemented | A Python function as is_data_valid. So no test here reaches our max_skips error.
+linear_model/tests/test_ransac.py::test_ransac_warn_exceed_max_skips | 1 | not implemented | A Python object as is_data_valid. So no test here reaches our max_skips warning.
+linear_model/tests/test_ransac.py::test_ransac_residual_loss | 1 | not implemented | Python functions as loss. The two named losses are in the tests that pass.
+linear_model/tests/test_bayes.py::test_update_of_sigma_in_ard | 1 | their bug | It expects both columns to be dropped. The second is all 0, so its variance is 1/lambda = 1 and its new precision (0 + 2e-6) / (0 + 2e-6) = 1, far below the threshold. scikit-learn drops it only because pinvh takes the eigenvalue 1 for 0 next to 2.25e15; with y = [0.001, 0] it keeps the column too. An empty covariance and its deviations are tested in tests/bayes_tests.blood "ard drops columns without influence".
+linear_model/tests/test_bayes.py::test_update_sigma | 1 | private internals | It calls the private methods _update_sigma and _update_sigma_woodbury. tests/bayes_tests.blood "means and covariance are those of the posterior" checks both ways against the definition.
+tree/tests/test_tree.py::test_importances | 1 | equality | equal importances of both ways to grow need the same choice between features with tied splits; our own test compares the impurity decreases of both; own test: test_looser.py test_importances_of_both_ways_to_grow
+tree/tests/test_tree.py::test_huge_allocations | 1 | out of scope | expects a MemoryError for 2**63 leaves; we refuse the number and allocate only what a tree needs
+tree/tests/test_tree.py::test_build_pruned_tree_py | 1 | private internals | takes scikit-learn's Cython tree
+tree/tests/test_tree.py::test_build_pruned_tree_infinite_loop | 1 | private internals | takes scikit-learn's Cython tree
+tree/tests/test_tree.py::test_random_splitter_categorical | 1 | equality | the accuracy of one random split with one seed; the other cases pass, and compare_forests.py compares the quality of extra-trees over many seeds; own test: test_looser.py test_random_category_splits_are_as_good
+tree/tests/test_export.py::test_graphviz_toy | 1 | equality | the expected text names the one of two features with equally good splits that scikit-learn's random stream picks; own test: test_looser.py test_graphviz_is_the_same_text
+tree/tests/test_export.py::test_graphviz_feature_class_names_array_support | 2 | equality | as test_graphviz_toy; own test: test_looser.py test_graphviz_is_the_same_text
+tree/tests/test_export.py::test_export_text | 1 | equality | as test_graphviz_toy; the layout is the same, see `the rules of a tree` in our tests; own test: test_looser.py test_text_is_the_same
+tree/tests/test_export.py::test_export_text_feature_class_names_array_support | 2 | equality | as test_graphviz_toy; own test: test_looser.py test_text_is_the_same
+ensemble/tests/test_forest.py::test_importances | 4 | equality | counts features with an importance above 0.1 for one seed; the third is near 0.12, and scikit-learn fails too for some seeds; compare_forests.py compares the means over seeds
+ensemble/tests/test_forest.py::test_forest_classifier_oob | 3 | equality | a bound on the out-of-bag accuracy for one seed; scikit-learn misses it for 1 of 30 seeds as we do, with means 0.22 and 0.23
+ensemble/tests/test_forest.py::test_distribution | 1 | equality | bounds on the frequency of random trees for one seed; over 4000 trees ours are 0.170 0.172 0.333 0.167 0.158 and scikit-learn's 0.176 0.167 0.317 0.177 0.163
+ensemble/tests/test_forest.py::test_classifier_error_oob_score_multiclass_multioutput | 2 | out of scope | expects an error for something we can do
+ensemble/tests/test_forest.py::test_forest_multioutput_integral_regression_target | 2 | private internals | draws the bootstrap samples again with scikit-learn's private function; own test: test_looser.py test_out_of_bag_predictions
+ensemble/tests/test_forest.py::test_validate_y_class_weight | 6 | private internals | calls a private method; test_class_weights_forest checks the same weights and passes
+ensemble/tests/test_forest.py::test_class_weight_errors | 2 | their bug | continues a forest with other targets, which leaves a model whose classes do not fit its trees; we refuse; own test: test_looser.py test_class_weight_of_wrong_length
+ensemble/tests/test_forest.py::test_oob_not_computed_twice | 4 | private internals | mocks a private method
+ensemble/tests/test_forest.py::test_backend_respected | 1 | out of scope | joblib backends
+ensemble/tests/test_forest.py::test_mse_criterion_object_segfault_smoke_test | 2 | private internals | a Cython criterion object as parameter
+
+tree/tests/test_tree.py::test_error | 1 | equality | one case has both a wrong number of targets and targets that sum to 0; we report the first, it expects the second; tests/tree_tests.blood checks the second alone; own test: test_looser.py test_poisson_targets
+
+ensemble/tests/test_base.py::test_base | 1 | out of scope | bagging over other estimators than trees
+ensemble/tests/test_bagging.py::test_classification | 1 | out of scope | bagging over other estimators than trees
+ensemble/tests/test_bagging.py::test_sparse_classification | 64 | out of scope | bagging over other estimators than trees
+ensemble/tests/test_bagging.py::test_sparse_regression | 4 | out of scope | bagging over other estimators than trees
+ensemble/tests/test_bagging.py::test_regression | 1 | out of scope | bagging over other estimators than trees
+ensemble/tests/test_bagging.py::test_bootstrap_samples | 1 | out of scope | bagging over other estimators than trees
+ensemble/tests/test_bagging.py::test_probability | 1 | out of scope | bagging over other estimators than trees
+ensemble/tests/test_bagging.py::test_oob_score_classification | 1 | out of scope | bagging over other estimators than trees; its tree cases come first and pass
+ensemble/tests/test_bagging.py::test_single_estimator | 1 | out of scope | bagging over other estimators than trees
+ensemble/tests/test_bagging.py::test_parallel_classification | 1 | out of scope | bagging over other estimators than trees
+ensemble/tests/test_bagging.py::test_gridsearch | 1 | out of scope | bagging over other estimators than trees
+ensemble/tests/test_bagging.py::test_estimator | 1 | out of scope | bagging over other estimators than trees
+ensemble/tests/test_bagging.py::test_bagging_with_pipeline | 1 | out of scope | bagging over other estimators than trees
+ensemble/tests/test_bagging.py::test_bagging_small_max_features | 1 | out of scope | bagging over other estimators than trees
+ensemble/tests/test_bagging.py::test_max_samples_consistency | 1 | out of scope | bagging over other estimators than trees
+ensemble/tests/test_bagging.py::test_oob_score_consistency | 1 | out of scope | bagging over other estimators than trees
+ensemble/tests/test_bagging.py::test_estimators_samples | 1 | out of scope | bagging over other estimators than trees
+ensemble/tests/test_bagging.py::test_estimators_samples_deterministic | 1 | out of scope | bagging over other estimators than trees
+ensemble/tests/test_bagging.py::test_draw_indices_using_sample_weight | 16 | out of scope | bagging over Python classes made for the test
+ensemble/tests/test_bagging.py::test_bagging_regressor_with_missing_inputs | 1 | out of scope | its last part bags a pipeline that takes infinite values; the parts with trees pass
+ensemble/tests/test_bagging.py::test_bagging_classifier_with_missing_inputs | 1 | out of scope | its last part bags a pipeline that takes infinite values; the parts with trees pass
+ensemble/tests/test_bagging.py::test_bagging_get_estimators_indices | 1 | private internals | bags a Python subclass of the tree whose own `fit` keeps the rows it gets; own test: test_looser.py test_bagged_trees_come_from_their_samples
+ensemble/tests/test_bagging.py::test_bagging_with_metadata_routing | 2 | out of scope | Python metadata routing
+ensemble/tests/test_bagging.py::test_bagging_without_support_metadata_routing | 2 | out of scope | Python metadata routing
+ensemble/tests/test_bagging.py::test_metadata_routing_with_dynamic_method_selection | 3 | out of scope | Python metadata routing
+ensemble/tests/test_bagging.py::test_invalid_sample_weight_max_samples_bootstrap_combinations | 1 | not implemented | the expected error comes, but a warning given before an error is lost: our errors carry one text
+
+ensemble/tests/test_weight_boosting.py::test_adaboostclassifier_without_sample_weight | 1 | out of scope | AdaBoost over other estimators than trees
+ensemble/tests/test_weight_boosting.py::test_adaboostregressor_sample_weight | 1 | out of scope | AdaBoost over other estimators than trees
+ensemble/tests/test_weight_boosting.py::test_estimator | 1 | out of scope | AdaBoost over other estimators than trees
+ensemble/tests/test_weight_boosting.py::test_multidimensional_X | 1 | out of scope | X with three dimensions, over a Python estimator
+ensemble/tests/test_weight_boosting.py::test_sample_weight_adaboost_regressor | 1 | out of scope | AdaBoost over a Python class made for the test
+ensemble/tests/test_weight_boosting.py::test_sparse_classification | 10 | out of scope | AdaBoost over other estimators than trees
+ensemble/tests/test_weight_boosting.py::test_sparse_regression | 10 | out of scope | AdaBoost over other estimators than trees
+
+ensemble/tests/test_gradient_boosting.py::test_gradient_boosting_with_init | 3 | not implemented | a `DummyClassifier`, a `DummyRegressor` or a wrapper in Python as `init`; our own estimators work, see test_looser.py test_boosting_from_another_model
+ensemble/tests/test_gradient_boosting.py::test_gradient_boosting_with_init_pipeline | 1 | not implemented | a pipeline in Python as `init`; our own estimators work, see test_looser.py test_boosting_from_another_model
+ensemble/tests/test_gradient_boosting.py::test_monitor_early_stopping | 2 | not implemented | a Python function as `monitor`
+ensemble/tests/test_gradient_boosting.py::test_verbose_output | 1 | not implemented | `verbose` prints nothing
+ensemble/tests/test_gradient_boosting.py::test_more_verbose_output | 1 | not implemented | `verbose` prints nothing
+ensemble/tests/test_gradient_boosting.py::test_oob_improvement | 2 | equality | five fixed numbers for one seed on 6 rows; tests/boost_tests.blood computes the values again from the staged predictions
+ensemble/tests/test_gradient_boosting.py::test_multinomial_error_exact_backward_compat | 1 | equality | two probabilities near 8.6e-8 differ by 1.1e-8 of their size where 1e-8 is allowed, after 100 rounds; compare_boost.py compares single trees and scores; own test: test_looser.py test_multinomial_boosting_after_many_rounds
+
+ensemble/_hist_gradient_boosting/tests/test_gradient_boosting.py::test_should_stop | 10 | private internals | calls a private method on an estimator that was never fitted; own test: test_looser.py test_when_histogram_boosting_stops
+ensemble/_hist_gradient_boosting/tests/test_gradient_boosting.py::test_check_interaction_cst | 7 | private internals | calls a private method on an estimator that was never fitted; own test: test_looser.py test_interaction_words
+ensemble/_hist_gradient_boosting/tests/test_gradient_boosting.py::test_small_trainset | 1 | private internals | calls a private method on an estimator that was never fitted
+ensemble/_hist_gradient_boosting/tests/test_gradient_boosting.py::test_binning_train_validation_are_separated | 1 | private internals | looks at the private bin mapper; own test: test_looser.py test_bins_come_from_the_training_rows
+ensemble/_hist_gradient_boosting/tests/test_gradient_boosting.py::test_early_stopping_with_sample_weights | 1 | private internals | mocks the private function that finds the scorer and counts its calls; own test: test_looser.py test_held_out_scores_are_weighted
+ensemble/_hist_gradient_boosting/tests/test_gradient_boosting.py::test_raw_predict_is_called_with_custom_scorer | 1 | not implemented | a Python function as scorer
+ensemble/_hist_gradient_boosting/tests/test_warm_start.py::test_random_seeds_warm_start | 6 | not implemented | a Python function as scorer
+ensemble/_hist_gradient_boosting/tests/test_gradient_boosting.py::test_custom_loss | 2 | private internals | an object of the private loss classes as `loss`
+ensemble/_hist_gradient_boosting/tests/test_gradient_boosting.py::test_X_val_auto_request_hgb | 2 | out of scope | Python metadata routing
+ensemble/_hist_gradient_boosting/tests/test_gradient_boosting.py::test_X_val_in_fit | 4 | equality | draws the held-out rows with scikit-learn's random stream; tests/boost_tests.blood compares with the rows that we draw
+ensemble/_hist_gradient_boosting/tests/test_gradient_boosting.py::test_early_stopping_classification | 2 | equality | a bound on the rounds for one split; over 40 seeds scikit-learn also uses all 50 rounds for 9 to 12 of them, ours for 12 to 13
+linear_model/_glm/tests/test_glm.py::test_tags | 1 | out of scope | array API input: the package says that it does not take it
+linear_model/tests/test_logistic.py::test_tags | 2 | out of scope | array API input: the package says that it does not take it
+linear_model/tests/test_ridge.py::test_ridge_array_api_support_tag | 2 | out of scope | array API input: the package says that it does not take it
+linear_model/tests/test_ridge.py::test_ridge_regression_convergence_fail | 1 | not implemented | a warning of `sparse_cg` that scikit-learn gives only with `verbose`
+ensemble/_hist_gradient_boosting/tests/test_gradient_boosting.py::test_dataframe_categorical_results_same_as_ndarray | 2 | private internals | looks into `_preprocessor`; tests/test_use.py::test_categories compares both kinds of input
+ensemble/tests/test_forest.py::test_fit_categorical_raw_labels_are_reencoded | 4 | private internals | only its last check, `_preprocessor` of a tree; `is_categorical_` before it is right
+ensemble/tests/test_forest.py::test_categorical_from_dtype_propagated_to_trees | 4 | private internals | only its last check, `_preprocessor` of a tree; `is_categorical_` before it is right
