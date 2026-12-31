@@ -5,9 +5,8 @@ from __future__ import annotations
 from numbers import Integral, Real
 from typing import TYPE_CHECKING
 
-import numpy as np
-from sklearn.utils._param_validation import Interval
-
+from .._np import np
+from .._sk import Interval
 from .._estimator import LinearRegressor
 
 if TYPE_CHECKING:

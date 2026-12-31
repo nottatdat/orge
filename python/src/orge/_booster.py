@@ -9,14 +9,15 @@ import operator
 import os
 import re
 from collections.abc import Callable
-from typing import Any
-
-import numpy as np
-from numpy.typing import ArrayLike
+from typing import TYPE_CHECKING, Any
 
 from . import _params, _table
+from ._np import np
 from ._data import Dataset, is_path, of_file
 from ._lib import F32, Handle, OrgeError, array, call, lib, message, read_bytes
+
+if TYPE_CHECKING:
+    from numpy.typing import ArrayLike
 
 Params = dict[str, Any] | list[tuple[str, Any]]
 ModelFile = str | os.PathLike | bytes | bytearray

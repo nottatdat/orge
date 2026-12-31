@@ -1,13 +1,9 @@
 """Differences between versions of scikit-learn."""
 
-import re
 import warnings
 
-import scipy.sparse as sp
-import sklearn
-from sklearn.utils.validation import _check_sample_weight
-
-VERSION = tuple(int(n) for n in re.findall(r"\d+", sklearn.__version__)[:2])
+from ._np import sp
+from ._sk import OWN, VERSION, _check_sample_weight
 
 
 def is_set(v) -> bool:
@@ -31,6 +27,8 @@ def contradiction(what: str, new: str, value) -> ValueError:
 
 
 try:
+    if OWN:
+        raise ImportError
     from sklearn.utils._sparse import _align_api_if_sparse as align_sparse
 except ImportError:
 

@@ -6,14 +6,16 @@ import json
 import math
 import os
 from collections.abc import Iterable, Sequence
-from typing import Any
-
-import numpy as np
-from numpy.typing import ArrayLike
+from numbers import Integral
+from typing import TYPE_CHECKING, Any
 
 from . import _table
+from ._np import np, values_of
 from ._lib import F32, Handle, array, call, lib, pack, read_bytes
 from ._table import is_sparse
+
+if TYPE_CHECKING:
+    from numpy.typing import ArrayLike
 
 _FLOATS = "label", "weight", "base_margin", "label_lower_bound", "label_upper_bound", "feature_weights"
 
@@ -50,7 +52,7 @@ class Dataset:
             if missing is not None and missing == missing:
                 raise ValueError("files have their own missing values: leave `missing` as it is")
             columns = {"label_column": label, "weight_column": weight, "qid_column": qid}
-            columns = {k: v for k, v in columns.items() if isinstance(v, (str, int, np.integer))}
+            columns = {k: v for k, v in columns.items() if isinstance(v, (str, Integral))}
             cat_features = [] if cat_features is None else [cat_features] if isinstance(cat_features, str) else list(cat_features)
             left_out = [("ignore", i) for i in ([ignore] if isinstance(ignore, str) else ignore)]
             options = [("data", os.fsdecode(data)), *columns.items(), *left_out, ("header", int(header)), ("delimiter", delimiter), ("any_size", int(any_size))]
@@ -127,7 +129,7 @@ class Dataset:
         self._group = sizes if sizes.size else None
         for f in () if path.endswith(".csv") else cat_features:
             i = f if self._names is None or f not in self._names else self._names.index(f)
-            if i not in self._labels and not (self._types and isinstance(i, int) and 0 <= i < len(self._types) and self._types[i] == "c"):
+            if i not in self._labels and not (self._types and isinstance(i, Integral) and 0 <= i < len(self._types) and self._types[i] == "c"):
                 raise ValueError(f"feature {f!r} holds no text in the file, so it cannot be a categorical feature: store it as text")
 
     def save(self, path: str | os.PathLike, *, bins: bool = False, keep_values: bool = False, max_bin: int | None = None,
@@ -288,7 +290,7 @@ def _create(x):
 
 def floats(x, name="the array"):
     """One number per row, or several, as 32-bit floats."""
-    x = np.asarray(x.to_numpy() if hasattr(x, "to_numpy") else x)
+    x = np.asarray(values_of(x))
     if x.dtype.kind == "O":
         x = x.astype(np.float64)
     if x.dtype.kind not in "fiub":

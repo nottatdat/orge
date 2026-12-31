@@ -4,11 +4,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
-import scipy.sparse as sp
-from sklearn.base import MetaEstimatorMixin, is_classifier
-
 from .. import _learn
+from .._np import np, sp
+from .._sk import MetaEstimatorMixin, is_classifier
 from .._estimator import Estimator
 
 if TYPE_CHECKING:

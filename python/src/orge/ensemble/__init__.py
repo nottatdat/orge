@@ -1,6 +1,5 @@
 """Forests and boosting with the names, parameters and attributes of `sklearn.ensemble`."""
 
-from .. import _extra  # noqa: F401  first, for its error
 from .._elsewhere import elsewhere
 from ._boosting import GradientBoostingClassifier, GradientBoostingRegressor
 from ._forest import ExtraTreesClassifier, ExtraTreesRegressor, RandomForestClassifier, RandomForestRegressor

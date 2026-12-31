@@ -7,10 +7,8 @@ import threading
 import weakref
 from ctypes import c_char_p, c_int32, c_size_t, c_uint64, c_void_p
 
-import numpy as np
-import scipy.sparse as sp
-
 from . import _backend
+from ._np import np, sp
 from ._lib import lib
 
 _ARRAY = (c_void_p, c_size_t)  # address and number of elements

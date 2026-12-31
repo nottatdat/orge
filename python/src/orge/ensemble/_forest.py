@@ -6,14 +6,9 @@ import warnings
 from numbers import Integral, Real
 from typing import TYPE_CHECKING, Callable, Literal
 
-import numpy as np
-import scipy.sparse as sp
-from sklearn.base import is_classifier
-from sklearn.exceptions import DataConversionWarning
-from sklearn.utils._param_validation import Interval, RealNotInt, StrOptions
-from sklearn.utils.validation import check_is_fitted
-
 from .. import tree
+from .._np import np, sp
+from .._sk import DataConversionWarning, Interval, RealNotInt, StrOptions, check_is_fitted, is_classifier
 from .._categories import categorical_columns
 from ..tree._tree import OldName, Values, Votes, paths
 from ._parts import Draws, Parts

@@ -6,13 +6,12 @@ import warnings
 from numbers import Integral, Real
 from typing import TYPE_CHECKING, Any, Callable, Literal
 
-import numpy as np
-from sklearn.base import MetaEstimatorMixin, clone
-from sklearn.utils import assert_all_finite, check_consistent_length, get_tags
-from sklearn.utils._param_validation import HasMethods, Hidden, Interval, Options, RealNotInt, StrOptions
-from sklearn.utils.validation import check_is_fitted, has_fit_parameter, validate_data
-
 from .. import _compat
+from .._np import np
+from .._sk import (
+    HasMethods, Hidden, Interval, MetaEstimatorMixin, Options, RealNotInt, StrOptions, assert_all_finite, check_consistent_length, check_is_fitted, clone, get_tags,
+    has_fit_parameter, validate_data
+)
 from .._estimator import LinearRegressor, Regressor, only_ours, refuse
 from ._ridge import LinearRegression
 

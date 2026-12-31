@@ -4,13 +4,14 @@
     model = orge.train({"objective": "binary:logistic"}, orge.Dataset(X, y), 100)
     model.predict(X_new)
 
-`orge.OrgeClassifier`, `OrgeRegressor` and `OrgeRanker` are the same for scikit-learn, which they need.
+`orge.OrgeClassifier`, `OrgeRegressor` and `OrgeRanker` are the same in the manner of scikit-learn.
 
 `orge.linear_model`, `orge.tree` and `orge.ensemble` have scikit-learn's linear models, trees, forests and boosting under scikit-learn's names, computed in Blood:
 
     from sklearn.linear_model import Ridge   ->   from orge.linear_model import Ridge
 
-They need the extra `pyorge[scikit-learn]`. Nothing is replaced in scikit-learn unless you call `patch_sklearn()` or run `python -m orge script.py`.
+Nothing here needs another package. Where numpy, SciPy and scikit-learn are installed they are used: results are numpy's arrays, and the estimators work in scikit-learn's
+pipelines and searches. Without numpy, results are arrays of our own, with the same basic operations. Nothing is replaced in scikit-learn unless you call `patch_sklearn()` or run `python -m orge script.py`.
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ __all__ = [
     "patch_sklearn", "patched", "set_config", "show_backend", "train", "tree", "unpatch_sklearn",
 ]
 
-# These need scikit-learn, which takes a second to import, so they wait until they are asked for.
+# These import scikit-learn if it is there, which takes a second, so they wait until they are asked for.
 _MODULES = ("ensemble", "linear_model", "tree")
 _LATER = {
     **dict.fromkeys(("OrgeClassifier", "OrgeRanker", "OrgeRegressor"), "sklearn"),

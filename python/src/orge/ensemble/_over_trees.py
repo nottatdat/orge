@@ -5,14 +5,12 @@ from __future__ import annotations
 from numbers import Integral, Real
 from typing import TYPE_CHECKING, Any, Literal
 
-import numpy as np
-from sklearn.base import clone, is_classifier
-from sklearn.metrics import accuracy_score, r2_score
-from sklearn.utils import get_tags
-from sklearn.utils._param_validation import HasMethods, Hidden, Interval, RealNotInt, StrOptions
-from sklearn.utils.validation import _check_sample_weight, check_is_fitted, column_or_1d, validate_data
-
 from .. import _compat, tree
+from .._np import np
+from .._sk import (
+    _check_sample_weight, HasMethods, Hidden, Interval, RealNotInt, StrOptions, accuracy_score, check_is_fitted, clone, column_or_1d, get_tags, is_classifier, r2_score,
+    validate_data
+)
 from .._categories import categorical_columns
 from .._estimator import FLOATS, only_ours
 from ..tree._tree import BaseDecisionTree, Values, Votes

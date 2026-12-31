@@ -8,7 +8,7 @@ version = "0.1.1"
 description = "Boosted trees with XGBoost's training and CatBoost's categorical features, and scikit-learn's linear models, trees and forests, for the CPU"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["numpy>=1.23"]
+dependencies = []
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 classifiers = [
@@ -23,7 +23,8 @@ Source = "https://github.com/nottatdat/orge"
 Issues = "https://github.com/nottatdat/orge/issues"
 
 [project.optional-dependencies]
-scikit-learn = ["scikit-learn>=1.6,<1.11", "scipy>=1.8", "threadpoolctl>=3.1"]
+numpy = ["numpy>=1.23"]
+scikit-learn = ["scikit-learn>=1.6,<1.11"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

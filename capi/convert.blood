@@ -1,0 +1,81 @@
+/// Numbers of one type as numbers of another, for callers that have no numpy to do it. Conventions: `lib.blood`.
+namespace orge_c
+
+/// A type of numbers that comes in.
+priv trait Number { fn single(x: Self) -> f32 from {}; fn double(x: Self) -> f64 from {}; }
+
+impl Number for f64 {
+    @inline(always)
+    fn single(x: f64) -> f32 { x.to_f32() }
+    @inline(always)
+    fn double(x: f64) -> f64 { x }
+}
+impl Number for f32 {
+    @inline(always)
+    fn single(x: f32) -> f32 { x }
+    @inline(always)
+    fn double(x: f32) -> f64 { x.to_f64() }
+}
+impl Number for i64 {
+    @inline(always)
+    fn single(x: i64) -> f32 { x.to_f32() }
+    @inline(always)
+    fn double(x: i64) -> f64 { x.to_f64() }
+}
+impl Number for i32 {
+    @inline(always)
+    fn single(x: i32) -> f32 { x.to_f32() }
+    @inline(always)
+    fn double(x: i32) -> f64 { x.to_f64() }
+}
+impl Number for u8 {
+    @inline(always)
+    fn single(x: u8) -> f32 { x.to_f32() }
+    @inline(always)
+    fn double(x: u8) -> f64 { x.to_f64() }
+}
+
+priv fn singles<T: Number>(values: [T], mut out: [f32]) { for i in 0..std.num.min(values.len(), out.len()) { out[i] = Number.single(values[i]) } }
+priv fn doubles<T: Number>(values: [T], mut out: [f64]) { for i in 0..std.num.min(values.len(), out.len()) { out[i] = Number.double(values[i]) } }
+
+/// 32-bit floats from other numbers, rounded to the nearest. Too large ones become infinite.
+@export("orge_floats_from_doubles")
+pub fn floats_from_doubles(values: [f64], mut out: [f32]) { singles(values, mut out) }
+@export("orge_floats_from_i64")
+pub fn floats_from_i64(values: [i64], mut out: [f32]) { singles(values, mut out) }
+@export("orge_floats_from_i32")
+pub fn floats_from_i32(values: [i32], mut out: [f32]) { singles(values, mut out) }
+@export("orge_floats_from_u8")
+pub fn floats_from_u8(values: [u8], mut out: [f32]) { singles(values, mut out) }
+
+/// 64-bit floats from other numbers.
+@export("orge_doubles_from_floats")
+pub fn doubles_from_floats(values: [f32], mut out: [f64]) { doubles(values, mut out) }
+@export("orge_doubles_from_i64")
+pub fn doubles_from_i64(values: [i64], mut out: [f64]) { doubles(values, mut out) }
+@export("orge_doubles_from_i32")
+pub fn doubles_from_i32(values: [i32], mut out: [f64]) { doubles(values, mut out) }
+@export("orge_doubles_from_u8")
+pub fn doubles_from_u8(values: [u8], mut out: [f64]) { doubles(values, mut out) }
+
+/// What is among the numbers: 1 for NaN, plus 2 for an infinite one.
+@export("orge_look_floats")
+pub fn look_floats(values: [f32]) -> i32 {
+    let (nan, infinite) = (0u32, 0u32)
+    for x in values {
+        let b = x.to_bits() & 0x7fff_ffffu32
+        nan = nan | if b > 0x7f80_0000u32 { 1u32 } else { 0u32 }
+        infinite = infinite | if b == 0x7f80_0000u32 { 2u32 } else { 0u32 }
+    }
+    (nan | infinite).to_i32()
+}
+@export("orge_look_doubles")
+pub fn look_doubles(values: [f64]) -> i32 {
+    let (nan, infinite) = (0u64, 0u64)
+    for x in values {
+        let b = x.to_bits() & 0x7fff_ffff_ffff_ffffu64
+        nan = nan | if b > 0x7ff0_0000_0000_0000u64 { 1u64 } else { 0u64 }
+        infinite = infinite | if b == 0x7ff0_0000_0000_0000u64 { 2u64 } else { 0u64 }
+    }
+    (nan | infinite).to_i32()
+}

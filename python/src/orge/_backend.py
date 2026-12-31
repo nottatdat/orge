@@ -13,10 +13,8 @@ import threading
 from collections.abc import Iterator
 from contextvars import ContextVar
 
-import numpy as np
-
-from . import _extra  # noqa: F401  first, for its error
 from . import _threads
+from ._np import np
 
 BACKENDS = ("auto", "builtin", "mkl")
 VARIABLE = __name__.partition(".")[0].upper() + "_BACKEND"
@@ -69,20 +67,68 @@ def _file_behind(path: str) -> str | None:
     """The library in which the functions of an extension module end up."""
     if not hasattr(os, "RTLD_NOW"):
         return None
-    module, place = ctypes.CDLL(path), _Place()
+    module = ctypes.CDLL(path)
     for symbol in ("scipy_dsyrk_", "dsyrk_", "dsyrk"):
         if hasattr(module, symbol):
-            find = ctypes.CDLL(None).dladdr
-            find.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Place)]
-            if find(ctypes.cast(getattr(module, symbol), ctypes.c_void_p), place) and place.file:
-                return os.path.realpath(os.fsdecode(place.file))
+            return _path_of(getattr(module, symbol))
     return None
 
 
-def _controllers() -> list:
-    from threadpoolctl import ThreadpoolController
+def _path_of(function) -> str | None:
+    """The file that a loaded function is in."""
+    place, find = _Place(), ctypes.CDLL(None).dladdr
+    find.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Place)]
+    return os.path.realpath(os.fsdecode(place.file)) if find(ctypes.cast(function, ctypes.c_void_p), place) and place.file else None
 
-    return [c for c in ThreadpoolController().lib_controllers if c.user_api == "blas"]
+
+class _Threads:
+    """Reads and sets the number of threads of OpenBLAS or MKL, through the functions that they have for it."""
+
+    def __init__(self, path: str):
+        self.filepath, library = path, ctypes.CDLL(path)
+        for name, prefixes, suffixes, (get, put, about) in (
+            ("openblas", ("", "scipy_"), ("", "64_", "_64"), ("openblas_get_num_threads", "openblas_set_num_threads", "openblas_get_config")),
+            ("mkl", ("",), ("",), ("MKL_Get_Max_Threads", "MKL_Set_Num_Threads", None)),
+        ):
+            for a, z in ((a, z) for a in prefixes for z in suffixes if hasattr(library, f"{a}{get}{z}")):
+                self.internal_api, self._get, self._set = name, getattr(library, f"{a}{get}{z}"), getattr(library, f"{a}{put}{z}")
+                self.version = _version_of_openblas(getattr(library, f"{a}{about}{z}", None)) if about else _version_of_mkl(library)
+                return
+        raise ValueError(f"{path} is neither OpenBLAS nor MKL")
+
+    def get_num_threads(self) -> int:
+        return self._get()
+
+    def set_num_threads(self, n: int) -> None:
+        self._set(ctypes.c_int(n))
+
+
+def _version_of_openblas(config) -> str | None:
+    if config is None:
+        return None
+    config.restype = ctypes.c_char_p
+    found = re.search(rb"OpenBLAS ([\w.]+)", config() or b"")
+    return found.group(1).decode() if found else None
+
+
+def _version_of_mkl(library) -> str | None:
+    text = ctypes.create_string_buffer(200)
+    library.mkl_get_version_string(text, len(text))
+    found = re.search(rb"Version ([\w.]+)", text.value)
+    return found.group(1).decode() if found else None
+
+
+def _controllers(path: str | None) -> list:
+    """What sets the threads of the library in a file: our own way, or for other libraries threadpoolctl's if it is there."""
+    try:
+        return [_Threads(path)] if path else []
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        from threadpoolctl import ThreadpoolController
+    except ImportError:
+        return []
+    return [c for c in ThreadpoolController().lib_controllers if c.user_api == "blas" and os.path.realpath(c.filepath) == path]
 
 
 @functools.cache
@@ -94,10 +140,10 @@ def _scipy() -> Library:
     except (ImportError, AttributeError, ValueError) as e:
         return Library(reason=str(e))
     path = _file_behind(cython_blas.__file__)
-    found = [c for c in _controllers() if os.path.realpath(c.filepath) == path]
+    found = _controllers(path)
     if not found:
         # Also slow reference versions of BLAS come here.
-        return Library(reason=f"threadpoolctl does not know how to set the threads of SciPy's library ({path or 'not found'})", path=path)
+        return Library(reason=f"we do not know how to set the threads of SciPy's library ({path or 'not found'})", path=path)
     return Library(addresses, found, found[0].internal_api, found[0].version, path)
 
 
@@ -113,9 +159,8 @@ def _mkl() -> Library:
             addresses = [ctypes.cast(getattr(library, f"{n}_"), ctypes.c_void_p).value for n in FUNCTIONS]
         except (OSError, AttributeError):
             continue
-        found = [c for c in _controllers() if c.internal_api == "mkl"]
-        if found:
-            return Library(addresses, found, "mkl", found[0].version, found[0].filepath)
+        found = _Threads(file)
+        return Library(addresses, [found], "mkl", found.version, _path_of(library.MKL_Set_Num_Threads))
     raise ImportError('backend="mkl" needs Intel\'s library: `pip install mkl`, or a SciPy that was built with it and backend="auto"')
 
 

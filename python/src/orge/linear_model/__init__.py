@@ -1,6 +1,5 @@
 """Linear models with the names, parameters and attributes of `sklearn.linear_model`."""
 
-from .. import _extra  # noqa: F401  first, for its error
 from .._elsewhere import elsewhere
 from ._bayes import ARDRegression, BayesianRidge
 from ._coordinate_descent import ElasticNet, ElasticNetCV, Lasso, LassoCV, MultiTaskElasticNet, MultiTaskElasticNetCV, MultiTaskLasso, MultiTaskLassoCV, enet_path, lasso_path

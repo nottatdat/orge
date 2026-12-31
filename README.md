@@ -224,13 +224,13 @@ This library has the boosting part only. `blood build orge-c`, with a dash, adds
 The package is called `pyorge`, the module `orge`. For Linux with glibc 2.34 or newer on x86-64 with AVX2, and Python 3.10 or newer:
 
 ```sh
-pip install "pyorge[scikit-learn]"
+pip install pyorge
 ```
 
-For boosting alone, `pip install pyorge` is enough: it needs only numpy. From source, with Blood and a C compiler:
+It needs no other package, and works with numpy, pandas, SciPy and scikit-learn where they are installed. From source, with Blood and a C compiler:
 
 ```sh
-cd python && sh native/build.sh && pip install ".[scikit-learn]"
+cd python && sh native/build.sh && pip install .
 ```
 
 ```python

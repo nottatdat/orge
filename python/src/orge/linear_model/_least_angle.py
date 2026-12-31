@@ -5,12 +5,9 @@ from __future__ import annotations
 from numbers import Integral, Real
 from typing import TYPE_CHECKING, Any, Literal
 
-import numpy as np
-from sklearn.utils import check_array, check_consistent_length
-from sklearn.utils._param_validation import Hidden, Interval, StrOptions, validate_params
-from sklearn.utils.validation import validate_data
-
 from .. import _backend, _learn, _threads
+from .._np import np
+from .._sk import Hidden, Interval, StrOptions, check_array, check_consistent_length, validate_data, validate_params
 from .._estimator import LinearRegressor, WithFolds, text, warn_all
 
 if TYPE_CHECKING:
