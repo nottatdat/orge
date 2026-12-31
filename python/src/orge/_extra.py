@@ -2,7 +2,7 @@
 
 import re
 
-_HOW = 'pip install "orge[scikit-learn]"'
+_HOW = 'pip install "pyorge[scikit-learn]"'
 try:
     import sklearn
 except ImportError as e:

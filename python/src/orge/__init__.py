@@ -10,7 +10,7 @@
 
     from sklearn.linear_model import Ridge   ->   from orge.linear_model import Ridge
 
-They need the extra `orge[scikit-learn]`. Nothing is replaced in scikit-learn unless you call `patch_sklearn()` or run `python -m orge script.py`.
+They need the extra `pyorge[scikit-learn]`. Nothing is replaced in scikit-learn unless you call `patch_sklearn()` or run `python -m orge script.py`.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from ._patch import patch_sklearn, patched, unpatch_sklearn
     from .sklearn import OrgeClassifier, OrgeRanker, OrgeRegressor
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __all__ = [
     "Booster", "Dataset", "OrgeClassifier", "OrgeError", "OrgeRanker", "OrgeRegressor", "backend_info", "callback", "config_context", "cv", "ensemble", "get_config", "linear_model",
     "patch_sklearn", "patched", "set_config", "show_backend", "train", "tree", "unpatch_sklearn",

@@ -23,7 +23,7 @@ def test_boosting_imports_only_numpy():
 )
 def test_the_error_names_the_extra(code):
     out = run(f"import sys; sys.modules['sklearn'] = None; {TRAIN}; {code}")
-    assert out.stderr.strip().endswith('ImportError: this part of orge needs scikit-learn: pip install "orge[scikit-learn]"')
+    assert out.stderr.strip().endswith('ImportError: this part of orge needs scikit-learn: pip install "pyorge[scikit-learn]"')
 
 
 def test_too_old():

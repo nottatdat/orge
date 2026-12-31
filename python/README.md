@@ -1,15 +1,13 @@
 # orge for Python
 
-Two parts in one library, for the CPU:
+The package is called `pyorge`, the module `orge`. Two parts in one library, for the CPU:
 
 - **`import orge`**: gradient-boosted decision trees with XGBoost's training and CatBoost's categorical features. It needs only numpy; pandas, scipy, polars, pyarrow and scikit-learn are optional.
 - **`orge.linear_model`, `orge.tree`, `orge.ensemble`**: scikit-learn's linear models, decision trees, forests and boosting under the same names. They need scikit-learn 1.6 to 1.10, see [below](#scikit-learns-models).
 
 ```sh
-# boosting
-pip install https://github.com/nottatdat/orge/releases/download/v0.1.0/orge-0.1.0-py3-none-manylinux_2_34_x86_64.whl
-# everything
-pip install "orge[scikit-learn] @ https://github.com/nottatdat/orge/releases/download/v0.1.0/orge-0.1.0-py3-none-manylinux_2_34_x86_64.whl"
+pip install pyorge                      # boosting
+pip install "pyorge[scikit-learn]"      # everything
 ```
 
 ## Boosted trees
