@@ -93,6 +93,24 @@ priv fn margins_of(m: orge.model.Model, f: orge.predict.Forest, d: orge.data.Dat
     }
 }
 
+/// Whether training with these parameters reads nothing but bins, so that [[Trainer.quantized]] can do it.
+pub fn takes_bins(p: orge.param.Params) -> bool {
+    !(p.booster == .GbLinear || p.update_trees || p.tree_method == .Approx || p.tree_method == .Exact || p.updaters.len() > 0 || p.grow_policy == .Symmetric || p.uses_ctr() || p.max_categories > 0)
+}
+
+/// Whether data with these cuts, which holds only bins, can be evaluated during training: the training must use the same cuts. A last one that is
+/// infinite may follow them, see [[orge.binned.quantize_like]].
+pub fn Trainer.check_cuts(t: Trainer, f: orge.binned.File) fails { orge.Error } {
+    let same = takes_bins(t.params) && !t.model.limit.on() && t.bins.len() == 1 && t.bins[0].cols == f.q.bins.cols
+    if same { for c in 0..t.bins[0].cols {
+        let (a, b) = (t.bins[0].cuts.of(c), f.q.bins.cuts.of(c))
+        if !(a == b || (b.len() == a.len() + 1 && b[..a.len()] == a && b[a.len()].is_infinite())) || t.model.feature_types.len() != 0 && (t.model.feature_types[c] == .Categorical) != f.q.data.meta.is_cat(c) { same = false }
+    } }
+    for x in f.q.above { if x { same = false } }
+    if !same { fail orge.error("evaluation data that holds only bins needs the cuts of the training data; convert it with like= and the training file, or with keep_values=1") }
+    f.check_model(t.model)?
+}
+
 priv fn check_file(b: orge.bins.Bins, file: [u8]) fails { orge.Error } {
     if b.needs_file() && file.len() < b.file_len() { fail orge.error("the bins are in a file of ${b.file_len()} bytes, but ${file.len()} bytes were given") }
 }

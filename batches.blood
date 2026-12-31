@@ -32,6 +32,9 @@ pub struct Builder {
     priv sketches: Vec<One>
     priv bins: Vec<orge.bins.Bins>
     priv in_file: bool
+    // Where the bins start in the file.
+    priv start: u64
+    priv above: Vec<bool>
     priv broken: bool
 }
 
@@ -39,12 +42,13 @@ pub struct Builder {
 priv struct One { sketch: orge.sketch.Sketch, top: f32, bad: bool }
 
 /// Quantized training data. `data` holds the labels and the shape.
-pub struct Quantized { data: orge.data.Dataset, bins: orge.bins.Bins }
+/// `above` has the features with a value that no cut is above; empty if there is none.
+pub struct Quantized { data: orge.data.Dataset, bins: orge.bins.Bins, above: Vec<bool> = [] }
 
 pub fn Builder.new(max_bin: u64, sparse_threshold: f64 = 0.2) -> Builder {
     Builder {
         max_bin, sparse_threshold, pass: .Start, cols: 0, rows: 0, at: 0, entries_at: 0, meta: orge.data.Meta {}, given: false, weights: [], grouped: false, present: [], sketches: [], bins: [],
-        in_file: false, broken: false,
+        in_file: false, start: 0, above: [], broken: false,
     }
 }
 
@@ -53,6 +57,9 @@ pub fn Builder.describe(mut b: Builder, move meta: orge.data.Meta) {
     b.meta = meta
     b.given = true
 }
+
+/// Leaves room for `start` bytes before the bins in the file. The trainer must not get those bytes.
+pub fn Builder.leave(mut b: Builder, start: u64) { b.start = start }
 
 /// Starts the next pass over all batches. False when no more is needed. Give every pass the same batches in the same order.
 pub fn Builder.next_pass(mut b: Builder) -> bool {
@@ -169,24 +176,20 @@ priv fn Builder.quantize(mut b: Builder, d: orge.data.Dataset) -> orge.bins.Bins
         let total: u64 = 0
         for p in b.present { total += p }
         let sparse = total.to_f64() < b.sparse_threshold * b.rows.to_f64() * b.cols.to_f64()
-        // The layout, from an empty part.
-        let none = orge.data.Matrix.dense([], 0, b.cols)?
-        let all = orge.bins.quantize_part(none, b.meta, cuts, [b.present[f] != b.rows for f in 0..b.cols], sparse, b.max_bin)
-        all.rows = b.rows
-        let at: u64 = 0
-        for x in mut all.blocks {
-            let n = b.rows * x.features.len()
-            let size: u64 = match x.store {
-                .Narrow(_, _) => 1
-                .Medium(_, _) => 2
-                _ => 4
+        let all = orge.bins.layout(b.meta, cuts, [b.present[f] != b.rows for f in 0..b.cols], sparse, b.max_bin, b.rows, true)?
+        if !b.in_file {
+            all.entries_in_file = false
+            for x in mut all.blocks {
+                let n = b.rows * x.features.len()
+                if x.store is .InFile(size, _, _) {
+                    x.store = if size == 1 { .Narrow(Vec.filled<u8>(n, 0u8), Vec.filled<u8>(n, 0u8)) } else if size == 2 { .Medium(Vec.filled<u16>(n, 0u16), Vec.filled<u16>(n, 0u16)) } else { .Wide(Vec.filled<u32>(n, 0u32), Vec.filled<u32>(n, 0u32)) }
+                }
             }
-            x.store = if b.in_file { .InFile(size, at, at + n * size) } else if size == 1 { .Narrow(Vec.filled<u8>(n, 0u8), Vec.filled<u8>(n, 0u8)) } else if size == 2 { .Medium(Vec.filled<u16>(n, 0u16), Vec.filled<u16>(n, 0u16)) } else { .Wide(Vec.filled<u32>(n, 0u32), Vec.filled<u32>(n, 0u32)) }
-            at += 2 * n * size
         }
-        all.entries_in_file = sparse && b.in_file
         b.bins.push(move all)
     }
+    let above = orge.binned.above(d.x, orge.data.Meta { weights: if b.weights.len() == 0 { [] } else { std.slice.to_vec(b.weights[b.at..b.at + d.x.rows()]) }, feature_types: b.meta.feature_types.clone() }, b.bins[0].cuts)
+    if b.above.len() == 0 { b.above = above } else { for f in 0..above.len() { if above[f] { b.above[f] = true } } }
     let part = orge.bins.quantize_part(d.x, b.meta, orge.bins.Cuts { ptrs: b.bins[0].cuts.ptrs.clone(), values: b.bins[0].cuts.values.clone() }, b.bins[0].has_missing.clone(), b.bins[0].is_sparse(), b.max_bin)
     if b.bins[0].is_sparse() { for r in 0..d.x.rows() { b.bins[0].row_ptrs.push(b.entries_at + part.row_ptrs[r + 1]) } }
     part
@@ -236,8 +239,13 @@ priv fn bytes_of<T: orge.bins.Slot>(xs: [T], size: u64) -> Vec<u8> {
     out
 }
 
-priv fn put(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { orge.Error } {
-    let _ = std.sys.Fs.write_at(fd, at, bytes) catch { _ => fail orge.error("cannot write the file for the bins") }
+pub fn put(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { orge.Error } {
+    let done: u64 = 0
+    while done < bytes.len() {
+        let n = std.sys.Fs.write_at(fd, at + done, bytes[done..]) catch { _ => 0u64 }
+        if n == 0 { fail orge.error("cannot write the file for the bins") }
+        done += n
+    }
 }
 
 priv fn put_block<T: orge.bins.Slot>(fd: std.os.Fd, rows: Vec<T>, cols: Vec<T>, size: u64, rows_at: u64, cols_at: u64, at: u64, total: u64, width: u64) needs { std.sys.Fs } fails { orge.Error } {
@@ -248,7 +256,7 @@ priv fn put_block<T: orge.bins.Slot>(fd: std.os.Fd, rows: Vec<T>, cols: Vec<T>, 
 
 priv fn Builder.write(mut b: Builder, part: orge.bins.Bins, fd: std.os.Fd) needs { std.sys.Fs } fails { orge.Error } {
     if part.is_sparse() {
-        put(fd, 4 * b.entries_at, bytes_of(part.entries, 4))?
+        put(fd, b.start + 4 * b.entries_at, bytes_of(part.entries, 4))?
         b.entries_at += part.entries.len()
         return
     }
@@ -257,9 +265,9 @@ priv fn Builder.write(mut b: Builder, part: orge.bins.Bins, fd: std.os.Fd) needs
         let w = part.blocks[i].features.len()
         if b.bins[0].blocks[i].store is .InFile(size, rows_at, cols_at) {
             match part.blocks[i].store {
-                .Narrow(r, c) => put_block(fd, r, c, size, rows_at, cols_at, b.at, b.rows, w)?
-                .Medium(r, c) => put_block(fd, r, c, size, rows_at, cols_at, b.at, b.rows, w)?
-                .Wide(r, c) => put_block(fd, r, c, size, rows_at, cols_at, b.at, b.rows, w)?
+                .Narrow(r, c) => put_block(fd, r, c, size, b.start + rows_at, b.start + cols_at, b.at, b.rows, w)?
+                .Medium(r, c) => put_block(fd, r, c, size, b.start + rows_at, b.start + cols_at, b.at, b.rows, w)?
+                .Wide(r, c) => put_block(fd, r, c, size, b.start + rows_at, b.start + cols_at, b.at, b.rows, w)?
                 .InFile(_, _, _) => {}
             }
         }
@@ -272,5 +280,5 @@ pub fn Builder.finish(move b: Builder) -> Quantized fails { orge.Error } {
     if b.broken || b.pass != .Done || b.bins.len() != 1 { fail orge.error("the batches must be added in every pass, with the same rows each time") }
     let bins = b.bins.swap_remove(0) catch { _ => fail orge.error("no bins") }
     let data = orge.data.Dataset.new(orge.data.Matrix.shape(b.rows, b.cols), move b.meta)?
-    Quantized { data, bins }
+    Quantized { data, bins, above: move b.above }
 }

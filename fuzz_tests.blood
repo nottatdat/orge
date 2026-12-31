@@ -164,6 +164,58 @@ test "damaged binary data files" (seed: u64) {
     }
 }
 
+// What a file with bins holds, with the bins in memory or in the file itself.
+priv fn training_of(file: Vec<u8>, map: bool) -> str needs { std.tasks.Tasks } fails { orge.Error } {
+    let (at, len) = orge.binned.place(file, file.len())?
+    let f = orge.binned.parse(std.slice.to_vec(file[at..at + len]), at, file.len())?
+    let bins = file[orge.binned.HEAD..at]
+    let p = small_trees(f.q.bins.max_bin)?
+    let q = if map {
+        f.check_map(bins)?
+        move f.q
+    } else { f.hold(bins)? }
+    let rest = if map { bins } else { bins[0..0] }
+    let t = orge.train.Trainer.quantized(p, q.data, move q.bins, rest)?
+    for _i in 0..3 { t.update(q.data, rest)? }
+    t.model.to_json()?
+}
+
+priv fn expanded(file: Vec<u8>) -> orge.data.Dataset needs { std.tasks.Tasks } fails { orge.Error } {
+    let (at, len) = orge.binned.place(file, file.len())?
+    orge.binned.parse(std.slice.to_vec(file[at..at + len]), at, file.len())?.expand(file[orge.binned.HEAD..at])?
+}
+
+test "files with bins, whole and damaged" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = orge.num.Mt19937.new(seed.to_u32() + 99)
+        let text = ""
+        for i in 0..90u64 { text.push("${i % 2},${["oslo", "lima", "", "rome"][r.next().to_u64() % 4]},${r.next() % 50}.5,${if r.next() % 4 == 0 { "" } else { "${r.next() % 9}" }}\n") }
+        let dense = orge.io.parse_csv(std.bytes.of_str(text), ',', 0, -1, [0])?
+        let (ptr, idx, val): (Vec<u64>, Vec<u32>, Vec<f32>) = ([0], [], [])
+        for i in 0..90u64 {
+            idx.push((i % 11).to_u32())
+            val.push((r.next() % 30).to_f32())
+            ptr.push(idx.len())
+        }
+        let sparse = orge.data.Dataset.new(orge.data.Matrix.csr(ptr, idx, val, 11)?, orge.data.Meta { labels: [(i % 3).to_f32() for i in 0..90u64] })?
+        for d in [dense, sparse] { for most in [256u64, 700, 5] {
+            let q = orge.binned.quantize(d.clone(), most, 0.2)?
+            let file = orge.binned.to_bytes(q, if most == 5 { d.to_bytes()? } else { [] })?
+            let t = orge.train.train(small_trees(most)?, d, 3)?
+            assert training_of(file, false)? == t.to_json()?
+            let x = expanded(file)?
+            assert orge.predict.predict(t, x)? == orge.predict.predict(t, d)?
+            for i in 0..200 {
+                let bad = damage(file.clone(), mut r)
+                let _ = training_of(bad, d.x.is_sparse() && i % 2 == 0) catch { _ => "" }
+                let _ = expanded(bad) catch { _ => continue }
+            }
+        } }
+    }
+}
+
+priv fn small_trees(most: u64) -> orge.param.Params fails { orge.Error } { orge.param.Params.from_config("max_depth=3\nmax_bin=$most")? }
+
 test "a configuration can be written and read back" {
     let p = orge.param.Params.from_config("# comment\nobjective = binary:logistic\neval_metric=auc  # two metrics\neval_metric=logloss\neta=0.25\n")?
     let q = orge.param.Params.from_config(p.to_config())?

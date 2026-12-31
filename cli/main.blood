@@ -11,6 +11,10 @@ commands
   cv          cross-validate
   dump        print a model's trees (format=text|json|dot, stats=1, fmap=FILE)
   convert     write the input as one binary file that loads fast (out=FILE.orgedata), or as XGBoost's (out=FILE.buffer)
+    bins=1                   write the bins that training needs, for max_bin=256, instead of the values: training and prediction then
+                             start much sooner. With batch_mb=N, the data need not fit into memory
+    like=FILE                the same with the cuts of FILE, a file with bins: for evaluation while training on FILE
+    keep_values=1            write the values too, for models with other cuts, cv, and what cannot work with bins
   importance  print feature importance (output=weight|gain|total_gain|cover|total_cover)
   help        print this text
 
@@ -36,6 +40,7 @@ train and cv
   learning_rates=a,b,c       one learning rate per round
   cache=FILE                 external memory: read the data in batches and keep the bins in FILE while training
   batch_mb=N                 size of a batch; without cache=, the bins stay in memory
+  mmap=1                     with data=FILE from convert bins=1 batch_mb=N: train without loading the bins into memory
   checkpoint=DIR             save the model every checkpoint_interval=100 rounds
   folds=3 stratified=1 shuffle=0 cv_seed=N   for cv
   every training parameter of XGBoost, such as objective, max_depth, eta, nthread
@@ -89,6 +94,9 @@ priv struct Input {
     texts: Vec<u64> = []
 }
 
+// Whether other files change what the bins depend on.
+priv fn Input.moves_cuts(i: Input) -> bool { i.weight.len() + i.group.len() + i.qid.len() + i.types.len() > 0 }
+
 priv fn Input.set(mut i: Input, key: str, value: str) -> bool fails { orge.Error } {
     match key {
         "data" => i.data = value.clone()
@@ -137,7 +145,8 @@ priv fn counts(path: str) -> Vec<u64> needs { std.sys.Fs } fails { orge.Error } 
 
 priv fn load(i: Input, threads: u64, cols: u64 = 0) -> orge.data.Dataset needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
     if i.data.len() == 0 { fail orge.error("no data file given: use data=FILE") }
-    let d = if i.data.ends_with(".orgedata") { orge.data.from_bytes(read(i.data)?)? } else if i.data.ends_with(".npy") {
+    if orge.binned.open(i.data)? is .Some(f) { return described(i, f.values(i.data)?)? }
+    described(i, if i.data.ends_with(".orgedata") { orge.data.from_bytes(read(i.data)?)? } else if i.data.ends_with(".npy") {
         orge.data.Dataset.new(orge.io.parse_npy(read(i.data)?)?.to_matrix()?, orge.data.Meta {})?
     } else if i.data.ends_with(".csv") {
         if i.delimiter.len() != 1 { fail orge.error("the delimiter must be one character") }
@@ -146,10 +155,27 @@ priv fn load(i: Input, threads: u64, cols: u64 = 0) -> orge.data.Dataset needs {
     } else {
         let text = read(i.data)?
         if orge.dmatrix.is_binary(text[..]) { orge.dmatrix.read(move text)? } else { provide { orge.Threads(threads) } { orge.io.parse_libsvm_parts(text, cols, i.one_based)? } }
-    }
+    })?
+}
+
+priv fn described(i: Input, move d: orge.data.Dataset) -> orge.data.Dataset needs { std.sys.Fs } fails { orge.Error } {
     let meta = move d.meta
     describe(i, mut meta)?
     orge.data.Dataset.new(move d.x, meta)?
+}
+
+// Data with bins and no values, if other files do not change what the bins depend on.
+priv fn only_bins(i: Input) -> Option<orge.binned.File> needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
+    if i.data.len() == 0 { return .None }
+    if orge.binned.open(i.data)? is .Some(f) {
+        if i.moves_cuts() {
+            if f.has_values() { return .None }
+            fail orge.error("`${i.data}` holds only bins, which depend on the weights, groups and feature types; give those to convert")
+        }
+        f.q.data = described(i, move f.q.data)?
+        return .Some(move f)
+    }
+    .None
 }
 
 // In a file, numbers for a feature that the model knows as text are most likely a mistake. Whoever means the model's codes gives the types.
@@ -206,6 +232,13 @@ priv struct Job {
     base_kb: u64 = 0
     cache: str = ""
     batch: u64 = 0
+    // For convert: write bins, with the cuts of another file, and the values too.
+    bins: bool = false
+    like: str = ""
+    keep_values: bool = false
+    // Train from the file itself.
+    mmap: bool = false
+    max_bin_given: bool = false
 }
 
 priv fn Job.set_held(mut j: Job, key: str, value: str) fails { orge.Error } {
@@ -263,6 +296,14 @@ priv fn Job.set(mut j: Job, key: str, value: str, nested: bool) needs { std.sys.
             j.batch = number(key, value)?
             if j.batch == 0 || j.batch > 65536 { fail orge.error("batch_mb must be from 1 to 65536") }
         }
+        "bins" => j.bins = value == "1"
+        "like" => j.like = value.clone()
+        "keep_values" => j.keep_values = value == "1"
+        "mmap" => j.mmap = value == "1"
+        "max_bin" | "border_count" => {
+            j.params.set(key, value)?
+            j.max_bin_given = true
+        }
         "timing" => j.timing = value == "1"
         "repeat" => j.repeat = number(key, value)?
         _ => j.params.set(key, value)?
@@ -289,16 +330,54 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
             "predict" => predict(j)?
             "cv" => cross_validate(j)?
             "dump" => dump(j)?
-            "convert" => {
-                if j.out.len() == 0 { fail orge.error("no output file given: use out=FILE.orgedata") }
-                let d = load(j.input, j.params.nthread)?
-                save(j.out, if j.out.ends_with(".buffer") { orge.dmatrix.write(d)? } else { d.to_bytes()? })?
-            }
+            "convert" => convert(j)?
             "importance" => importance(j)?
             _ => fail orge.error("unknown command `${args[0]}`; `orge help` lists the commands")
         }
     }
     0
+}
+
+priv fn convert(j: Job) needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
+    if j.out.len() == 0 { fail orge.error("no output file given: use out=FILE.orgedata") }
+    let bins = j.bins || j.like.len() > 0
+    if j.batch > 0 || j.cache.len() > 0 {
+        if !bins || j.like.len() > 0 || j.keep_values || j.cache.len() > 0 { fail orge.error("in batches, convert only makes files with bins=1, without cache, like or keep_values") }
+        return convert_in_batches(j)?
+    }
+    let d = load(j.input, j.params.nthread)?
+    if !bins { return save(j.out, if j.out.ends_with(".buffer") { orge.dmatrix.write(d)? } else { d.to_bytes()? })? }
+    let values: Vec<u8> = if j.keep_values { d.to_bytes()? } else { [] }
+    let q = if j.like.len() > 0 {
+        let f = orge.binned.open(j.like)? ?? fail orge.error("`${j.like}` holds no bins")
+        if j.max_bin_given && j.params.max_bin != f.q.bins.max_bin { fail orge.error("`${j.like}` was made with max_bin=${f.q.bins.max_bin}") }
+        orge.binned.quantize_like(d, f.q, j.params.sparse_threshold)?
+    } else { orge.binned.quantize(d, j.params.max_bin, j.params.sparse_threshold)? }
+    save(j.out, orge.binned.to_bytes(q, values)?)?
+}
+
+priv fn convert_in_batches(j: Job) needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
+    let (source, b) = batches_of(j)?
+    b.leave(orge.binned.HEAD)
+    let part = "${j.out}.part"
+    let fd = std.sys.Fs.open(part, .ReadWriteCreateNew) catch { _ => fail orge.error("cannot create `$part`; it must not exist yet") }
+    let failed: Option<orge.Error> = .None
+    write_bins(move b, move source, fd, j.params.nthread) catch { e => failed = .Some(e) }
+    std.sys.Fs.close(move fd) catch { _ => failed = .Some(orge.error("cannot write `$part`")) }
+    if failed is .None { std.sys.Fs.rename(part, j.out) catch { _ => failed = .Some(orge.error("cannot write `${j.out}`")) } }
+    if failed is .Some(e) {
+        std.sys.Fs.remove(part) catch { _ => {} }
+        fail e
+    }
+}
+
+priv fn write_bins(move b: orge.batches.Builder, move source: orge.io.Source, fd: std.os.Fd, threads: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
+    fill(mut b, mut source, fd, threads)?
+    let q = b.finish()?
+    let (info, size) = (orge.binned.describe(q, true), q.bins.file_len())
+    orge.batches.put(fd, orge.binned.HEAD + size, info)?
+    // Last, so that an unfinished file is not taken for a good one.
+    orge.batches.put(fd, 0, orge.binned.head(size, info.len(), 0))?
 }
 
 priv fn load_model(j: Job) -> orge.model.Model needs { std.sys.Fs } fails { orge.Error } {
@@ -309,9 +388,17 @@ priv fn load_model(j: Job) -> orge.model.Model needs { std.sys.Fs } fails { orge
 priv fn seconds(a: u64, b: u64) -> f64 { (b - a).to_f64() / 1.0e9 }
 
 priv fn train(move j: Job) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { orge.Error } {
-    if j.config_out.len() > 0 { save(j.config_out, std.bytes.of_str(j.params.to_config()))? }
-    if j.cache.len() > 0 || j.batch > 0 { return train_in_batches(j)? }
     let t0 = std.perf.now_ns()
+    let batches = j.cache.len() > 0 || j.batch > 0
+    let binned: Option<orge.binned.File> = if batches { .None } else { only_bins(j.input)? }
+    if binned is .Some(f) { if !j.max_bin_given { j.params.max_bin = f.q.bins.max_bin } }
+    if j.config_out.len() > 0 { save(j.config_out, std.bytes.of_str(j.params.to_config()))? }
+    if batches { return train_in_batches(j)? }
+    if move binned is .Some(f) {
+        let fits = orge.train.takes_bins(j.params) && j.params.max_bin == f.q.bins.max_bin
+        if !fits && !f.has_values() { fail orge.error(if j.params.max_bin == f.q.bins.max_bin { "`${j.input.data}` holds only bins, and these parameters need the values; convert the data with keep_values=1" } else { "`${j.input.data}` was made with max_bin=${f.q.bins.max_bin}, but the parameters say ${j.params.max_bin}" }) }
+        if fits { return train_binned(j, move f, t0)? }
+    } else if j.mmap { fail orge.error("mmap=1 needs a file that convert made with bins=1") }
     let d = load(j.input, j.params.nthread)?
     let cols = d.x.cols()
     let from: Option<orge.model.Model> = if j.model.len() > 0 { .Some(load_model(j)?) } else { .None }
@@ -325,8 +412,29 @@ priv fn train(move j: Job) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } 
     boost(j, move r, cols, [], t0, t1)?
 }
 
-priv fn train_in_batches(j: Job) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { orge.Error } {
-    let t0 = std.perf.now_ns()
+priv fn train_binned(j: Job, move f: orge.binned.File, t0: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { orge.Error } {
+    let from: Option<orge.model.Model> = if j.model.len() > 0 { .Some(load_model(j)?) } else { .None }
+    // The margins to continue from are computed from the bins.
+    if from is .Some(m) { f.check_model(m)? }
+    if !j.mmap {
+        let bytes = f.bins(j.input.data)?
+        return train_quantized(j, f.hold(bytes)?, [], move from, t0)?
+    }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(j.input.data)) catch { _ => fail orge.error("cannot map `${j.input.data}`") }
+    let failed: Option<orge.Error> = .None
+    train_mapped(j, move f, map.view_of(), move from, t0) catch { e => failed = .Some(e) }
+    map.close() catch { _ => {} }
+    if failed is .Some(e) { fail e }
+}
+
+priv fn train_mapped(j: Job, move f: orge.binned.File, file: [u8], move from: Option<orge.model.Model>, t0: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { orge.Error } {
+    if file.len() < orge.binned.HEAD + f.size { fail orge.error("`${j.input.data}` changed while it was read") }
+    let bins = file[orge.binned.HEAD..orge.binned.HEAD + f.size]
+    f.check_map(bins)?
+    train_quantized(j, move f.q, bins, move from, t0)?
+}
+
+priv fn batches_of(j: Job) -> (orge.io.Source, orge.batches.Builder) needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
     let i = j.input
     if i.data.len() == 0 { fail orge.error("no data file given: use data=FILE") }
     if i.texts.len() > 0 { fail orge.error("text_features does not work with batches") }
@@ -339,12 +447,19 @@ priv fn train_in_batches(j: Job) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Ta
     if given { b.describe(move meta) } else if i.weight.len() + i.margin.len() + i.group.len() + i.qid.len() + i.lower.len() + i.upper.len() + i.types.len() + i.names.len() + i.feature_weights.len() > 0 {
         fail orge.error("with batches, other input files need the labels in a file of their own (label=FILE)")
     }
+    (source, b)
+}
+
+priv fn train_in_batches(j: Job) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { orge.Error } {
+    let t0 = std.perf.now_ns()
+    let (source, b) = batches_of(j)?
+    let from: Option<orge.model.Model> = if j.model.len() > 0 { .Some(load_model(j)?) } else { .None }
     if j.cache.len() == 0 {
         while b.next_pass() {
             source.rewind()
             while next(mut source, j.params.nthread)? is .Some(d) { b.add(d)? }
         }
-        return train_quantized(j, move b, [], t0)?
+        return train_quantized(j, b.finish()?, [], move from, t0)?
     }
     let fd = std.sys.Fs.open(j.cache, .ReadWriteCreateNew) catch { _ => fail orge.error("cannot create `${j.cache}`; it must not exist yet") }
     fill(mut b, mut source, fd, j.params.nthread) catch { e => {
@@ -360,7 +475,7 @@ priv fn train_in_batches(j: Job) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Ta
     // The data stays available through the map.
     std.sys.Fs.remove(j.cache) catch { _ => {} }
     let failed: Option<orge.Error> = .None
-    train_quantized(j, move b, map.view_of(), t0) catch { e => failed = .Some(e) }
+    train_filed(j, move b, map.view_of(), move from, t0) catch { e => failed = .Some(e) }
     map.close() catch { _ => {} }
     if failed is .Some(e) { fail e }
 }
@@ -376,10 +491,12 @@ priv fn fill(mut b: orge.batches.Builder, mut source: orge.io.Source, fd: std.os
     }
 }
 
-priv fn train_quantized(j: Job, move b: orge.batches.Builder, file: [u8], t0: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { orge.Error } {
-    let q = b.finish()?
+priv fn train_filed(j: Job, move b: orge.batches.Builder, file: [u8], move from: Option<orge.model.Model>, t0: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { orge.Error } {
+    train_quantized(j, b.finish()?, file, move from, t0)?
+}
+
+priv fn train_quantized(j: Job, move q: orge.batches.Quantized, file: [u8], move from: Option<orge.model.Model>, t0: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { orge.Error } {
     let cols = q.data.x.cols()
-    let from: Option<orge.model.Model> = if j.model.len() > 0 { .Some(load_model(j)?) } else { .None }
     let t1 = std.perf.now_ns()
     boost(j, orge.fit.Run.quantized(j.params, move q, j.options(), file, move from)?, cols, file, t0, t1)?
 }
@@ -409,7 +526,11 @@ priv fn boost(j: Job, move r: orge.fit.Run, cols: u64, file: [u8], t0: u64, t1: 
     let t2 = std.perf.now_ns()
     if j.eval_train { r.watch_train("train") }
     for h in j.held {
-        let d = load(h, j.params.nthread, cols)?
+        let d = if only_bins(h)? is .Some(f) && !f.has_values() {
+            r.trainer.check_cuts(f)?
+            let bytes = f.bins(h.data)?
+            f.expand(bytes)?
+        } else { load(h, j.params.nthread, cols)? }
         check_texts(r.trainer.model, d)?
         r.watch(h.name, move d)?
     }
@@ -430,7 +551,10 @@ priv fn boost(j: Job, move r: orge.fit.Run, cols: u64, file: [u8], t0: u64, t1: 
 priv fn predict(j: Job) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { orge.Error } {
     let t0 = std.perf.now_ns()
     let m = load_model(j)?
-    let d = load(j.input, j.params.nthread, m.features)?
+    let d = if only_bins(j.input)? is .Some(f) && !f.has_values() {
+        let bytes = f.bins(j.input.data)?
+        f.expand_for(bytes, m)?
+    } else { load(j.input, j.params.nthread, m.features)? }
     check_texts(m, d)?
     let t1 = std.perf.now_ns()
     let v = match j.output {

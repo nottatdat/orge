@@ -75,6 +75,20 @@ blood build orge_cli.main --release -o orge
 Files that XGBoost's `DMatrix.save_binary` wrote are recognized under any name but `.npy`, `.csv` and `.orgedata`, and `./orge convert data=train.csv out=train.buffer`
 writes one for XGBoost 3.1 or newer. `out=train.orgedata` writes orge's own format, which is half as large for dense data.
 
+Prepare data once if you train on it often:
+
+```sh
+./orge convert data=train.csv bins=1 out=train.orgedata              # the bins for max_bin=256, a byte per value
+./orge convert data=valid.csv like=train.orgedata out=valid.orgedata # the same cuts, for evaluation
+./orge train data=train.orgedata eval.valid.data=valid.orgedata objective=binary:logistic model_out=model.ubj
+./orge predict model=model.ubj data=valid.orgedata out=predictions.npy
+```
+
+Models and predictions are the same as from the values. Such a file has one `max_bin`, and its weights, groups and feature types are fixed. It
+works with `tree_method=hist` and with models whose thresholds are among its cuts; anything else is an error. `keep_values=1` keeps the values
+in the file as well, which then does for everything. For data larger than memory, convert with `batch_mb=64` and train with `mmap=1`. Do not
+change a file while it is mapped: training may fail or give another model, and if the file gets shorter, the system ends the program.
+
 The first CSV column is the label unless `label_column` says otherwise. `./orge help` lists all commands and options; every training
 parameter of XGBoost is accepted under its own name.
 
