@@ -82,6 +82,8 @@ priv fn steps_of(p: orge.param.Params) -> Vec<Step> fails { orge.Error } {
 /// The margins of quantized training data, from the bins.
 priv fn margins_of(m: orge.model.Model, f: orge.predict.Forest, d: orge.data.Dataset, bins: Vec<orge.bins.Bins>, file: [u8], mut out: Vec<f32>) needs { std.tasks.Tasks } fails { orge.Error } {
     if !d.x.is_hollow() { return f.add_to(d.x, mut out) }
+    // Without trees there is nothing to add, and making values of all bins takes a while.
+    if m.trees.len() == 0 { return }
     let k = m.outputs()
     let at: u64 = 0
     while at < d.x.rows() {
