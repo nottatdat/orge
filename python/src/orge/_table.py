@@ -6,7 +6,7 @@ A category becomes a code: a whole number from 0, stored as a float. `labels` te
 import math
 import sys
 
-from ._np import np, values_of
+from ._np import PLAIN, np, values_of
 from ._lib import F32
 
 
@@ -40,6 +40,8 @@ def read(data, missing=math.nan, cat_features=(), enable_categorical=True):
         columns = [data[:, i] for i in range(data.shape[1])]
     elif len(set(names)) != len(names):
         raise ValueError("the names of the features must differ")
+    elif not len(cat_features) and (whole := _one_type(data)) is not None:
+        return Table(without(numbers(whole), missing), names, [_short_type(whole)] * len(names))
     else:
         columns = _columns_of(data, names)
     cats = feature_indices(cat_features, names, len(columns))
@@ -125,11 +127,30 @@ def names_of(data):
     return None
 
 
+def _one_type(data):
+    """A table as one array if all of its columns are numbers of the same type: quicker than column by column, above all for one row."""
+    if PLAIN or not len(data):
+        return None
+    kind = type(data).__module__.partition(".")[0]
+    types = set(data.dtypes.tolist() if kind == "pandas" else data.dtypes if kind == "polars" and len(data) <= 1000 else ())
+    if len(types) != 1:
+        return None
+    t = types.pop()
+    if not isinstance(t, np.dtype) if kind == "pandas" else not (t.is_integer() or t.is_float()):
+        return None
+    x = data.to_numpy()
+    return x if x.ndim == 2 and x.dtype.kind in "fiub" else None
+
+
+def _short_type(x):
+    return {"b": "i", "f": "float"}.get(x.dtype.kind, "int")
+
+
 def _columns_of(data, names):
     """The columns of a table."""
     kind = type(data).__module__.partition(".")[0]
     if kind == "pandas":
-        return [data.iloc[:, i] for i in range(len(names))]
+        return [column for _, column in data.items()]
     return data.get_columns() if kind == "polars" else list(data.columns)
 
 
@@ -151,10 +172,11 @@ def _column(x, categorical):
         pd = sys.modules["pandas"]
         if isinstance(x.dtype, pd.CategoricalDtype):
             return _coded(x.cat.codes.to_numpy(), x.cat.categories.tolist())
-        if pd.api.types.is_extension_array_dtype(x.dtype) and pd.api.types.is_string_dtype(x.dtype):
+        extension = pd.api.types.is_extension_array_dtype(x.dtype)
+        if pd.api.types.is_string_dtype(x.dtype) if extension else x.dtype == object and pd.api.types.infer_dtype(x, skipna=True) == "string":
             codes, categories = pd.factorize(x)
             return _coded(codes, categories.tolist(), empty_is_missing=True)
-        if pd.api.types.is_extension_array_dtype(x.dtype):
+        if extension:
             if not (pd.api.types.is_numeric_dtype(x.dtype) or pd.api.types.is_bool_dtype(x.dtype)):
                 raise TypeError(f"cannot use a column of type {x.dtype}")
             dtype = "i" if pd.api.types.is_bool_dtype(x.dtype) else "int" if pd.api.types.is_integer_dtype(x.dtype) else "float"
@@ -167,7 +189,7 @@ def _column(x, categorical):
 
 def _number_column(x, categorical, dtype=None):
     if not categorical:
-        return numbers(x), dtype or {"b": "i", "f": "float"}.get(x.dtype.kind, "int"), None
+        return numbers(x), dtype or _short_type(x), None
     if x.dtype.kind not in "fiub":
         raise TypeError(f"cannot use values of type {x.dtype} as categories")
     there = x == x
@@ -181,6 +203,11 @@ def _number_column(x, categorical, dtype=None):
 
 def _object_column(x, categorical):
     """Python objects: categories if any of them is a text, else numbers."""
+    kinds = set(map(type, x))
+    if str in kinds and kinds <= {str, type(None)}:
+        found = [v for v in dict.fromkeys(x) if v]
+        codes = {None: -1, "": -1, **{v: i for i, v in enumerate(found)}}
+        return _coded(np.array(list(map(codes.__getitem__, x)), np.int64), found)
     if not categorical and not any(isinstance(v, (str, bytes)) for v in x):
         return np.array([math.nan if v is None or _is_na(v) else v for v in x], F32), "float", None
     seen = {}
@@ -194,7 +221,12 @@ def _polars_column(x, categorical):
         categories = x.cat.get_categories()
         return _coded(values_of(x.to_physical().cast(pl.Int64).fill_null(-1)), categories.to_list())
     if x.dtype in (pl.String, pl.Categorical):
-        return _object_column(x.to_list(), True)
+        if len(x) < 1000 or not hasattr(x, "replace_strict"):  # The latter came with 1.0.
+            return _object_column(x.to_list(), True)
+        x = x.cast(pl.String)
+        found = [v for v in x.unique(maintain_order=True).to_list() if v]
+        codes = x.replace_strict(pl.Series(found, dtype=pl.String), pl.Series(range(len(found)), dtype=pl.Int64), default=-1, return_dtype=pl.Int64)
+        return _coded(values_of(codes), found)
     if not (x.dtype.is_numeric() or x.dtype == pl.Boolean):
         raise TypeError(f"cannot use a column of type {x.dtype}")
     dtype = "i" if x.dtype == pl.Boolean else "int" if x.dtype.is_integer() else "float"
