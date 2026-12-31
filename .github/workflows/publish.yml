@@ -1,0 +1,31 @@
+# Puts the wheel of a GitHub release on PyPI. Started by hand: Actions, "Publish to PyPI", Run workflow, or
+#   gh workflow run publish.yml -f tag=v0.1.0
+# The wheel is the tested file of the release; nothing is built here. PyPI trusts this file by its name, so there is no token.
+name: Publish to PyPI
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag of the release, such as v0.1.0"
+        required: true
+
+permissions: {}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Get the wheel of the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.whl' --dir dist
+          ls dist/orge-"${TAG#v}"-*.whl
+          sha256sum dist/*
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
