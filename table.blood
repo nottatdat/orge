@@ -12,6 +12,8 @@ pub struct Roles {
     features: Vec<str> = []
     /// Whether the label, the weight and the query id may be absent, as for prediction.
     lenient: bool = false
+    /// Whether a small file may hold very many rows.
+    any_size: bool = false
 }
 
 /// A column's name, and for a member of a nested column the name of the outermost one.
@@ -19,7 +21,7 @@ pub struct Roles {
 pub struct Field { name: str, top: str, text: bool = false, problem: str = "" }
 
 /// The places of the features and of the label, the weight and the query id.
-pub struct Plan { features: Vec<u64>, sides: Vec<Option<u64>>, names: Vec<str> }
+pub struct Plan { features: Vec<u64>, sides: Vec<Option<u64>>, names: Vec<str>, any_size: bool }
 
 /// The place of the column with this name or, without one, number.
 pub fn find(fields: Vec<Field>, name: str) -> Option<u64> {
@@ -78,7 +80,7 @@ pub fn Roles.plan(r: Roles, fields: Vec<Field>) -> Plan fails { orge.Error } {
     if features.len() == 0 { fail orge.error("the file has no column that is left as a feature") }
     let names: Vec<str> = [fields[i].name.clone() for i in features]
     for name in twice { if names.contains(name) { fail orge.error("two columns are called `$name`") } }
-    Plan { features, sides, names }
+    Plan { features, sides, names, any_size: r.any_size }
 }
 
 /// Part of a column: numbers with NaN for missing values, or codes of the texts in `words`, which come in the order of their first use.
@@ -419,8 +421,9 @@ pub fn File.read(f: File, plan: Plan, from: u64, to: u64) -> orge.data.Dataset n
     for (k, _slot, _part) in wanted { if fields[k].problem.len() > 0 { fail orge.error("the column `${fields[k].name}` ${fields[k].problem}, which cannot be used; leave it out with ignore=${fields[k].top}") } }
     let rows: u64 = 0
     for g in from..to { rows += f.rows(g) }
+    if rows >= 1u64 << 32 { fail orge.error("the file has $rows rows, too many") }
     // A small file can claim any number of rows.
-    if rows >= 1u64 << 32 || rows * wanted.len() > std.num.max(134217728, 256 * f.size()) { fail orge.error("the file claims $rows rows, too many for its size") }
+    if !plan.any_size && rows * wanted.len() > std.num.max(134217728, 256 * f.size()) { fail orge.error("the file claims $rows rows, a lot for its size; if you trust it, add any_size=1") }
     let (unit, dictionaries): (str, Vec<Option<Column>>) = match f {
         .Parquet(_) => ("row group", [])
         .Arrow(a) => ("record batch", a.dictionaries([w.0 for w in wanted])?)

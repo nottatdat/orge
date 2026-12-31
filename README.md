@@ -101,6 +101,8 @@ Values become numbers of 32 bits like all data in orge:
 - a member of a struct is a column of its own, such as `address.city`
 - lists, maps, unions and binary data cannot be used; the error names the column, and `ignore` leaves it out
 
+A small file that claims very many rows is refused; `any_size=1` reads it all the same, such as one with long runs of equal values.
+
 Not supported: Brotli, LZO and the LZ4 of old Parquet files, encryption, Feather version 1.
 Parquet, Arrow and CSV files also work in batches (`batch_mb`, `cache`) if all features are numbers; Parquet and Arrow files then come in whole row groups.
 
@@ -120,6 +122,20 @@ Parquet, Arrow and CSV files also work in batches (`batch_mb`, `cache`) if all f
 
 Files that XGBoost's `DMatrix.save_binary` wrote are recognized under any name but those in the table, and `./orge convert data=train.csv out=train.buffer`
 writes one for XGBoost 3.1 or newer. `out=train.orgedata` writes orge's own format, which is half as large for dense data.
+
+Prepare data once if you train on it often:
+
+```sh
+./orge convert data=train.parquet label_column=price bins=1 out=train.orgedata # the bins for max_bin=256, a byte per value
+./orge convert data=valid.parquet label_column=price like=train.orgedata out=valid.orgedata # the same cuts, for evaluation
+./orge train data=train.orgedata eval.valid.data=valid.orgedata objective=binary:logistic model_out=model.ubj
+./orge predict model=model.ubj data=valid.orgedata out=predictions.npy
+```
+
+Models and predictions are the same as from the values. Such a file has one `max_bin`, and its weights, groups and feature types are fixed. It
+works with `tree_method=hist` and with models whose thresholds are among its cuts; anything else is an error. `keep_values=1` keeps the values
+in the file as well, which then does for everything. For data larger than memory, convert with `batch_mb=64` and train with `mmap=1`. Do not
+change a file while it is mapped: training may fail or give another model, and if the file gets shorter, the system ends the program.
 
 Without `header=1`, the first CSV column is the label unless `label_column` says otherwise. `./orge help` lists all commands and options; every training
 parameter of XGBoost is accepted under its own name.

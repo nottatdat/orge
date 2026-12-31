@@ -1,0 +1,383 @@
+/// Data files that hold bins: what training reads, made once.
+///
+/// A file starts with 64 bytes: the letters `orgebins`, the version, then where three parts lie. All numbers there are 64-bit, little-endian.
+/// - The bins, from byte 64 on, laid out as [[orge.bins.Store]] says, so that they can be used from a memory map. Dense data: for every block
+///   its columns one after the other, one, two or four bytes per bin; before them the block row by row if the file was made in batches.
+///   Sparse data: the numbers of the bins, four bytes each.
+/// - The description, a UBJSON document: the shape, the cuts, and everything in [[orge.data.Meta]].
+/// - The values themselves as an `.orgedata` file, or nothing.
+///
+/// Files are untrusted. [[File.hold]] and [[File.expand]] check every bin, [[File.check_map]] those of a memory map.
+namespace orge.binned
+
+const MAGIC: str = "orgebins"
+const VERSION: u64 = 1
+pub const HEAD: u64 = 64
+const CHUNK: u64 = 4096
+
+/// Whether a file's first bytes say that it holds bins.
+pub fn is_binned(data: [u8]) -> bool {
+    if data.len() < MAGIC.len() { return false }
+    for i in 0..MAGIC.len() { if data[i] != MAGIC.byte(i) { return false } }
+    true
+}
+
+/// A file whose bins are not loaded yet: those in `q` say where they are.
+pub struct File {
+    q: orge.batches.Quantized
+    /// Whether the blocks are also there row by row, which training from a memory map needs.
+    by_row: bool
+    /// How many bytes the bins take.
+    size: u64
+    priv values_at: u64
+    priv values_len: u64
+}
+
+// ---- Writing ----
+
+/// The first bytes of a file with `size` bytes of bins.
+pub fn head(size: u64, info: u64, values: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(HEAD)
+    out.push_str(MAGIC)
+    for x in [VERSION, HEAD + size, info, HEAD + size + info, values] { out.push_u64_le(x) }
+    while out.len() < HEAD { out.push(0) }
+    out
+}
+
+/// The description of quantized data.
+pub fn describe(q: orge.batches.Quantized, by_row: bool) -> Vec<u8> {
+    let b = q.bins
+    let fields: Vec<orge.doc.Field> = [
+        orge.doc.field("rows", .Int(b.rows.to_i64()))
+        orge.doc.field("cols", .Int(b.cols.to_i64()))
+        orge.doc.field("max_bin", .Int(b.max_bin.to_i64()))
+        orge.doc.field("by_row", .Bool(by_row))
+        orge.doc.field("sparse", .Bool(b.is_sparse()))
+        orge.doc.field("cut_ptrs", .Longs([v.to_i64() for v in b.cuts.ptrs]))
+        orge.doc.field("cuts", .Floats(b.cuts.values.clone()))
+        orge.doc.field("missing", .Bytes([if x { 1u8 } else { 0u8 } for x in b.has_missing]))
+        orge.doc.field("above", .Bytes([if x { 1u8 } else { 0u8 } for x in q.above]))
+        orge.doc.field("row_ptrs", .Longs([v.to_i64() for v in b.row_ptrs]))
+    ]
+    for f in move q.data.meta.fields() { fields.push(move f) }
+    orge.doc.to_ubjson(.Object(fields))
+}
+
+/// The file for data that was quantized in memory. `values` is empty or what [[orge.data.Dataset.to_bytes]] gives.
+pub fn to_bytes(q: orge.batches.Quantized, values: Vec<u8> = []) -> Vec<u8> fails { orge.Error } {
+    if q.bins.needs_file() { fail orge.error("the bins must be in memory") }
+    let info = describe(q, false)
+    let size = 4 * q.bins.entries.len()
+    for x in q.bins.blocks { size += q.bins.rows * x.features.len() * width_of(x) }
+    let out: Vec<u8> = Vec.with_capacity(HEAD + size + info.len() + values.len())
+    out.append_copy(head(size, info.len(), values.len()))
+    for v in q.bins.entries { out.push_u32_le(v) }
+    for x in q.bins.blocks {
+        match x.store {
+            .Narrow(_, c) => out.append_copy(c)
+            .Medium(_, c) => { for v in c { out.push_u16_le(v) } }
+            .Wide(_, c) => { for v in c { out.push_u32_le(v) } }
+            .InFile(_, _, _) => {}
+        }
+    }
+    out.append_copy(info)
+    out.append_copy(values)
+    out
+}
+
+priv fn width_of(x: orge.bins.Block) -> u64 {
+    match x.store {
+        .Narrow(_, _) => 1
+        .Medium(_, _) => 2
+        .Wide(_, _) => 4
+        .InFile(size, _, _) => size
+    }
+}
+
+// Every feature's number of values and its largest one.
+priv fn tops(x: orge.data.Matrix) -> (Vec<u64>, Vec<f32>) {
+    let (present, top) = (Vec.filled<u64>(x.cols(), 0u64), Vec.filled<f32>(x.cols(), -std.f32.INFINITY))
+    for r in 0..x.rows() {
+        if x.is_sparse() {
+            let (c, v) = (x.row_indices(r), x.row_values(r))
+            for k in 0..c.len() {
+                present[c[k].to_u64()] += 1
+                if v[k] > top[c[k].to_u64()] { top[c[k].to_u64()] = v[k] }
+            }
+        } else {
+            let v = x.dense_values()[r * x.cols()..(r + 1) * x.cols()]
+            for f in 0..v.len() {
+                if v[f].is_nan() { continue }
+                present[f] += 1
+                if v[f] > top[f] { top[f] = v[f] }
+            }
+        }
+    }
+    (present, top)
+}
+
+/// The features with a value that no cut is above. Rows without weight do not count for the cuts, so theirs may be.
+pub fn above(x: orge.data.Matrix, meta: orge.data.Meta, cuts: orge.bins.Cuts) -> Vec<bool> {
+    let free = false
+    for w in meta.weights { if w == 0.0f32 { free = true } }
+    if !free { return [] }
+    let top = tops(x).1
+    [!meta.is_cat(f) && top[f] >= cuts.of(f)[cuts.bins(f) - 1] for f in 0..x.cols()]
+}
+
+/// Quantizes data for a file.
+pub fn quantize(move d: orge.data.Dataset, max_bin: u64, sparse_threshold: f64) -> orge.batches.Quantized needs { std.tasks.Tasks } fails { orge.Error } {
+    if d.x.is_hollow() { fail orge.error("the data holds no values") }
+    if d.x.rows() == 0 { fail orge.error("the data has no rows") }
+    let bins = orge.bins.build(d.x, d.meta, max_bin, sparse_threshold)?
+    let above = above(d.x, d.meta, bins.cuts)
+    let data = orge.data.Dataset.new(orge.data.Matrix.shape(d.x.rows(), d.x.cols()), move d.meta)?
+    orge.batches.Quantized { data, bins, above }
+}
+
+/// Quantizes data with the cuts of another file, for evaluation while training on that file. Values above the last cut get a bin of their
+/// own, so that every tree of the training still sees on which side of a cut they are.
+pub fn quantize_like(move d: orge.data.Dataset, like: orge.batches.Quantized, sparse_threshold: f64) -> orge.batches.Quantized needs { std.tasks.Tasks } fails { orge.Error } {
+    let meta = move d.meta
+    let cols = d.x.cols()
+    if cols != like.bins.cols { fail orge.error("the data has $cols features, the file whose cuts it should take ${like.bins.cols}") }
+    if meta.feature_names.len() != 0 && like.data.meta.feature_names.len() != 0 && meta.feature_names != like.data.meta.feature_names { fail orge.error("the features have other names than in the file whose cuts they should take") }
+    if meta.feature_types.len() != 0 { for f in 0..cols { if meta.is_cat(f) != like.data.meta.is_cat(f) { fail orge.error("feature $f is categorical in only one of the two files") } } }
+    let maps = orge.codes.translate(like.data.meta.categories, meta.categories, .Refused)?
+    let x = if maps.len() == 0 { move d.x } else { d.x.recode(maps)? }
+    meta.categories = like.data.meta.categories.clone()
+    meta.feature_types = like.data.meta.feature_types.clone()
+    let (present, top) = tops(x)
+    let cuts = orge.bins.Cuts { ptrs: [0], values: [] }
+    for f in 0..cols {
+        let own = like.bins.cuts.of(f)
+        for v in own { cuts.values.push(v) }
+        if like.data.meta.is_cat(f) {
+            for r in 0..x.rows() {
+                let v = x.at(r, f)
+                if !v.is_nan() && (!orge.bins.valid_category(v) || v.to_u64() >= own.len()) { fail orge.error("feature $f has the category $v, which the file with the cuts does not have") }
+            }
+        } else if top[f] >= own[own.len() - 1] { cuts.values.push(std.f32.INFINITY) }
+        cuts.ptrs.push(cuts.values.len().to_u32())
+    }
+    let bins = orge.bins.quantize(x, meta, cuts, present, sparse_threshold, like.bins.max_bin)?
+    orge.batches.Quantized { data: orge.data.Dataset.new(orge.data.Matrix.shape(x.rows(), cols), meta)?, bins, above: [] }
+}
+
+// ---- Reading ----
+
+priv fn long(data: [u8], at: u64) -> u64 {
+    let x: u64 = 0
+    for i in 0..8u64 { x = x | (data[at + i].to_u64() << (8 * i)) }
+    x
+}
+
+/// Where the description lies in a file of `size` bytes, from its first [[HEAD]] bytes: start and length.
+pub fn place(data: [u8], size: u64) -> (u64, u64) fails { orge.Error } {
+    if data.len() < HEAD || !is_binned(data) { fail orge.error("this is not a file with bins") }
+    if long(data, 8) != VERSION { fail orge.error("the file with bins has version ${long(data, 8)}; this orge reads version $VERSION") }
+    let (at, len) = (long(data, 16), long(data, 24))
+    let (values_at, values_len) = (long(data, 32), long(data, 40))
+    if at < HEAD || at > size || len > size - at || values_at != at + len || values_len != size - values_at { fail orge.error("the file with bins is incomplete") }
+    (at, len)
+}
+
+/// Reads the description. `at` and `size` are where it starts and how long the file is.
+pub fn parse(move info: Vec<u8>, at: u64, size: u64) -> File needs { std.tasks.Tasks } fails { orge.Error } {
+    let values_at = at + info.len()
+    let d = orge.doc.parse_ubjson(move info)?
+    let rows = d.at("rows")?.count(0xffff_fffe)?
+    let cols = d.at("cols")?.count(0x7fff_ffff)?
+    let max_bin = d.at("max_bin")?.count(0x7fff_ffff)?
+    let (by_row, sparse) = (d.at("by_row")?.boolean()?, d.at("sparse")?.boolean()?)
+    if rows == 0 || cols == 0 || max_bin < 2 { fail orge.error("the file with bins has no rows or features") }
+    let meta = orge.data.Meta.from_doc(d, cols)?
+    let cuts = cuts_from(d, meta, cols)?
+    let missing = flags(d, "missing", cols)?
+    let above = flags(d, "above", if d.at("above")?.len() == 0 { 0 } else { cols })?
+    // Every bin takes at least a byte.
+    if !sparse && rows > (at - HEAD) / cols { fail orge.error("the file with bins is incomplete") }
+    let bins = orge.bins.layout(meta, cuts, missing, sparse, max_bin, rows, by_row)?
+    if sparse {
+        let ptrs = orge.data.whole(d, "row_ptrs", 0x7fff_ffff_ffff_ffff)?
+        if ptrs.len() != rows + 1 || ptrs[0] != 0 { fail orge.error("the file with bins has ${ptrs.len()} row offsets for $rows rows") }
+        for r in 0..rows { if ptrs[r + 1] < ptrs[r] || ptrs[r + 1] - ptrs[r] > cols { fail orge.error("the row offsets of the file with bins are wrong at row $r") } }
+        if ptrs[rows] > (at - HEAD) / 4 { fail orge.error("the file with bins is incomplete") }
+        bins.row_ptrs = ptrs
+    }
+    if bins.file_len(by_row) != at - HEAD { fail orge.error("the file has ${at - HEAD} bytes of bins, expected ${bins.file_len(by_row)}") }
+    let data = orge.data.Dataset.new(orge.data.Matrix.shape(rows, cols), meta)?
+    File { q: orge.batches.Quantized { data, bins, above }, by_row, size: at - HEAD, values_at, values_len: size - values_at }
+}
+
+priv fn flags(d: orge.doc.Value, key: str, n: u64) -> Vec<bool> fails { orge.Error } {
+    let x = d.at(key)?.ints()?
+    if x.len() != n { fail orge.error("`$key` in the file with bins has ${x.len()} entries, expected $n") }
+    [v != 0 for v in x]
+}
+
+priv fn cuts_from(d: orge.doc.Value, meta: orge.data.Meta, cols: u64) -> orge.bins.Cuts fails { orge.Error } {
+    let (ptrs, values) = ([v.to_u32() for v in orge.data.whole(d, "cut_ptrs", 0x7fff_ffff)?], d.at("cuts")?.floats()?)
+    if ptrs.len() != cols + 1 || ptrs[0] != 0 || ptrs[cols].to_u64() != values.len() { fail orge.error("the cuts in the file with bins do not fit its features") }
+    for f in 0..cols {
+        let (a, b) = (ptrs[f].to_u64(), ptrs[f + 1].to_u64())
+        if b <= a || b > values.len() { fail orge.error("the cuts of feature $f in the file with bins are invalid") }
+        for i in a..b {
+            let good = if meta.is_cat(f) { values[i] == (i - a).to_f32() } else { (i == a || values[i] > values[i - 1]) && values[i] > -std.f32.MAX && (values[i].is_finite() || i + 1 == b) }
+            if !good { fail orge.error("the cuts of feature $f in the file with bins are invalid") }
+        }
+    }
+    orge.bins.Cuts { ptrs, values }
+}
+
+priv fn read_part(path: str, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { orge.Error } {
+    let out = orge.io.read_part(path, at, len)?.0
+    if out.len() != len { fail orge.error("`$path` changed while it was read") }
+    out
+}
+
+/// Opens a file, or gives nothing if it is one of another kind.
+pub fn open(path: str) -> Option<File> needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
+    // A pipe cannot be read from a given place. It cannot hold bins either.
+    let (first, size) = orge.io.read_part(path, 0, HEAD) catch { _ => return .None }
+    if !is_binned(first) { return .None }
+    let (at, len) = place(first, size)?
+    .Some(parse(read_part(path, at, len)?, at, size)?)
+}
+
+/// Whether the file also holds the values.
+pub fn File.has_values(f: File) -> bool { f.values_len > 0 }
+
+pub fn File.values(f: File, path: str) -> orge.data.Dataset needs { std.sys.Fs } fails { orge.Error } {
+    if f.values_len == 0 { fail orge.error("`$path` holds only bins, but this needs the values; convert the data with keep_values=1") }
+    let d = orge.data.from_bytes(read_part(path, f.values_at, f.values_len)?)?
+    if d.x.rows() != f.q.bins.rows || d.x.cols() != f.q.bins.cols { fail orge.error("the values in `$path` do not belong to its bins") }
+    d
+}
+
+pub fn File.bins(f: File, path: str) -> Vec<u8> needs { std.sys.Fs } fails { orge.Error } { read_part(path, HEAD, f.size)? }
+
+/// Loads the bins into memory. `bytes` are those of [[File.bins]].
+pub fn File.hold(move f: File, bytes: [u8]) -> orge.batches.Quantized needs { std.tasks.Tasks } fails { orge.Error } {
+    f.check(bytes)?
+    f.q.bins.hold(bytes)
+    move f.q
+}
+
+/// Checks bins that stay in a memory map. If someone changes the file later, training may fail or give another model; if someone shortens
+/// it, the system ends the program.
+pub fn File.check_map(f: File, bytes: [u8]) needs { std.tasks.Tasks } fails { orge.Error } {
+    if !f.by_row && !f.q.bins.is_sparse() { fail orge.error("the file has its bins only column by column; training from a memory map needs one that was made with batch_mb") }
+    f.check(bytes)?
+    if f.q.bins.is_sparse() { return }
+    let b = f.q.bins
+    for x in b.blocks { if x.store is .InFile(size, rows_at, cols_at) {
+        let w = x.features.len()
+        let (by_row, by_col) = (orge.bins.Filed { file: bytes, size, at: rows_at }, orge.bins.Filed { file: bytes, size, at: cols_at })
+        let starts: Vec<u64> = [r for r in 0..b.rows if r % CHUNK == 0]
+        let good = std.tasks.par_map_dynamic(starts, 1, { from =>
+            let to = if from + CHUNK < b.rows { from + CHUNK } else { b.rows }
+            let same = true
+            for k in 0..w { for r in from..to { if orge.bins.Reader.bin(by_row, r * w + k) != orge.bins.Reader.bin(by_col, k * b.rows + r) { same = false } } }
+            same
+        })
+        for ok in good { if !ok { fail orge.error("the rows and the columns of the file with bins differ") } }
+    } }
+}
+
+// Whether every bin exists.
+priv fn File.check(f: File, bytes: [u8]) needs { std.tasks.Tasks } fails { orge.Error } {
+    let b = f.q.bins
+    if bytes.len() != f.size { fail orge.error("the file with bins is incomplete") }
+    if b.is_sparse() {
+        let owner = b.cuts.owners()
+        let all = orge.bins.Filed { file: bytes, size: 4, at: 0 }
+        let starts: Vec<u64> = [r for r in 0..b.rows if r % CHUNK == 0]
+        let good = std.tasks.par_map_dynamic(starts, 1, { from =>
+            let ok = true
+            for r in from..if from + CHUNK < b.rows { from + CHUNK } else { b.rows } {
+                // The features of a row ascend.
+                let next: u32 = 0
+                for i in b.row_ptrs[r]..b.row_ptrs[r + 1] {
+                    let e = orge.bins.Reader.bin(all, i)
+                    if e >= owner.len() || owner[e] < next { ok = false } else { next = owner[e] + 1 }
+                }
+            }
+            ok
+        })
+        for ok in good { if !ok { fail orge.error("the file with bins has a row with invalid bins") } }
+        return
+    }
+    for x in b.blocks { if x.store is .InFile(size, _, at) {
+        let columns: Vec<u64> = [k for k in 0..x.features.len()]
+        let tops = std.tasks.par_map_dynamic(columns, 1, { k => largest(bytes[at + k * b.rows * size..at + (k + 1) * b.rows * size], size) })
+        for k in 0..tops.len() {
+            let c = x.features[k].to_u64()
+            if tops[k] >= b.cuts.bins(c) + (if b.has_missing[c] { 1u64 } else { 0u64 }) { fail orge.error("feature $c has the bin ${tops[k]} in the file, which does not exist") }
+        }
+    } }
+}
+
+@overflow(wrap)
+priv fn largest(bytes: [u8], size: u64) -> u64 {
+    if size == 1 {
+        let top: u8 = 0
+        for x in bytes { top = if x > top { x } else { top } }
+        return top.to_u64()
+    }
+    let all = orge.bins.Filed { file: bytes, size, at: 0 }
+    let top: u64 = 0
+    for i in 0..bytes.len() / size { top = std.num.max(top, orge.bins.Reader.bin(all, i)) }
+    top
+}
+
+// ---- Bins as values ----
+
+/// Data that the given model treats like the original, or an error if the bins cannot tell: a threshold of the model has to be a cut.
+pub fn File.expand_for(move f: File, bytes: [u8], m: orge.model.Model) -> orge.data.Dataset needs { std.tasks.Tasks } fails { orge.Error } {
+    f.check_model(m)?
+    f.expand(bytes)?
+}
+
+/// Whether the bins tell everything about the data that the model asks for.
+pub fn File.check_model(f: File, m: orge.model.Model) fails { orge.Error } {
+    if m.booster == .GbLinear || !m.encoder.is_empty() { fail orge.error("the file holds only bins, but linear models and target statistics need the values; convert the data with keep_values=1") }
+    let (b, meta): (view orge.bins.Bins, view orge.data.Meta) = (f.q.bins, f.q.data.meta)
+    if m.features != b.cols { fail orge.error("the data has ${b.cols} features, the model ${m.features}") }
+    if m.feature_names.len() != 0 && meta.feature_names.len() != 0 && m.feature_names != meta.feature_names { fail orge.error("the features of the file have other names than in the model, or another order; make the file with like=") }
+    for t in m.trees {
+        for n in 0..t.left.len() {
+            if t.is_leaf(n) || meta.is_cat(t.feature[n].to_u64()) { continue }
+            let c = t.feature[n].to_u64()
+            let own = b.cuts.of(c)
+            let i = std.slice.partition_point(own, { v => v < t.cond[n] })
+            if t.is_cat[n] || i == own.len() || own[i] != t.cond[n] || (i + 1 == own.len() && f.q.above.len() > 0 && f.q.above[c]) {
+                fail orge.error("the file holds only bins, and the model splits feature $c at ${t.cond[n]}, which is not one of its cuts; use the values, or a file made with like= and the file that the model was trained on")
+            }
+        }
+    }
+}
+
+/// One number for every bin, on the same side of each cut as the values in it. Categories keep their codes.
+pub fn File.expand(move f: File, bytes: [u8]) -> orge.data.Dataset needs { std.tasks.Tasks } fails { orge.Error } {
+    f.check(bytes)?
+    let b = f.q.bins
+    let tables: Vec<Vec<f32>> = [b.cuts.stand_ins(c, f.q.data.meta.is_cat(c)) for c in 0..b.cols]
+    let x = if b.is_sparse() {
+        let (owner, all) = (b.cuts.owners(), orge.bins.Filed { file: bytes, size: 4, at: 0 })
+        let entries: Vec<u32> = [orge.bins.Reader.bin(all, i).to_u32() for i in 0..b.row_ptrs[b.rows]]
+        orge.data.Matrix.csr(b.row_ptrs, [owner[e.to_u64()] for e in entries], [tables[owner[e.to_u64()].to_u64()][(e - b.cuts.ptrs[owner[e.to_u64()].to_u64()]).to_u64()] for e in entries], b.cols)?
+    } else {
+        let out = Vec.filled<f32>(b.rows * b.cols, std.f32.NAN)
+        std.tasks.par_for_chunks_mut(mut out, CHUNK * b.cols) { i, mut part =>
+            let n = part.len() / b.cols
+            for x in b.blocks { if x.store is .InFile(size, _, at) { for k in 0..x.features.len() {
+                let c = x.features[k].to_u64()
+                let bins = orge.bins.Filed { file: bytes[at + (k * b.rows + i * CHUNK) * size..at + (k * b.rows + i * CHUNK + n) * size], size, at: 0 }
+                for r in 0..n { part[r * b.cols + c] = tables[c][orge.bins.Reader.bin(bins, r)] }
+            } } }
+        }
+        orge.data.Matrix.dense(out, b.rows, b.cols)?
+    }
+    orge.data.Dataset.new(x, move f.q.data.meta)?
+}

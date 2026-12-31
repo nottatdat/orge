@@ -179,6 +179,17 @@ for e, more in (("parquet", []), ("arrow", []), ("csv", ["header=1"])):
     if e == "csv": write("train", t.slice(0, cut).drop_columns(["kind"]))
     orge("train", f"data={T}train.{e}", *roles, "ignore=q" if more else "ignore=q,kind", "batch_mb=1", *o, f"model_out={T}b.{e}.json")
 load = lambda f: open(T + f, "rb").read()
+# Files with bins, made from each format. Later data takes the cuts, and its columns are found by name.
+write("train", t.slice(0, cut))
+for e, more, text in (("parquet", [], []), ("arrow", [], []), ("csv", ["header=1"], ["text_features=kind"])):
+    roles = ["label_column=price", "weight_column=w", *more]
+    orge("convert", f"data={T}train.{e}", *roles, *text, "ignore=q", "bins=1", f"out={T}{e}.orgedata")
+    for name in ("test", "mixed"):
+        orge("convert", f"data={T}{name}.{e}", *roles, f"like={T}{e}.orgedata", f"out={T}{name}.{e}.orgedata"); orge("predict", f"model={T}{e}.json", f"data={T}{name}.{e}.orgedata", f"out={T}bins.npy")
+        report(f"{e}: prediction from bins, {name}", (np.load(T + "bins.npy") == np.load(f"{T}test.{e}.npy")).all())
+    told = orge("train", f"data={T}{e}.orgedata", f"eval.data={T}test.{e}.orgedata", *o, f"model_out={T}bins.json"); report(f"{e}: the same model from bins", load("bins.json") == load(f"{e}.json") and told == say[e], told)
+    s = orge("convert", f"data={T}short.{e}", *more, f"like={T}{e}.orgedata", f"out={T}none.orgedata", fails=True); report(f"{e}: missing features for bins", "`a`, `c`" in s, s)
+    orge("convert", f"data={T}mixed.{e}", *more, *text, "ignore=q", "bins=1", f"out={T}other.orgedata"); s = orge("predict", f"model={T}{e}.json", f"data={T}other.orgedata", fails=True); report(f"{e}: another order in a file with bins", "another order" in s, s)
 report("the same model from Parquet, Arrow and CSV", load("parquet.json") == load("csv.json") == load("arrow.json") and say["parquet"] == say["csv"] == say["arrow"], str(say))
 report("the same ranking model", load("q.parquet.json") == load("q.csv.json") == load("q.arrow.json"))
 orge("train", f"data={T}X.npy", f"label={T}y.npy", f"weight={T}w.npy", "feature_names=a,b,c", *o, f"model_out={T}npy.json")

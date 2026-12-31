@@ -359,11 +359,90 @@ pub fn Bins.needs_file(b: Bins) -> bool {
 }
 
 /// How long the file must be.
-pub fn Bins.file_len(b: Bins) -> u64 {
+pub fn Bins.file_len(b: Bins, by_row: bool = true) -> u64 {
     if b.entries_in_file { return 4 * b.row_ptrs[b.rows] }
     let n: u64 = 0
-    for x in b.blocks { if x.store is .InFile(size, _, _) { n += 2 * size * b.rows * x.features.len() } }
+    for x in b.blocks { if x.store is .InFile(size, _, _) { n += (if by_row { 2u64 } else { 1u64 }) * size * b.rows * x.features.len() } }
     n
+}
+
+/// Bins that lie in a file: the blocks one after the other, each first row by row, if `by_row`, and then column by column. Sparse data
+/// still needs its `row_ptrs`, which has only the first one.
+pub fn layout(meta: orge.data.Meta, move cuts: Cuts, move has_missing: Vec<bool>, sparse: bool, max_bin: u64, rows: u64, by_row: bool) -> Bins needs { std.tasks.Tasks } fails { orge.Error } {
+    let all = quantize_part(orge.data.Matrix.dense([], 0, has_missing.len())?, meta, cuts, has_missing, sparse, max_bin)
+    all.rows = rows
+    all.entries_in_file = sparse
+    let at: u64 = 0
+    for x in mut all.blocks {
+        let size: u64 = match x.store {
+            .Narrow(_, _) => 1
+            .Medium(_, _) => 2
+            _ => 4
+        }
+        let n = rows * x.features.len() * size
+        let columns = if by_row { at + n } else { at }
+        x.store = .InFile(size, at, columns)
+        at = columns + n
+    }
+    all
+}
+
+/// Loads bins that lie in a file. Only the columns are read; the rows are made from them.
+pub fn Bins.hold(mut b: Bins, file: [u8]) needs { std.tasks.Tasks } {
+    if b.entries_in_file {
+        let all = Filed { file, size: 4, at: 0 }
+        b.entries = [all.bin(i).to_u32() for i in 0..b.row_ptrs[b.rows]]
+        b.entries_in_file = false
+    }
+    let rows = b.rows
+    for x in mut b.blocks { if x.store is .InFile(size, _, at) {
+        let n = rows * x.features.len()
+        let bytes = file[at..at + n * size]
+        x.store = if size == 1 {
+            let cols = std.slice.to_vec(bytes)
+            Store.Narrow(turned(cols, rows), cols)
+        } else if size == 2 {
+            let cols: Vec<u16> = [Filed { file: bytes, size, at: 0 }.bin(i).to_u16() for i in 0..n]
+            Store.Medium(turned(cols, rows), cols)
+        } else {
+            let cols: Vec<u32> = [Filed { file: bytes, size, at: 0 }.bin(i).to_u32() for i in 0..n]
+            Store.Wide(turned(cols, rows), cols)
+        }
+    } }
+}
+
+// Columns as rows.
+priv fn turned<T: Slot + std.Copy + std.Portable + std.Storable>(cols: Vec<T>, rows: u64) -> Vec<T> needs { std.tasks.Tasks } {
+    let w = cols.len() / rows
+    let out = Vec.filled<T>(cols.len(), Slot.of(0))
+    std.tasks.par_for_chunks_mut(mut out, w * ROW_CHUNK) { i, mut part =>
+        let n = part.len() / w
+        let from: u64 = 0
+        // Few enough rows to stay in the first cache.
+        while from < n {
+            let to = if from + 256 < n { from + 256 } else { n }
+            for k in 0..w {
+                let c = cols[k * rows + i * ROW_CHUNK + from..k * rows + i * ROW_CHUNK + to]
+                for r in 0..c.len() { part[(from + r) * w + k] = Slot.of(Slot.index(c[r])) }
+            }
+            from = to
+        }
+    }
+    out
+}
+
+/// The feature that every bin belongs to, by the bin's number among those of all features.
+pub fn Cuts.owners(c: Cuts) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(c.values.len())
+    for f in 0..c.ptrs.len() - 1 { for _i in 0..c.bins(f) { out.push(f.to_u32()) } }
+    out
+}
+
+/// What stands for each bin of a feature, and NaN for a missing value: the numbers of [[Bins.rows_between]].
+pub fn Cuts.stand_ins(c: Cuts, f: u64, cat: bool) -> Vec<f32> {
+    let out: Vec<f32> = [c.value_in(f, i, cat) for i in 0..c.bins(f)]
+    out.push(std.f32.NAN)
+    out
 }
 
 // The value that stands for a bin: it falls on the same side of every cut as the values in it.

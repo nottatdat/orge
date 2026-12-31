@@ -392,12 +392,7 @@ pub const FILE_VERSION: i64 = 1
 /// The data as one binary file, which loads faster than text: the counterpart of XGBoost's `save_binary`, in orge's own format.
 pub fn Dataset.to_bytes(d: Dataset) -> Vec<u8> fails { orge.Error } {
     if d.x.is_hollow() { fail orge.error("quantized data cannot be saved") }
-    let labels: Vec<orge.doc.Value> = [match c {
-        .Empty => orge.doc.Value.Null
-        .Strings(s) => orge.doc.Value.List([orge.doc.text(t) for t in s])
-        .Numbers(v, kind) => orge.doc.Value.Object([orge.doc.field("type", .Int(kind)), orge.doc.field("values", .Longs(v.clone()))])
-    } for c in d.meta.categories.columns]
-    orge.doc.to_ubjson(.Object([
+    let fields: Vec<orge.doc.Field> = [
         orge.doc.field("format", orge.doc.text("orge-data"))
         orge.doc.field("version", .Int(FILE_VERSION))
         orge.doc.field("rows", .Int(d.x.rows.to_i64()))
@@ -406,21 +401,35 @@ pub fn Dataset.to_bytes(d: Dataset) -> Vec<u8> fails { orge.Error } {
         orge.doc.field("values", .Floats(d.x.values.clone()))
         orge.doc.field("indptr", .Longs([v.to_i64() for v in d.x.indptr]))
         orge.doc.field("indices", .Ints([v.to_i64() for v in d.x.indices]))
-        orge.doc.field("labels", .Floats(d.meta.labels.clone()))
-        orge.doc.field("label_cols", .Int(d.meta.label_cols.to_i64()))
-        orge.doc.field("weights", .Floats(d.meta.weights.clone()))
-        orge.doc.field("base_margin", .Floats(d.meta.base_margin.clone()))
-        orge.doc.field("group_ptr", .Longs([v.to_i64() for v in d.meta.group_ptr]))
-        orge.doc.field("lower_bound", .Floats(d.meta.lower_bound.clone()))
-        orge.doc.field("upper_bound", .Floats(d.meta.upper_bound.clone()))
-        orge.doc.field("feature_weights", .Floats(d.meta.feature_weights.clone()))
-        orge.doc.field("feature_names", .List([orge.doc.text(s) for s in d.meta.feature_names]))
-        orge.doc.field("feature_types", .List([orge.doc.text(t.name()) for t in d.meta.feature_types]))
-        orge.doc.field("categories", .List(labels))
-    ]))
+    ]
+    for f in move d.meta.fields() { fields.push(move f) }
+    orge.doc.to_ubjson(.Object(fields))
 }
 
-priv fn whole(d: orge.doc.Value, key: str, max: u64) -> Vec<u64> fails { orge.Error } {
+/// Everything in a document's fields, for a file.
+pub fn Meta.fields(m: Meta) -> Vec<orge.doc.Field> {
+    let labels: Vec<orge.doc.Value> = [match c {
+        .Empty => orge.doc.Value.Null
+        .Strings(s) => orge.doc.Value.List([orge.doc.text(t) for t in s])
+        .Numbers(v, kind) => orge.doc.Value.Object([orge.doc.field("type", .Int(kind)), orge.doc.field("values", .Longs(v.clone()))])
+    } for c in m.categories.columns]
+    [
+        orge.doc.field("labels", .Floats(m.labels.clone()))
+        orge.doc.field("label_cols", .Int(m.label_cols.to_i64()))
+        orge.doc.field("weights", .Floats(m.weights.clone()))
+        orge.doc.field("base_margin", .Floats(m.base_margin.clone()))
+        orge.doc.field("group_ptr", .Longs([v.to_i64() for v in m.group_ptr]))
+        orge.doc.field("lower_bound", .Floats(m.lower_bound.clone()))
+        orge.doc.field("upper_bound", .Floats(m.upper_bound.clone()))
+        orge.doc.field("feature_weights", .Floats(m.feature_weights.clone()))
+        orge.doc.field("feature_names", .List([orge.doc.text(s) for s in m.feature_names]))
+        orge.doc.field("feature_types", .List([orge.doc.text(t.name()) for t in m.feature_types]))
+        orge.doc.field("categories", .List(labels))
+    ]
+}
+
+/// The whole numbers from 0 to `max` in a list of a document.
+pub fn whole(d: orge.doc.Value, key: str, max: u64) -> Vec<u64> fails { orge.Error } {
     let out: Vec<u64> = []
     for v in d.at(key)?.ints()? {
         if v < 0 || v.to_u64() > max { fail orge.error("`$key` has the entry $v, which is out of range") }
@@ -443,6 +452,11 @@ pub fn from_bytes(move bytes: Vec<u8>) -> Dataset fails { orge.Error } {
         if m.rows != rows { fail orge.error("the data file has ${m.rows} rows of values, but names $rows") }
         m
     } else { Matrix.dense(values, rows, cols)? }
+    Dataset.new(move x, Meta.from_doc(d, cols)?)?
+}
+
+/// Reads what [[Meta.fields]] gave.
+pub fn Meta.from_doc(d: orge.doc.Value, cols: u64) -> Meta fails { orge.Error } {
     let meta = Meta {
         labels: d.at("labels")?.floats()?, label_cols: d.at("label_cols")?.count(0x7fff_ffff)?, weights: d.at("weights")?.floats()?,
         base_margin: d.at("base_margin")?.floats()?, group_ptr: [v.to_u32() for v in whole(d, "group_ptr", 0xffff_fffe)?],
@@ -469,5 +483,5 @@ pub fn from_bytes(move bytes: Vec<u8>) -> Dataset fails { orge.Error } {
         if labels is .Numbers(_, kind) { if kind < 9 || kind > 16 { fail orge.error("the categories of feature $f have the unknown type $kind") } }
         meta.categories.columns.push(labels)
     }
-    Dataset.new(move x, move meta)?
+    meta
 }

@@ -12,6 +12,7 @@ One package, `orge`; one namespace per file group.
 | `num`, `fmt`, `doc`, `io` | numeric helpers and mt19937; number formats; JSON and UBJSON; `.npy`, CSV and LibSVM files |
 | `dmatrix` | XGBoost's binary data files |
 | `table`, `parquet`, `arrow`, `unpack` | columns by name and their roles, stored numbers, texts as categories, reading in parallel; the two formats; Snappy and LZ4 |
+| `binned` | files with bins: the layout, checks, and bins as values |
 | `limit` | `max_categories`: which categories count, and their attribute in model files |
 | `data`, `codes` | `Matrix` (dense with NaN as missing, or CSR), `Meta` (labels, weights, groups, bounds); labels behind category codes |
 | `sketch`, `bins`, `batches` | weighted quantiles; the quantized matrix; building it from batches, in memory or in a mapped file |
@@ -76,7 +77,7 @@ Written from the formats' own descriptions, not from other readers.
 - **Quotation marks in CSV** are looked for only where a part of the text could start: a fast search finds the next mark, and most files have none.
 - **Files are not trusted.** Counts are checked against the bytes that are there. Three limits stop small files that claim to be huge: 256 cells per byte of the file, 1024 bytes per
   compressed byte, and 256 bytes of different texts per byte, each with some room for small files.
-  A hostile file can thus still use some hundred times its size, which real files with long runs may need.
+  A hostile file can thus still use some hundred times its size, which real files with long runs may need. `any_size=1` lifts the first limit.
 
 ## Prediction
 One forest layout serves a single row and large batches. A node's likelier child follows it in memory, missing values are looked up as an infinity

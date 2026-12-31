@@ -29,6 +29,7 @@ Unless noted, trees and margins equal XGBoost's exactly or within 1e-5 on the te
 | `.npy` reader | done | T Z | orge only |
 | quantized matrix, built from batches | done | B P | |
 | external memory (`ExtMemQuantileDMatrix`) | done | B | the bins are in one file that is mapped into memory |
+| quantized matrix in a file, `ref=` for its cuts | done | Z B | `convert bins=1` and `like=`; XGBoost cannot save a `QuantileDMatrix`. From the command line and Blood, not from Python |
 | external memory with `approx` (`SparsePageDMatrix`) | partial | | train with `hist`; other methods refuse such data |
 | row selection (`slice`) | done | P R | |
 | binary matrix file (`save_binary`) | done | Z R | orge's own format, and XGBoost's: files of 1.7 to 3.5 are read, and those written load in 3.1 and newer. From the command line and Blood, not from Python |
