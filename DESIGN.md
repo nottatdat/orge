@@ -90,6 +90,8 @@ External memory: the bins lie in one file that is mapped read-only. Every functi
 - **In a file the limit is the attribute `orge_max_categories`**, such as `255;0:3:1,5,7`: the limit, then feature, number of codes and codes for each feature
   without labels. A file whose attribute does not fit its trees is refused. Without the attribute the file is an ordinary model on the same codes.
 - **`min_child_rows` keeps a third number per bin, apart from the pairs of gradient and hessian** (`grow.Column`, `single.Counted`). The default path has its own loops without it, so it costs nothing when it is off.
+  With dense bins in memory, rows are counted only for the column of a node's best split (`single.Lazy`, `grow.Grower.settle`). If a child has too few rows, that column is searched again with counts, and the node chooses once more.
+  Most splits need not even that: a side whose hessians add up to more than `min_child_rows` times the largest hessian of a row has enough rows.
 - **Symmetric trees have their own trainer** (`symmetric`), with column-major bins of one byte. Each candidate keeps its histogram from level to
   level and only the smaller side is added up again. The finished tree is an ordinary `Tree`, so everything after training is shared.
 - **The other growers** get the statistics as ready columns, from one random order, before the first round.

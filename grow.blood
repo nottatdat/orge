@@ -13,7 +13,8 @@ pub struct Grown { tree: orge.tree.Tree, leaves: Vec<Leaf> }
 
 /// What a node knows about its gradients: sums, bounds, gain, leaf weights and the best split found so far.
 pub trait NodeState {
-    /// The state of a root whose gradients add up to `sums`, one per target. If rows are counted, one more has their number as `g`.
+    /// The state of a root whose gradients add up to `sums`, one per target. If rows are counted, one more has their number as `g`, and
+    /// as `h` the largest hessian of a row, or 0 if some rows do not count.
     fn root(sums: Vec<orge.split.Stat>, reg: orge.split.Reg) -> Self
     /// Tries all splits on one feature and keeps the best one.
     fn search(mut s: Self, rules: Rules, c: Column)
@@ -27,9 +28,21 @@ pub trait NodeState {
     fn children(mut s: Self, rules: Rules) -> (Self, Self)
     /// The sum of all hessians.
     fn hessian(s: Self) -> f64
+    /// The feature of the best split if the numbers of rows on its sides are not known yet.
+    fn doubt(_s: Self) -> Option<u32> { .None }
+    /// The best allowed split of that feature, given the number of rows in each of its bins, and how many of them go left.
+    fn recounted(_s: Self, _rules: Rules, _c: Column, _counts: [f64]) -> (orge.split.Candidate, f64) { (orge.split.Candidate {}, 0.0) }
+    /// Takes this split for the one that was in doubt.
+    fn correct(mut _s: Self, _f: Fix) {}
+    /// Takes note that the node has this many rows, whether they count or not.
+    fn hold(mut _s: Self, _rows: u64) {}
     /// Puts the node's weights into those of the tree, which has one per node and target.
     fn write(s: Self, node: u64, mut weights: Vec<f32>)
 }
+
+/// The best split of `feature` that leaves enough rows on both sides, and how many go left.
+@derive(Copy)
+pub struct Fix { feature: u32, best: orge.split.Candidate, left: f64 }
 
 /// One feature's part of a node's histogram. The bins of the first target start at `at`, those of the next one `apart` later.
 /// If rows are counted, there is one target, and the counts of its bins start at `apart + at / 2`.
@@ -95,8 +108,11 @@ pub struct Input {
     part: u64
 }
 
+/// Whether a column of bins can be read on its own at little cost. The rows of a child are then counted for the best split only.
+pub fn by_column(b: orge.bins.Bins) -> bool { !b.is_sparse() && !b.needs_file() }
+
 // Whether histograms also have the number of rows in every bin.
-priv fn Input.counts(x: Input) -> bool { x.p.min_child_rows > 0 }
+priv fn Input.counts(x: Input) -> bool { x.p.min_child_rows > 0 && !by_column(x.b) }
 
 priv fn Input.targets(x: Input) -> u64 { x.gpair.len() / (2 * x.b.rows) }
 
@@ -423,7 +439,7 @@ priv fn Eval.run<S: NodeState>(mut t: Eval<S>, b: orge.bins.Bins, rules: Rules, 
         let _ = std.slice.copy_from(mut t.small[k * len..(k + 1) * len], own[0].out[strip.lo..strip.hi])
         for i in 1..parts { add_into(mut t.small[k * len..(k + 1) * len], own[i].out[strip.lo..strip.hi]) }
     }
-    if rules.min_rows > 0.0 {
+    if t.small.len() > builds.len() / parts * len {
         let from = b.hist_len(strip.block)
         let (lo, hi) = (from + strip.lo / 2, from + strip.hi / 2)
         let _ = std.slice.copy_from(mut t.small[len..len + len / 2], builds[0].out[lo..hi])
@@ -629,11 +645,57 @@ priv fn Grower.evaluate<S: NodeState + std.Clone + std.Storable>(mut g: Grower, 
             NodeState.offer(mut pairs[pair].big.state, move t.big_state)
         }
     }
+    if x.p.min_child_rows > 0 && !counts {
+        let each: Vec<u64> = []
+        for i in 0..if root { 1u64 } else { 2 * pairs.len() } {
+            let doubt = if i % 2 == 0 { NodeState.doubt(pairs[i / 2].small.state) } else { NodeState.doubt(pairs[i / 2].big.state) }
+            if doubt is .Some(_) { each.push(i) }
+        }
+        let fixes = std.tasks.par_map_dynamic(each, 1, { i => if i % 2 == 0 { g.settle(x, rules, pairs[i / 2].small) } else { g.settle(x, rules, pairs[i / 2].big) } })
+        for k in 0..fixes.len() {
+            let i = each[k]
+            for f in fixes[k] { if i % 2 == 0 { NodeState.correct(mut pairs[i / 2].small.state, f) } else { NodeState.correct(mut pairs[i / 2].big.state, f) } }
+        }
+    }
     cover
 }
 
+// Counts rows until the best split of a node is known to leave enough of them on both sides. Most often the first one does.
+priv fn Grower.settle<S: NodeState + std.Clone + std.Storable>(g: Grower, x: Input, rules: Rules, n: Node<S>) -> Vec<Fix> from {} {
+    let state = n.state.clone()
+    let out: Vec<Fix> = []
+    while NodeState.doubt(state) is .Some(feature) {
+        let c = g.column(x.b, feature, n.hist) ?? break
+        let (best, left) = NodeState.recounted(state, rules, c, bin_counts(x.b, feature.to_u64(), n.segments, x.pairs_of(0)))
+        let fix = Fix { feature, best, left }
+        NodeState.correct(mut state, fix)
+        out.push(fix)
+    }
+    out
+}
+
+// The number of rows in every bin of feature `f`, whose bins are in memory column by column.
+priv fn bin_counts(b: orge.bins.Bins, f: u64, segments: Vec<Segment>, gpair: [f32]) -> Vec<f64> {
+    let out = Vec.filled<f64>(b.cuts.bins(f) + 1, 0.0)
+    let from = b.places[f].column.to_u64() * b.rows
+    let to = from + b.rows
+    for s in segments {
+        match b.blocks[b.places[f].block.to_u64()].store {
+            .Narrow(_, bins) => count_column<u8>(bins[from..to], s.rows[0..s.len], gpair, mut out)
+            .Medium(_, bins) => count_column<u16>(bins[from..to], s.rows[0..s.len], gpair, mut out)
+            .Wide(_, bins) => count_column<u32>(bins[from..to], s.rows[0..s.len], gpair, mut out)
+            .InFile(_, _, _) => {}
+        }
+    }
+    // Rows without a value.
+    let _ = out.try_pop()
+    out
+}
+
+priv fn count_column<T: orge.bins.Slot>(bins: [T], rows: [u32], gpair: [f32], mut out: [f64]) { for r in rows { out[orge.bins.Slot.index(bins[r.to_u64()])] += weighs(gpair, r.to_u64()) } }
+
 // The root's sums: for complete data XGBoost adds up the first feature's bins, otherwise all gradients. Its cover adds up the rounded hessians.
-priv fn root_sums(x: Input, builds: Vec<Build>, mut cover: f32) -> Vec<orge.split.Stat> {
+priv fn root_sums(x: Input, builds: Vec<Build>, mut cover: f32) -> Vec<orge.split.Stat> needs { std.tasks.Tasks } {
     let b = x.b
     let complete = !b.is_sparse()
     for m in b.has_missing { if m { complete = false } }
@@ -656,11 +718,23 @@ priv fn root_sums(x: Input, builds: Vec<Build>, mut cover: f32) -> Vec<orge.spli
         cover += sum.h.to_f32()
         sums.push(sum)
     }
-    if x.counts() {
+    if x.p.min_child_rows > 0 {
         let grads = x.pairs_of(0)
-        let rows: f64 = 0.0
-        for r in 0..b.rows { rows += weighs(grads, r) }
-        sums.push(orge.split.Stat { g: rows, h: 0.0 })
+        let starts: Vec<u64> = [i for i in 0..(b.rows + MIN_PART - 1) / MIN_PART]
+        let seen = std.tasks.par_map_dynamic(starts, 1, { i =>
+            let (rows, top) = (0.0f64, 0.0f32)
+            for r in i * MIN_PART..if (i + 1) * MIN_PART < b.rows { (i + 1) * MIN_PART } else { b.rows } {
+                rows += weighs(grads, r)
+                if grads[2 * r + 1] > top { top = grads[2 * r + 1] }
+            }
+            (rows, top)
+        })
+        let (rows, top) = (0.0f64, 0.0f32)
+        for s in seen {
+            rows += s.0
+            if s.1 > top { top = s.1 }
+        }
+        sums.push(orge.split.Stat { g: rows, h: if rows == b.rows.to_f64() { top.to_f64() } else { 0.0 } })
     }
     sums
 }
@@ -686,18 +760,23 @@ pub fn mask_of(allowed: Vec<u32>, features: u64, path: Vec<u32>, groups: Vec<Vec
 priv fn Grower.categories<S: NodeState>(g: Grower, b: orge.bins.Bins, n: Node<S>) -> Vec<u32> {
     let c = NodeState.best(n.state)
     if c.kind == .Numeric { return [] }
-    let f = c.feature.to_u64()
+    let bins = b.cuts.bins(c.feature.to_u64())
+    // A one-hot split needs no order, and sorting thousands of categories takes long.
+    if c.kind == .OneHot { return c.categories(bins, []) }
+    let own = g.column(b, c.feature, n.hist) ?? return []
+    c.categories(bins, NodeState.order(n.state, own))
+}
+
+// The part of a feature in the histograms of a node.
+priv fn Grower.column(g: Grower, b: orge.bins.Bins, feature: u32, hist: Vec<Vec<f64>>) -> Option<Column> {
+    let f = feature.to_u64()
     let at = b.hist_offset(f)
     let block = if b.is_sparse() { 0u64 } else { b.places[f].block.to_u64() }
     for s in 0..g.strips.len() {
         let t = g.strips[s]
-        if t.block != block || at < t.lo || at >= t.hi { continue }
-        let bins = b.cuts.bins(f)
-        // A one-hot split needs no order, and sorting thousands of categories takes long.
-        if c.kind == .OneHot { return c.categories(bins, []) }
-        return c.categories(bins, NodeState.order(n.state, Column { feature: c.feature, cuts: b.cuts.of(f), missing: b.has_missing[f], hist: n.hist[s], at: at - t.lo, apart: t.hi - t.lo }))
+        if t.block == block && at >= t.lo && at < t.hi { return .Some(Column { feature, cuts: b.cuts.of(f), missing: b.has_missing[f], hist: hist[s], at: at - t.lo, apart: t.hi - t.lo }) }
     }
-    []
+    .None
 }
 
 // Routes the rows of the nodes in `batch` to new children and finds the best splits of those, unless `open` says that no more splits follow.
@@ -775,17 +854,24 @@ priv fn Grower.make_children<S: NodeState + std.Clone + std.Storable>(mut g: Gro
 }
 
 // The children of `n`, given their rows.
-priv fn split_node<S: NodeState>(mut n: Node<S>, rules: Rules, move ls: Vec<Segment>, move rs: Vec<Segment>, part: u64) -> (Node<S>, Node<S>) {
+priv fn split_node<S: NodeState + std.Storable>(mut n: Node<S>, rules: Rules, move ls: Vec<Segment>, move rs: Vec<Segment>, part: u64) -> (Node<S>, Node<S>) {
     let feature = NodeState.best(n.state).feature
     let path = n.path.clone()
     if rules.groups.len() != 0 && !path.contains(feature) { path.push(feature) }
     let (left, right) = NodeState.children(mut n.state, rules)
+    NodeState.hold(mut left, held(ls))
+    NodeState.hold(mut right, held(rs))
     (child(n.depth + 1, move left, move ls, part, path.clone()), child(n.depth + 1, move right, move rs, part, move path))
 }
 
-priv fn child<S>(depth: u64, move state: S, move segments: Vec<Segment>, part: u64, move path: Vec<u32>) -> Node<S> {
+priv fn held(segments: Vec<Segment>) -> u64 {
     let count: u64 = 0
     for s in segments { count += s.len }
+    count
+}
+
+priv fn child<S>(depth: u64, move state: S, move segments: Vec<Segment>, part: u64, move path: Vec<u32>) -> Node<S> {
+    let count = held(segments)
     Node { depth, state, segments: tidy(move segments, count, part), count, path }
 }
 

@@ -43,21 +43,9 @@ impl orge.grow.NodeState for Counted {
     fn root(sums: Vec<orge.split.Stat>, reg: orge.split.Reg) -> Counted { Counted { one: orge.grow.NodeState.root(sums, reg), rows: if sums.len() > 1 { sums[1].g } else { 0.0 } } }
 
     fn search(mut s: Counted, rules: orge.grow.Rules, c: orge.grow.Column) {
-        let f = c.feature.to_u64()
         let n = c.cuts.len()
         let from = c.apart + c.at / 2
-        let x = Search { node: orge.split.Search { sum: s.one.sum, gain: s.one.gain, bounds: s.one.bounds, reg: rules.reg }, constraint: rules.constraint(f), least: rules.min_rows, rows: s.rows,
-            feature: c.feature, hist: c.hist[c.at..c.at + 2 * n], counts: c.hist[from..from + n] }
-        if rules.is_cat[f] {
-            if n < rules.reg.max_cat_to_onehot { x.one_hot(mut s) } else {
-                let order = orge.split.sort_categories(x.hist, n)
-                x.sorted(order, true, mut s)
-                x.sorted(order, false, mut s)
-            }
-            return
-        }
-        x.numeric(c.cuts, true, mut s)
-        if c.missing && total(x.counts) != s.rows { x.numeric(c.cuts, false, mut s) }
+        search_counted(rules, c, c.hist[from..from + n], mut s)
     }
 
     fn offer(mut s: Counted, move o: Counted) {
@@ -78,6 +66,138 @@ impl orge.grow.NodeState for Counted {
     fn hessian(s: Counted) -> f64 { s.one.sum.h }
 
     fn write(s: Counted, node: u64, mut weights: Vec<f32>) { weights[node] = s.one.weight }
+}
+
+priv fn search_counted(rules: orge.grow.Rules, c: orge.grow.Column, counts: [f64], mut s: Counted) {
+    let (f, n) = (c.feature.to_u64(), c.cuts.len())
+    let x = Search { node: orge.split.Search { sum: s.one.sum, gain: s.one.gain, bounds: s.one.bounds, reg: rules.reg }, constraint: rules.constraint(f), least: rules.min_rows, rows: s.rows,
+        feature: c.feature, hist: c.hist[c.at..c.at + 2 * n], counts }
+    if rules.is_cat[f] {
+        if n < rules.reg.max_cat_to_onehot { x.one_hot(mut s) } else {
+            let order = orge.split.sort_categories(x.hist, n)
+            x.sorted(order, true, mut s)
+            x.sorted(order, false, mut s)
+        }
+        return
+    }
+    x.numeric(c.cuts, true, mut s)
+    if c.missing && total(counts) != s.rows { x.numeric(c.cuts, false, mut s) }
+}
+
+// ---- Rows counted for the best splits only ----
+
+// The best split of every feature as if children needed no rows, which is at least as good as the best one that is allowed. So the
+// node's best split is the allowed one if it has enough rows. Otherwise its feature is searched again with counted rows.
+// Many splits need no counting: a side whose hessians add up to more than `min_rows` times the largest one, `top`, has enough rows.
+// `top` is 0 if some rows do not count, because the number of rows of the children is then not that of their list.
+priv struct Lazy { one: One, rows: f64, top: f64, found: Vec<Found> = [] }
+
+// `left` is the number of rows on the left, [[UNKNOWN]], or [[ENOUGH]] on both sides.
+@derive(Copy)
+priv struct Found { best: orge.split.Candidate, left: f64 }
+
+priv const UNKNOWN: f64 = -1.0
+priv const ENOUGH: f64 = -2.0
+
+// Finds what [[orge.split.Search.numeric]] finds for a feature without missing values if no constraint or penalty changes the weights,
+// but computes the gains of four thresholds at a time. `s` has no split yet.
+@overflow(wrap)
+priv fn One.quick(mut s: One, reg: orge.split.Reg, c: orge.grow.Column) {
+    let n = c.cuts.len()
+    let hist = c.hist[c.at..c.at + 2 * n]
+    let (lambda, own) = (std.simd.f64x4.splat(reg.lambda.to_f64()), std.simd.f64x4.splat(s.gain))
+    let (tg, th) = (std.simd.f64x4.splat(s.sum.g), std.simd.f64x4.splat(s.sum.h))
+    // Hessians must be above 0 as well.
+    let least = std.simd.f64x4.splat(std.num.max(reg.min_child_weight.to_f64(), std.f64.from_bits(1)))
+    let end = std.simd.f64x2.splat(0.0)
+    let best = orge.split.Candidate {}
+    let last: [f64; 8] = [0.0; 8]
+    let i: u64 = 0
+    while i < n {
+        if i + 4 > n { for k in 0..2 * (n - i) { last[k] = hist[2 * i + k] } }
+        let some = if i + 4 > n { last[..] } else { hist[2 * i..2 * i + 8] }
+        let x0 = std.simd.f64x2.add(end, std.simd.f64x2.load_slice(some, 0))
+        let x1 = std.simd.f64x2.add(x0, std.simd.f64x2.load_slice(some, 2))
+        let x2 = std.simd.f64x2.add(x1, std.simd.f64x2.load_slice(some, 4))
+        end = std.simd.f64x2.add(x2, std.simd.f64x2.load_slice(some, 6))
+        let lg = std.simd.f64x4.from_array([std.simd.f64x2.lane(x0, 0), std.simd.f64x2.lane(x1, 0), std.simd.f64x2.lane(x2, 0), std.simd.f64x2.lane(end, 0)])
+        let lh = std.simd.f64x4.from_array([std.simd.f64x2.lane(x0, 1), std.simd.f64x2.lane(x1, 1), std.simd.f64x2.lane(x2, 1), std.simd.f64x2.lane(end, 1)])
+        let (rg, rh) = (std.simd.f64x4.sub(tg, lg), std.simd.f64x4.sub(th, lh))
+        let (ql, qr) = (std.simd.f64x4.div(std.simd.f64x4.mul(lg, lg), std.simd.f64x4.add(lh, lambda)), std.simd.f64x4.div(std.simd.f64x4.mul(rg, rg), std.simd.f64x4.add(rh, lambda)))
+        let gains = std.simd.f64x4.sub(std.simd.f64x4.add(ql, qr), own)
+        let good = std.simd.boolx4.bitmask(gains > std.simd.f64x4.splat(best.gain.to_f64())) & std.simd.boolx4.bitmask(std.simd.f64x4.min(lh, rh) >= least)
+        if good != 0 { for k in 0..4 {
+            let gain = std.simd.f64x4.lane(gains, k).to_f32()
+            if (good >> k.to_u32()) & 1 == 0 || !(gain > best.gain) || gain.is_infinite() || i + k >= n { continue }
+            let l = orge.split.Stat { g: std.simd.f64x4.lane(lg, k), h: std.simd.f64x4.lane(lh, k) }
+            best = orge.split.Candidate { gain, feature: c.feature, cond: c.cuts[i + k], at: (i + k).to_u32() + 1, left: l, right: s.sum.minus(l) }
+        } }
+        i += 4
+    }
+    s.best = best
+}
+
+priv fn Lazy.choose(mut s: Lazy) {
+    s.one.best = orge.split.Candidate {}
+    for f in s.found { s.one.best.offer(f.best) }
+}
+
+// The rows on the left of the best split.
+priv fn Lazy.left(s: Lazy) -> f64 {
+    for f in s.found { if f.best.feature == s.one.best.feature { return f.left } }
+    0.0
+}
+
+impl orge.grow.NodeState for Lazy {
+    fn root(sums: Vec<orge.split.Stat>, reg: orge.split.Reg) -> Lazy { Lazy { one: orge.grow.NodeState.root(sums, reg), rows: if sums.len() > 1 { sums[1].g } else { 0.0 }, top: if sums.len() > 1 { sums[1].h } else { 0.0 } } }
+
+    fn search(mut s: Lazy, rules: orge.grow.Rules, c: orge.grow.Column) {
+        if s.rows < 2.0 * rules.min_rows { return }
+        s.one.best = orge.split.Candidate {}
+        let reg = rules.reg
+        if !c.missing && !rules.is_cat[c.feature.to_u64()] && !reg.monotone && reg.alpha == 0.0f32 && reg.max_delta_step == 0.0f32 { s.one.quick(reg, c) } else { orge.grow.NodeState.search(mut s.one, rules, c) }
+        let b = s.one.best
+        // The factor is for the rounding of the sums.
+        let least = rules.min_rows * s.top * 1.000001
+        let enough = s.top > 0.0 && b.left.h >= least && b.right.h >= least
+        if b.gain > 0.0f32 { s.found.push(Found { best: b, left: if enough { ENOUGH } else { UNKNOWN } }) }
+    }
+
+    fn offer(mut s: Lazy, move o: Lazy) {
+        s.found.append_copy(o.found)
+        s.choose()
+    }
+
+    fn best(s: Lazy) -> orge.split.Candidate { orge.grow.NodeState.best(s.one) }
+
+    fn order(s: Lazy, c: orge.grow.Column) -> Vec<u32> { orge.grow.NodeState.order(s.one, c) }
+
+    fn children(mut s: Lazy, rules: orge.grow.Rules) -> (Lazy, Lazy) {
+        let left = s.left()
+        let (l, r) = orge.grow.NodeState.children(mut s.one, rules)
+        (Lazy { one: l, rows: left, top: s.top }, Lazy { one: r, rows: s.rows - left, top: s.top })
+    }
+
+    fn hessian(s: Lazy) -> f64 { s.one.sum.h }
+
+    fn doubt(s: Lazy) -> Option<u32> { if orge.grow.NodeState.best(s).gain > 0.0f32 && s.left() == UNKNOWN { .Some(s.one.best.feature) } else { .None } }
+
+    fn recounted(s: Lazy, rules: orge.grow.Rules, c: orge.grow.Column, counts: [f64]) -> (orge.split.Candidate, f64) {
+        let own = Counted { one: One { sum: s.one.sum, bounds: s.one.bounds, gain: s.one.gain, weight: s.one.weight }, rows: s.rows }
+        search_counted(rules, c, counts, mut own)
+        (own.one.best, own.left)
+    }
+
+    fn correct(mut s: Lazy, x: orge.grow.Fix) {
+        for i in 0..s.found.len() { if s.found[i].best.feature == x.feature { s.found[i] = Found { best: x.best, left: x.left } } }
+        // A feature without an allowed split is out.
+        s.found = [f for f in s.found if f.best.gain > 0.0f32]
+        s.choose()
+    }
+
+    fn hold(mut s: Lazy, rows: u64) { if s.top > 0.0 { s.rows = rows.to_f64() } }
+
+    fn write(s: Lazy, node: u64, mut weights: Vec<f32>) { weights[node] = s.one.weight }
 }
 
 priv fn total(xs: [f64]) -> f64 {
@@ -195,7 +315,7 @@ priv fn Search.sorted(s: Search, order: Vec<u32>, forward: bool, mut n: Counted)
 pub fn grow(mut g: orge.grow.Grower, b: orge.bins.Bins, file: [u8], meta: orge.data.Meta, gpair: [f32], p: orge.param.Params, rate: f32, mut columns: orge.sample.Columns, mut rng: orge.num.Mt19937) -> orge.grow.Grown needs { std.tasks.Tasks } {
     let part = if p.grow_policy == .LossGuide { orge.grow.SMALL_PART } else { orge.grow.MIN_PART }
     let x = orge.grow.Input { b, file, meta, gpair, p, features: columns.of_tree(), part }
-    let grown = if p.min_child_rows > 0 { g.grow<Counted>(x, 1, mut columns, mut rng) } else { g.grow<One>(x, 1, mut columns, mut rng) }
+    let grown = if p.min_child_rows == 0 { g.grow<One>(x, 1, mut columns, mut rng) } else if orge.grow.by_column(b) { g.grow<Lazy>(x, 1, mut columns, mut rng) } else { g.grow<Counted>(x, 1, mut columns, mut rng) }
     for n in 0..grown.tree.nodes() { if grown.tree.is_leaf(n) { grown.tree.cond[n] = grown.tree.weight[n] * rate } }
     grown
 }
