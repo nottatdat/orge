@@ -68,6 +68,30 @@ Mean ROC AUC over six splits into training and test data, plain orge:
 | churn | 0.7271 | 0.7305 |
 | upselling | 0.8633 | 0.8644 |
 
+## Rounded gradients and the faster loop
+
+Seconds of training parts of higgs1m and covertype on another machine, an AMD Ryzen 5 5600G with 6 threads; best of three or four runs. "Before" is orge as in the tables above. The faster loop gives
+the same models. Rounded gradients are the default from 100,000 rows on.
+
+| Rows, columns | Rounds and trees | Before | Exact, faster loop | Rounded gradients |
+|---|---|---:|---:|---:|
+| 30,000 x 28 | 100, depth 6 | 0.164 | 0.139 | **0.136** |
+| 100,000 x 28 | 30, depth 6 | 0.092 | 0.076 | **0.071** |
+| 1,000,000 x 28 | 8, depth 6 | 0.207 | 0.178 | **0.152** |
+| 1,000,000 x 28 | 8, 255 leaves | 0.419 | 0.375 | **0.309** |
+| 400,000 x 54 (covertype) | 8, 7 trees of depth 6 each | 0.384 | **0.353** | 0.359 |
+
+Scores with rounded and with exact gradients, 150 rounds of depth 7 on 90 % of the rows each, mean and standard deviation of three seeds. The small sets were rounded on request:
+
+| Dataset | Exact | Rounded |
+|---|---:|---:|
+| higgs1m, ROC AUC | 0.8219 ± 0.0001 | 0.8220 ± 0.0001 |
+| adult, ROC AUC | 0.9279 ± 0.0002 | 0.9280 ± 0.0001 |
+| kick, ROC AUC | 0.7785 ± 0.0020 | 0.7783 ± 0.0004 |
+| amazon, ROC AUC | 0.8107 ± 0.0012 | 0.8116 ± 0.0031 |
+| mq2008, NDCG@10 | 0.7130 ± 0.0039 | 0.7195 ± 0.0034 |
+| california, RMSE (lower is better) | 0.4526 ± 0.0011 | 0.4537 ± 0.0013 |
+
 ## Where orge is slower
 
 - **letters** (26 classes): 1.3 times the time of XGBoost and LightGBM, 1.7 times that of CatBoost.

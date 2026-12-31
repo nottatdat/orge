@@ -94,5 +94,13 @@
  "abalone objective=count:poisson rounds=30": [
   "561cdf74b0f15a38",
   "55a4dfbff584e0c6"
+ ],
+ "higgs1m gradient_steps=127 objective=binary:logistic grow_policy=lossguide max_leaves=255 max_depth=0 rounds=10": [
+  "142b60fd5a3fd0df",
+  "e377dee1135828d1"
+ ],
+ "covertype gradient_steps=127 objective=multi:softprob num_class=7 max_depth=6 rounds=5": [
+  "0aaf8949998fbd04",
+  "ad72ae8a780611fb"
  ]
 }

@@ -22,7 +22,7 @@ model = orge.train(params, train, 2000, evals=[(valid, "valid")], early_stopping
 In the order to try them:
 
 - **Rounded gradients** are on by default from 100,000 rows on (`gradient_steps=127`). Scores were as good as with exact gradients on all twelve data sets we tried. The more columns and leaves,
-  the more time they save. For smaller data they rarely help. `gradient_steps=0` gives XGBoost's trees.
+  the more time they save: 7 % at 100,000 rows, 14 to 18 % at a million, with 28 columns. Columns with few values, as in covertype, gain nothing. For smaller data they rarely help. `gradient_steps=0` gives XGBoost's trees.
 - **`max_bin=255` if values are missing.** Missing values need a bin of their own. With the default of 256 that makes 257, too many for one byte per value. On 300,000 rows with 5 % missing, 255 took 24 to 27 % less time.
 - **A higher `eta` with fewer rounds.** Twice the rate and half the rounds take half the time and cost little accuracy.
 - **Smaller trees.** A quarter of the leaves took 45 to 63 % of the time, but large data lost clearly in accuracy.
