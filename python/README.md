@@ -1,14 +1,28 @@
 # orge for Python
 
-The package is called `pyorge`, the module `orge`. Two parts in one library, for the CPU:
+The package is called `pyorge`, the module `orge`. Two parts in one library, for the CPU, that need no other package:
 
-- **`import orge`**: gradient-boosted decision trees with XGBoost's training and CatBoost's categorical features. It needs only numpy; pandas, scipy, polars, pyarrow and scikit-learn are optional.
-- **`orge.linear_model`, `orge.tree`, `orge.ensemble`**: scikit-learn's linear models, decision trees, forests and boosting under the same names. They need scikit-learn 1.6 to 1.10, see [below](#scikit-learns-models).
+- **`import orge`**: gradient-boosted decision trees with XGBoost's training and CatBoost's categorical features. It reads lists, buffers, and what numpy, pandas, SciPy, polars and Arrow have.
+- **`orge.linear_model`, `orge.tree`, `orge.ensemble`**: scikit-learn's linear models, decision trees, forests and boosting under the same names, see [below](#scikit-learns-models).
 
 ```sh
-pip install pyorge                      # boosting
-pip install "pyorge[scikit-learn]"      # everything
+pip install pyorge                      # everything; uses numpy, SciPy and scikit-learn if they are there
+pip install "pyorge[scikit-learn]"      # brings them along
 ```
+
+### With and without other packages
+
+Models and predictions are the same either way. What changes:
+
+| Installed | Results are | Estimators |
+|---|---|---|
+| nothing | `ndarray` objects of our own: `tolist()`, `shape`, indexing, comparisons and simple arithmetic; Python 3.12 and newer also read them as buffers | `fit`, `predict`, `score`, `get_params`; with checks of input and parameters |
+| numpy | numpy's arrays | the same |
+| scikit-learn | numpy's arrays | also work in scikit-learn's pipelines, searches and metadata routing, with its scorers |
+
+Without numpy, large data loads more slowly: 200,000 rows of 20 numbers in a buffer take 0.15 s instead of 0.01 s, and predictions for one row 11 µs instead of 7. Large data is best given as a buffer, such as
+Python's `array` in a `memoryview` with two dimensions, and not as lists. `patch_sklearn`, `plot_tree` and `export_graphviz` need scikit-learn. Without SciPy, the linear models use our own kernels, see
+[the matrix library](#the-matrix-library).
 
 ## Boosted trees
 
@@ -269,7 +283,7 @@ Microseconds for one call, median, one thread, one set of runs (`bench/overhead.
 ## Requirements
 
 - Linux with glibc 2.34 or newer (RHEL 9, Ubuntu 22.04, Debian 12), Python 3.10 or newer.
-- For scikit-learn's models: scikit-learn 1.6 to 1.10. Tested with 1.10.0 (Python 3.12, 3.13, 3.14), 1.9.1 (3.13), 1.8.0 (3.12), 1.7.2 (3.11) and 1.6.1 (3.10); with OpenBLAS from pip and conda-forge, and MKL from conda-forge and pip.
+- No other package. If scikit-learn is installed, it must be 1.6 to 1.10. Tested with 1.10.0 (Python 3.12, 3.13, 3.14), 1.9.1 (3.13), 1.8.0 (3.12), 1.7.2 (3.11) and 1.6.1 (3.10); with OpenBLAS from pip and conda-forge, and MKL from conda-forge and pip.
 - An x86-64-v3 processor (AVX2, BMI2, FMA: Intel since Haswell, AMD since Excavator and Zen). On an older one, `import orge` raises an ImportError that says so.
 
 Other platforms need a build of `liborge.so` and their own wheel tag in `setup.py`: Linux on ARM a build with Blood for that target; Alpine a build against

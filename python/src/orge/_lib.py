@@ -1,11 +1,13 @@
 """The C interface of orge (liborge.so), called through ctypes."""
 
+from ._np import np
+
 import ctypes
+import itertools
 import os
 import threading
 from ctypes import c_char_p, c_float, c_int32, c_size_t, c_uint64, c_void_p
 
-import numpy as np
 
 F32 = np.dtype(np.float32)
 
@@ -105,9 +107,7 @@ def array(values, dtype):
 def pack(texts):
     """Texts as offsets and bytes."""
     encoded = [t.encode() for t in texts]
-    offsets = np.zeros(len(encoded) + 1, np.uint64)
-    np.cumsum([len(t) for t in encoded], out=offsets[1:], dtype=np.uint64)
-    return offsets, b"".join(encoded)
+    return np.array(list(itertools.accumulate(map(len, encoded), initial=0)), np.uint64), b"".join(encoded)
 
 
 class Handle:

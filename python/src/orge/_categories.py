@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import numpy as np
-from sklearn.compose import ColumnTransformer
-from sklearn.preprocessing import FunctionTransformer, OrdinalEncoder
-from sklearn.utils import check_array
+from ._np import np
+from ._sk import OWN, check_array
 
 
 def categorical_columns(X, given) -> np.ndarray | None:
@@ -26,7 +24,7 @@ def categorical_columns(X, given) -> np.ndarray | None:
         types = {type(f).__name__ for f in given}
         if types != {"str"}:
             raise ValueError(f"categorical_features must be an array-like of bool, int or str, got: {', '.join(sorted(types))}.")
-    cols = X.shape[1]
+    cols = np.shape(X)[1]
     if given.dtype.kind == "b":
         if given.shape[0] != cols:
             raise ValueError(f"categorical_features set as a boolean mask must have shape (n_features,), got: {given.shape}")
@@ -49,30 +47,36 @@ def categorical_columns(X, given) -> np.ndarray | None:
     return mask if mask.any() else None
 
 
-class Codes:
-    """Learns the categories of the marked columns. Missing values and categories that were not there become NaN."""
+if OWN:
+    from ._own.learn import Codes
+else:
+    from sklearn.compose import ColumnTransformer
+    from sklearn.preprocessing import FunctionTransformer, OrdinalEncoder
 
-    def __init__(self, X, mask, dtype):
-        self.mask = mask
-        encoder = OrdinalEncoder(dtype=dtype, handle_unknown="use_encoded_value", unknown_value=np.nan, encoded_missing_value=np.nan)
-        rest = FunctionTransformer(check_array, kw_args={"dtype": dtype, "ensure_all_finite": False})
-        self.columns = ColumnTransformer([("codes", encoder, mask), ("rest", rest, ~mask)], sparse_threshold=0).set_output(transform="default")
-        self.first = self._in_order(self.columns.fit_transform(X))
-        # How many categories every column has; -1 for the others. A missing value comes last and is none.
-        self.counts = np.full(len(mask), -1, dtype=np.intp)
-        self.counts[mask] = [len(c) - bool(len(c) and c[-1] != c[-1]) for c in self.columns.named_transformers_["codes"].categories_]
+    class Codes:  # type: ignore[no-redef]
+        """Learns the categories of the marked columns. Missing values and categories that were not there become NaN."""
 
-    def take_first(self):
-        """The codes of the data that the categories come from, which are given away once."""
-        out, self.first = self.first, None
-        return out
+        def __init__(self, X, mask, dtype):
+            self.mask = mask
+            encoder = OrdinalEncoder(dtype=dtype, handle_unknown="use_encoded_value", unknown_value=np.nan, encoded_missing_value=np.nan)
+            rest = FunctionTransformer(check_array, kw_args={"dtype": dtype, "ensure_all_finite": False})
+            self.columns = ColumnTransformer([("codes", encoder, mask), ("rest", rest, ~mask)], sparse_threshold=0).set_output(transform="default")
+            self.first = self._in_order(self.columns.fit_transform(X))
+            # How many categories every column has; -1 for the others. A missing value comes last and is none.
+            self.counts = np.full(len(mask), -1, dtype=np.intp)
+            self.counts[mask] = [len(c) - bool(len(c) and c[-1] != c[-1]) for c in self.columns.named_transformers_["codes"].categories_]
 
-    def __call__(self, X):
-        return self._in_order(self.columns.transform(X))
+        def take_first(self):
+            """The codes of the data that the categories come from, which are given away once."""
+            out, self.first = self.first, None
+            return out
 
-    def _in_order(self, found):
-        """Back to the order of the columns in X; the transformer puts categories first."""
-        out = np.empty(found.shape, dtype=found.dtype)
-        out[:, self.mask] = found[:, self.columns.output_indices_["codes"]]
-        out[:, ~self.mask] = found[:, self.columns.output_indices_["rest"]]
-        return out
+        def __call__(self, X):
+            return self._in_order(self.columns.transform(X))
+
+        def _in_order(self, found):
+            """Back to the order of the columns in X; the transformer puts categories first."""
+            out = np.empty(found.shape, dtype=found.dtype)
+            out[:, self.mask] = found[:, self.columns.output_indices_["codes"]]
+            out[:, ~self.mask] = found[:, self.columns.output_indices_["rest"]]
+            return out

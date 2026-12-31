@@ -6,11 +6,7 @@ import functools
 import inspect
 from numbers import Integral
 
-import sklearn.tree
-from sklearn.tree import export_graphviz
-from sklearn.utils._param_validation import Interval, validate_params
-from sklearn.utils.validation import check_is_fitted
-
+from .._sk import OWN, Interval, check_is_fitted, validate_params
 from ._tree import BaseDecisionTree
 
 __all__ = ["export_graphviz", "export_text", "plot_tree"]
@@ -38,7 +34,13 @@ def export_text(decision_tree, *, feature_names=None, class_names=None, max_dept
     return decision_tree._model.rules(features, classes, max_depth, spacing, decimals, show_weights)
 
 
-@functools.wraps(sklearn.tree.plot_tree)
-def plot_tree(decision_tree, **options):
-    # Without scikit-learn's decorator, which asks for its own classes.
-    return inspect.unwrap(sklearn.tree.plot_tree)(decision_tree, **options)
+if OWN:
+    from .._own.learn import export_graphviz, plot_tree
+else:
+    from sklearn.tree import export_graphviz
+    from sklearn.tree import plot_tree as _theirs
+
+    @functools.wraps(_theirs)
+    def plot_tree(decision_tree, **options):
+        # Without scikit-learn's decorator, which asks for its own classes.
+        return inspect.unwrap(_theirs)(decision_tree, **options)

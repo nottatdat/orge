@@ -10,6 +10,8 @@ import sys
 from collections.abc import Iterable, Iterator
 from types import ModuleType
 
+from ._sk import OWN
+
 PACKAGE = __name__.partition(".")[0]
 MODULES = ("linear_model", "tree", "ensemble")
 
@@ -19,6 +21,8 @@ _changed: set[tuple[str, str]] = set()  # places that a patch has changed
 
 
 def _all_pairs() -> dict[str, tuple[object, object]]:
+    if OWN:
+        raise ImportError("scikit-learn is not installed, so there is nothing to patch: import the estimators from orge")
     out = {}
     for m in MODULES:
         ours, theirs = importlib.import_module(f"{PACKAGE}.{m}"), importlib.import_module(f"sklearn.{m}")

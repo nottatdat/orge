@@ -6,14 +6,9 @@ import warnings
 from numbers import Integral, Real
 from typing import TYPE_CHECKING, Any, Literal
 
-import numpy as np
-import scipy.sparse as sp
-from sklearn.base import clone, is_classifier
-from sklearn.utils import Bunch, check_array
-from sklearn.utils._param_validation import Interval, RealNotInt, StrOptions
-from sklearn.utils.validation import _check_n_features, _check_sample_weight, check_is_fitted, validate_data
-
 from .. import _compat, _learn
+from .._np import np, sp
+from .._sk import _check_n_features, _check_sample_weight, Bunch, Interval, RealNotInt, StrOptions, check_array, check_is_fitted, clone, is_classifier, validate_data
 from .._categories import Codes, categorical_columns
 from .._estimator import FLOATS, Classifier, Estimator, Regressor
 

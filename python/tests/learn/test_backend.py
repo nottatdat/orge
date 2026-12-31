@@ -29,7 +29,7 @@ y = X @ np.arange(120) + np.random.RandomState(1).randn(3000)
 
 
 def threads():
-    return [c.get_num_threads() for c in _backend._controllers()]
+    return [c.get_num_threads() for c in _backend._scipy().controllers]
 
 
 def test_scipy_is_found():
@@ -265,12 +265,26 @@ def test_missing_functions():
         _backend._addresses([m])
 
 
-def test_a_library_that_threadpoolctl_does_not_know(monkeypatch):
-    monkeypatch.setattr(_backend, "_controllers", list)
+def test_our_way_to_the_threads_is_that_of_threadpoolctl():
+    threadpoolctl = pytest.importorskip("threadpoolctl")
+    for own in _backend._scipy().controllers:
+        theirs = next(c for c in threadpoolctl.ThreadpoolController().lib_controllers if c.filepath and os.path.realpath(c.filepath) == own.filepath)
+        assert (own.internal_api, own.version) == (theirs.internal_api, theirs.version)
+        before = own.get_num_threads()
+        try:
+            for n in (1, 2, 3):
+                own.set_num_threads(n)
+                assert own.get_num_threads() == theirs.get_num_threads() == n
+        finally:
+            own.set_num_threads(before)
+
+
+def test_a_library_that_we_do_not_know(monkeypatch):
+    monkeypatch.setattr(_backend, "_controllers", lambda path: [])
     _backend._scipy.cache_clear()
     try:
         info = orge.backend_info()
-        assert info["library"] == "builtin" and "threadpoolctl" in info["reason"]
+        assert info["library"] == "builtin" and "do not know" in info["reason"]
     finally:
         _backend._scipy.cache_clear()
 

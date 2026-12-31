@@ -6,13 +6,9 @@ import numbers
 from numbers import Integral, Real
 from typing import TYPE_CHECKING, Any, Literal
 
-import numpy as np
-import scipy.sparse as sp
-from sklearn.utils import check_array, check_consistent_length, check_scalar
-from sklearn.utils._param_validation import Hidden, Interval, StrOptions
-from sklearn.utils.validation import _check_sample_weight, column_or_1d, validate_data
-
 from .. import _backend, _compat, _learn, _threads
+from .._np import np, sp
+from .._sk import _check_sample_weight, Hidden, Interval, StrOptions, check_array, check_consistent_length, check_scalar, column_or_1d, validate_data
 from .._compat import align_sparse
 from .._estimator import FLOATS, LinearRegressor, WithFolds, seed_of, text, warn_all
 

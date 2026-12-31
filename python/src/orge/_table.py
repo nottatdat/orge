@@ -6,8 +6,7 @@ A category becomes a code: a whole number from 0, stored as a float. `labels` te
 import math
 import sys
 
-import numpy as np
-
+from ._np import np, values_of
 from ._lib import F32
 
 
@@ -134,6 +133,13 @@ def _columns_of(data, names):
     return data.get_columns() if kind == "polars" else list(data.columns)
 
 
+def plain_column(x):
+    """A column of polars or Arrow as numbers."""
+    if _column(x, False)[2] is not None:
+        raise ValueError("could not convert a column of texts to numbers")
+    return np.asarray(values_of(x, **({"zero_copy_only": False} if hasattr(x, "combine_chunks") else {})), np.float64)
+
+
 def _column(x, categorical):
     """A column as numbers or codes, its type in XGBoost's short form, and the categories if it is categorical."""
     kind = type(x).__module__.partition(".")[0]
@@ -186,7 +192,7 @@ def _polars_column(x, categorical):
     pl = sys.modules["polars"]
     if x.dtype == pl.Enum:
         categories = x.cat.get_categories()
-        return _coded(x.to_physical().cast(pl.Int64).fill_null(-1).to_numpy(), categories.to_list())
+        return _coded(values_of(x.to_physical().cast(pl.Int64).fill_null(-1)), categories.to_list())
     if x.dtype in (pl.String, pl.Categorical):
         return _object_column(x.to_list(), True)
     if not (x.dtype.is_numeric() or x.dtype == pl.Boolean):
@@ -194,7 +200,7 @@ def _polars_column(x, categorical):
     dtype = "i" if x.dtype == pl.Boolean else "int" if x.dtype.is_integer() else "float"
     if x.null_count() or x.dtype.is_decimal():
         x = x.cast(pl.Float64).fill_null(math.nan)
-    return _number_column(x.to_numpy(), categorical, dtype)
+    return _number_column(values_of(x), categorical, dtype)
 
 
 def _arrow_column(x, categorical):
@@ -207,7 +213,7 @@ def _arrow_column(x, categorical):
     if text:
         x = x.cast(pa.large_string()).dictionary_encode()
     if text or pa.types.is_dictionary(t):
-        codes = x.indices.cast(pa.int64()).fill_null(-1).to_numpy(zero_copy_only=False)
+        codes = values_of(x.indices.cast(pa.int64()).fill_null(-1), zero_copy_only=False)
         return _coded(codes, x.dictionary.to_pylist(), empty_is_missing=text)
     if pa.types.is_boolean(t):
         dtype, x = "i", x.cast(pa.uint8())
@@ -217,7 +223,7 @@ def _arrow_column(x, categorical):
         raise TypeError(f"cannot use a column of type {t}")
     if x.null_count or pa.types.is_decimal(t):
         x = x.cast(pa.float64()).fill_null(math.nan)
-    return _number_column(x.to_numpy(zero_copy_only=False), categorical, dtype)
+    return _number_column(values_of(x, zero_copy_only=False), categorical, dtype)
 
 
 def _coded(codes, categories, empty_is_missing=False):

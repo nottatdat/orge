@@ -5,10 +5,10 @@ from __future__ import annotations
 from numbers import Integral, Real
 from typing import TYPE_CHECKING, Callable, Literal
 
-import numpy as np
-from sklearn.utils._param_validation import Interval, RealNotInt, StrOptions
-from sklearn.utils.validation import _check_monotonic_cst, _check_sample_weight, _check_y, _num_samples, check_consistent_length, check_is_fitted, validate_data
-
+from .._np import np
+from .._sk import (
+    _check_monotonic_cst, _check_sample_weight, _check_y, _num_samples, Interval, RealNotInt, StrOptions, check_consistent_length, check_is_fitted, validate_data
+)
 from .._categories import Codes, categorical_columns
 from .._estimator import FLOATS, Estimator
 from ._boosting import BoostClassifier, BoostRegressor

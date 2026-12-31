@@ -1,6 +1,6 @@
 """What all estimators share: from numpy, scipy and pandas to Blood and back.
 
-Input is checked with scikit-learn's own helpers, and its exceptions and warnings are raised. Nothing here computes a result or calls a solver of scikit-learn.
+Input is checked with scikit-learn's own helpers where it is installed, and its exceptions and warnings are raised. Nothing here computes a result or calls a solver of scikit-learn.
 """
 
 from __future__ import annotations
@@ -11,24 +11,12 @@ import numbers
 import warnings
 from typing import TYPE_CHECKING, Any, Callable, TypeAlias
 
-import numpy as np
-import scipy.sparse as sp
-from scipy.linalg import LinAlgWarning
-from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin, is_classifier
-from sklearn.exceptions import ConvergenceWarning
-from sklearn.metrics import get_scorer, get_scorer_names
-from sklearn.model_selection import check_cv
-from sklearn.utils import check_array
-from sklearn.utils.metadata_routing import MetadataRouter, MethodMapping, process_routing
-from sklearn.utils.multiclass import check_classification_targets
-from sklearn.utils.validation import _check_sample_weight, check_is_fitted, column_or_1d, validate_data
-
 from . import _backend, _learn, _threads
-
-try:
-    from sklearn.utils._metadata_requests import _raise_for_params, _routing_enabled
-except ImportError:  # pragma: no cover
-    from sklearn.utils.metadata_routing import _raise_for_params, _routing_enabled
+from ._np import np, sp
+from ._sk import (
+    _check_sample_weight, _raise_for_params, _routing_enabled, BaseEstimator, ClassifierMixin, ConvergenceWarning, LinAlgWarning, MetadataRouter, MethodMapping, RegressorMixin, check_array,
+    check_classification_targets, check_cv, check_is_fitted, column_or_1d, get_scorer, get_scorer_names, is_classifier, process_routing, validate_data
+)
 
 if TYPE_CHECKING:
     from numpy.typing import ArrayLike

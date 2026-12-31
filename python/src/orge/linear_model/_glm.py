@@ -5,10 +5,8 @@ from __future__ import annotations
 from numbers import Integral, Real
 from typing import TYPE_CHECKING, Literal
 
-import numpy as np
-from sklearn.utils._param_validation import Interval, StrOptions
-from sklearn.utils.validation import _check_sample_weight
-
+from .._np import np
+from .._sk import _check_sample_weight, Interval, StrOptions
 from .._estimator import LinearRegressor
 
 if TYPE_CHECKING:

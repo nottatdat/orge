@@ -5,13 +5,9 @@ from __future__ import annotations
 from numbers import Integral, Real
 from typing import TYPE_CHECKING, Literal
 
-import numpy as np
-import scipy.sparse as sp
-from sklearn.utils._param_validation import Interval, Options, StrOptions
-from sklearn.utils.metaestimators import available_if
-from sklearn.utils.multiclass import _check_partial_fit_first_call
-
 from .. import _compat
+from .._np import np, sp
+from .._sk import _check_partial_fit_first_call, Interval, Options, StrOptions, available_if
 from .._estimator import Estimator, LinearClassifier, Regressor, Sparsify
 
 if TYPE_CHECKING:

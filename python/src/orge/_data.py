@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Sequence
-from typing import Any
-
-import numpy as np
-from numpy.typing import ArrayLike
+from typing import TYPE_CHECKING, Any
 
 from . import _table
+from ._np import np, values_of
 from ._lib import F32, Handle, array, call, pack
 from ._table import is_sparse
+
+if TYPE_CHECKING:
+    from numpy.typing import ArrayLike
 
 _FLOATS = "label", "weight", "base_margin", "label_lower_bound", "label_upper_bound", "feature_weights"
 
@@ -182,7 +183,7 @@ def _create(x):
 
 def floats(x, name="the array"):
     """One number per row, or several, as 32-bit floats."""
-    x = np.asarray(x.to_numpy() if hasattr(x, "to_numpy") else x)
+    x = np.asarray(values_of(x))
     if x.dtype.kind == "O":
         x = x.astype(np.float64)
     if x.dtype.kind not in "fiub":

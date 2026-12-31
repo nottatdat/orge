@@ -8,14 +8,10 @@ import os
 from collections.abc import Callable, Iterable, Sequence
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
-from numpy.typing import ArrayLike
-
-from . import _extra  # noqa: F401  first, for its error
-from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin
-from sklearn.utils.multiclass import check_classification_targets
-from sklearn.utils.validation import _check_sample_weight, check_array, check_is_fitted, column_or_1d, validate_data
-
+from ._np import np
+from ._sk import (
+    _check_sample_weight, BaseEstimator, ClassifierMixin, RegressorMixin, check_array, check_classification_targets, check_is_fitted, column_or_1d, validate_data
+)
 from ._booster import Booster, ModelFile
 from ._data import Dataset, group_sizes
 from ._table import Table
@@ -23,6 +19,7 @@ from ._training import train
 from .callback import TrainingCallback
 
 if TYPE_CHECKING:
+    from numpy.typing import ArrayLike
     from typing import Self
 
 # Arguments of the constructor that are not parameters of the booster.

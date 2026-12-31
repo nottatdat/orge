@@ -7,10 +7,9 @@ import warnings
 from numbers import Integral, Real
 from typing import TYPE_CHECKING, Any, Callable, Literal
 
-import numpy as np
-from sklearn.utils._param_validation import Hidden, Interval, StrOptions
-
 from .. import _compat
+from .._np import np
+from .._sk import Hidden, Interval, StrOptions
 from .._compat import is_set
 from .._estimator import LinearClassifier, Sparsify, WithFolds, scorer_name, text
 

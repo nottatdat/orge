@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
-import numpy as np
-
 from . import _params
+from ._np import np
 from ._booster import Booster, ModelFile, Params
 from ._data import Dataset
 from .callback import EarlyStopping, EvaluationMonitor, TrainingCallback
@@ -168,9 +168,30 @@ def _folds(data, nfold, stratified, folds, seed, shuffle):
     if stratified:
         if data.group is not None:
             raise ValueError("folds of query groups cannot be stratified")
-        from sklearn.model_selection import StratifiedKFold
-
-        return list(StratifiedKFold(nfold, shuffle=shuffle, random_state=seed if shuffle else None).split(np.zeros((count, 1)), data.label))
+        return _stratified(data.label.tolist(), nfold, np.random.RandomState(seed) if shuffle else None)
     order = np.random.RandomState(seed).permutation(count) if shuffle else np.arange(count)
     tests = np.array_split(order, nfold)
     return [(np.concatenate(tests[:k] + tests[k + 1 :]), tests[k]) for k in range(nfold)]
+
+
+def _stratified(labels, nfold, random):
+    """Folds with the same share of each class: those of scikit-learn's StratifiedKFold."""
+    classes = {c: k for k, c in enumerate(dict.fromkeys(labels))}  # by their first rows
+    if any(c != int(c) for c in classes):
+        raise ValueError("stratified folds need labels that are classes, not continuous values")
+    codes = [classes[c] for c in labels]
+    rows = [codes.count(k) for k in range(len(classes))]
+    if nfold > max(rows):
+        raise ValueError(f"nfold={nfold} cannot be greater than the number of members in each class.")
+    if nfold > min(rows):
+        warnings.warn(f"The least populated class has only {min(rows)} members, which is less than nfold={nfold}.", UserWarning, stacklevel=4)
+    # How many rows of each class every fold gets, if the sorted classes are dealt out one after the other.
+    dealt = sorted(codes)
+    waiting = []
+    for k in range(len(classes)):
+        own = np.array([f for f in range(nfold) for _ in range(dealt[f::nfold].count(k))], np.int64)
+        if random is not None:
+            random.shuffle(own)
+        waiting.append(iter(own.tolist()))
+    folds = np.array([next(waiting[k]) for k in codes], np.int64)
+    return [(np.flatnonzero(folds != f), np.flatnonzero(folds == f)) for f in range(nfold)]

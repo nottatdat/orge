@@ -1,6 +1,7 @@
 """Turns Python parameters into the `name=value` lines that orge reads."""
 
-import numpy as np
+from ._np import np
+
 
 THREADS = "nthread", "n_jobs", "thread_count"
 

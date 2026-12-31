@@ -7,12 +7,9 @@ import warnings
 from numbers import Integral, Real
 from typing import TYPE_CHECKING, Any, Callable, Literal
 
-import numpy as np
-import scipy.sparse as sp
-from sklearn.utils import check_array, check_scalar
-from sklearn.utils._param_validation import Hidden, Interval, StrOptions
-
 from .. import _compat
+from .._np import np, sp
+from .._sk import Hidden, Interval, StrOptions, check_array, check_scalar
 from .._estimator import LinearClassifier, LinearRegressor, WithFolds, text
 
 if TYPE_CHECKING:
