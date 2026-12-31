@@ -18,6 +18,7 @@
 .build/
 __pycache__/
 /orge
+/orge-learn
 /orge.h
 /liborge.so
 learn/sktests/log/

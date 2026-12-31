@@ -1,10 +1,11 @@
 # orge
 
-Boosting tree written in [Blood](https://blood-lang.org/).
+Boosted trees, linear models and forests, written in [Blood](https://blood-lang.org/) for one machine and its CPU. There are two parts:
 
-orge trains gradient-boosted decision trees on one machine, on the CPU. It follows XGBoost 3.5.0 closely: the same parameters,
-the same trees apart from rare small differences, and the same model files. For categorical data it adds target statistics and symmetric trees as in CatBoost, and a limit on the
-number of categories as in LightGBM. There is a library, a command, a C interface, a Python package, and extensions for DuckDB and ClickHouse.
+- **Boosting** follows XGBoost 3.5.0 closely: the same parameters, the same trees apart from rare small differences, and the same model files. For categorical data it adds target statistics and
+  symmetric trees as in CatBoost, and a limit on the number of categories as in LightGBM. There is a library, a command, a C interface, a Python package, and extensions for DuckDB and ClickHouse.
+- **[learn/](learn)** has scikit-learn's linear models, decision trees, forests, bagging, AdaBoost and gradient boosting, with the names, parameters, defaults and fitted attributes of scikit-learn 1.10.0.
+  In Python they are `orge.linear_model`, `orge.tree` and `orge.ensemble`; there is also a library, a command and a C interface.
 
 ## Why
 
@@ -14,15 +15,28 @@ large batches. We built orge for this: training on a par with the established li
 
 ## What it does
 
+Boosting:
+
 - With the same parameters, orge reached the same scores as XGBoost 3.5.0 on 13 of 15 datasets and slightly different ones on the other two. It reads and writes XGBoost's JSON and UBJSON models.
 - Categories can be text. They are split natively as in XGBoost or turned into target statistics as in CatBoost.
 - Results do not depend on the number of threads.
 - Model and data files are checked before use; a damaged file gives an error.
-- Linux on x86-64 with AVX2. There is no GPU support, and one machine is the limit.
 
 [PARITY.md](PARITY.md) lists every feature with its test, and what is missing. [DESIGN.md](DESIGN.md) explains how it works.
 
+Scikit-learn's methods:
+
+- 50 estimators and 7 path functions. scikit-learn's own test files run against them; the 318 cases that fail are listed with their reasons in [learn/sktests/expected.txt](learn/sktests/expected.txt).
+- Random methods have their own random numbers: a seed gives other draws than in scikit-learn, of similar quality. Python functions as scorers inside a fit do not work.
+- In Python, matrix products use the library that SciPy uses, such as OpenBLAS or Intel's MKL, or our own kernels. With our own, results do not depend on the number of threads.
+
+[learn/PARITY.md](learn/PARITY.md) has a row for every parameter, [learn/DESIGN.md](learn/DESIGN.md) describes the code.
+
+Both parts run on Linux on x86-64 with AVX2. There is no GPU support, and one machine is the limit.
+
 ## Speed
+
+This is about boosting; [learn/SPEED.md](learn/SPEED.md) compares the other models with scikit-learn: most take less time, and those that take longer are listed there with the reasons that are known.
 
 Training time in seconds and ROC AUC on the test set, with matched settings on 16 threads. The best values of a row are **bold**.
 
@@ -78,6 +92,18 @@ rare or unseen codes other predictions, because it does not take them for missin
 
 XGBoost's formats cannot hold target statistics, so such models are saved as `.orge` files.
 
+### Scikit-learn's methods
+
+```sh
+blood build orge_learn_cli.main --release -o orge-learn
+./orge-learn cv estimator=Ridge data=learn/examples/flats.csv label=rent ignore=garden scale=1 'grid.alpha=0.1|1|10' model=rent.model
+./orge-learn show model=rent.model name=coef_
+./orge-learn predict model=rent.model data=learn/examples/flats.csv label=rent ignore=garden out=rent.txt
+```
+
+`train`, `cv`, `predict`, `rules`, `show` and other commands are described by `./orge-learn help`. Text in the label column means class names. Columns are matched by their names at prediction, in any order; a missing or unknown one is an error.
+Model files are checked when they are read, but this format can still change.
+
 ## Library
 
 ```blood
@@ -104,6 +130,16 @@ let predictions = orge.predict.predict(model, test)?
 
 `provide { orge.Threads(4) } { ... }` limits the threads. Labels of `binary:logistic` may be anything from 0 to 1 (soft labels).
 
+Scikit-learn's methods are in the package `orge-learn`:
+
+```blood
+let p = learn.param.Params.read("RandomForestRegressor", "n_estimators=50\nmax_depth=8")?
+let m = learn.fit(p, learn.data.Data { x: learn.data.Matrix.dense(values, rows, cols)?, y })?
+let out = m.predict(learn.data.Matrix.dense(more, 1, cols)?)?
+```
+
+The caller also provides the matrix kernels, `learn.la.Math.Own`. [learn/examples/main.blood](learn/examples/main.blood) is a complete program: `blood run orge_learn_examples.main`.
+
 ## C
 
 ```sh
@@ -113,11 +149,15 @@ blood build orge_c --release --emit cdylib --emit-header orge.h -o liborge.so
 [examples/example.c](examples/example.c) trains, saves, loads and predicts. For repeated small requests make one `orge_predictor_new` and
 call `orge_predictor_row` or `orge_predictor_rows`: they need no dataset and pack the trees only once.
 
+This library has the boosting part only. `blood build orge-c`, with a dash, adds the functions `ol_*` for scikit-learn's methods; [learn/DESIGN.md](learn/DESIGN.md) describes them.
+
 ## Python
 
 ```sh
-cd python && sh native/build.sh && pip install .
+cd python && sh native/build.sh && pip install ".[scikit-learn]"
 ```
+
+For boosting alone, `pip install .` is enough: it needs only numpy.
 
 ```python
 import orge
@@ -127,7 +167,13 @@ model = orge.train({"objective": "binary:logistic", "max_categories": 255}, trai
 model.predict(X_test)
 ```
 
-There are scikit-learn estimators, too. See [python/README.md](python/README.md).
+```python
+from orge.linear_model import Ridge               # was: from sklearn.linear_model import Ridge
+from orge.ensemble import RandomForestClassifier
+```
+
+`orge.OrgeClassifier`, `OrgeRegressor` and `OrgeRanker` are scikit-learn estimators for the boosting part: take them for XGBoost's parameters, categories, ranking, early stopping on data of your own, or models that XGBoost can read.
+Take `orge.ensemble.HistGradientBoostingClassifier` and `Regressor` where a program already uses scikit-learn's classes, or should be able to go back to them. See [python/README.md](python/README.md).
 
 ## DuckDB and ClickHouse
 
@@ -139,6 +185,8 @@ SELECT id, orge_predict(model, people) FROM people, models;
 This is DuckDB. For ClickHouse there is a program that the server runs. See [integrations/README.md](integrations/README.md).
 
 ## Tests and benchmarks
+
+`tests/all.sh` runs everything, and `tests/all.sh blood python` only the named parts. It needs the two Python environments and the datasets below, and for `integrations` the tools that [integrations/README.md](integrations/README.md) names. The single steps:
 
 ```sh
 blood check
@@ -156,6 +204,15 @@ python -m venv .venv-ref && .venv-ref/bin/pip install xgboost-cpu==3.5.0 catboos
 .venv-ref/bin/python bench/speed.py OLD NEW # two builds in turns, on an idle machine
 ```
 
+The tests of the Python package and scikit-learn's own test files need the version that `learn/` follows:
+
+```sh
+python -m venv .venv-sk && .venv-sk/bin/pip install scikit-learn==1.10.0 pandas pytest
+python/native/build.sh
+PYTHONPATH=$PWD/python/src .venv-sk/bin/python -m pytest python/tests
+learn/sktests/all.sh builtin                # or scipy; see learn/DESIGN.md
+```
+
 [BENCHMARKS.md](BENCHMARKS.md) says how the table above was measured.
 
 ## Credits
@@ -165,6 +222,7 @@ orge stands on the work of others:
 - **[XGBoost](https://github.com/dmlc/xgboost)** (Apache 2.0): the training algorithm, the parameters and the model formats. orge is tested against it, tree by tree.
 - **[LightGBM](https://github.com/microsoft/LightGBM)** (MIT): bundling features that are never set in the same row, and the idea of keeping only the most frequent categories.
 - **[CatBoost](https://github.com/catboost/catboost)** (Apache 2.0): target statistics, ordered boosting and symmetric trees.
+- **[scikit-learn](https://github.com/scikit-learn/scikit-learn)** (BSD 3-Clause): the methods, parameters and attributes of everything in `learn/`, and the test suite that it runs against.
 
 Details are in [NOTICE](NOTICE). orge is an independent project and is not affiliated with any of them.
 
