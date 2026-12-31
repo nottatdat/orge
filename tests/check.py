@@ -28,7 +28,7 @@ def main():
             r = run("blood", "build", x[0], "--release", *x[1:]); say("build " + x[0], r.returncode == 0, "" if r.returncode == 0 else r.stderr[-800:])
         if bad: return 1
     if not (o.fast or o.binary):
-        r = run("blood", "test"); say("blood test", r.returncode == 0, r.stdout.strip().splitlines()[-1])
+        r = run("blood", "test"); say("blood test", r.returncode == 0, (r.stdout.strip() or r.stderr.strip() or f"exit code {r.returncode}").splitlines()[-1])
         for f in ("training", "batches", "binned", "running", "explain", "catboost_exact", "capi", "limit", "files"):
             r = run(PY, f"tests/compare/{f}.py"); last = (r.stdout.strip().splitlines() or [""])[-1]; n = re.search(r"(?:bad|failed)\W+(\d+)", last)
             say(f"tests/compare/{f}.py", r.returncode == 0 and n is not None and n[1] == "0", last + (r.stderr[-300:] if r.returncode else ""))
