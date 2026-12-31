@@ -1,0 +1,226 @@
+/// Files with named columns: which column is for what, and how decoded columns become a data set.
+namespace orge.table
+
+/// What the columns of a file are for, by name. If no column has a name that is a whole number, the number is a position, from 0.
+pub struct Roles {
+    label: str = ""
+    weight: str = ""
+    /// Rows with the same query id form a group. They must follow each other.
+    query: str = ""
+    ignore: Vec<str> = []
+    /// The features in this order, for a model that knows them by name. Empty: all columns without another role.
+    features: Vec<str> = []
+    /// Whether the label, the weight and the query id may be absent, as for prediction.
+    lenient: bool = false
+}
+
+/// A column's name, and for a member of a nested column the name of the outermost one.
+pub struct Field { name: str, top: str }
+
+/// The places of the features and of the label, the weight and the query id.
+pub struct Plan { features: Vec<u64>, sides: Vec<Option<u64>>, names: Vec<str> }
+
+priv fn find(fields: Vec<Field>, name: str) -> Option<u64> {
+    for i in 0..fields.len() { if fields[i].name == name { return .Some(i) } }
+    let i = std.num.parse_u64(name) catch { _ => return .None }
+    if i < fields.len() { .Some(i) } else { .None }
+}
+
+priv fn list(names: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..names.len() {
+        if i == 20 {
+            out.push(" and ${names.len() - 20} more")
+            break
+        }
+        out.push("${if i > 0 { ", " } else { "" }}`${names[i]}`")
+    }
+    out
+}
+
+/// Finds the columns, or names those that are not there.
+pub fn Roles.plan(r: Roles, fields: Vec<Field>) -> Plan fails { orge.Error } {
+    let used = Vec.filled<bool>(fields.len(), false)
+    let sides: Vec<Option<u64>> = []
+    for name in [r.label.clone(), r.weight.clone(), r.query.clone()] {
+        let at: Option<u64> = if name.len() == 0 { .None } else { find(fields, name) }
+        if at is .Some(i) { used[i] = true } else if name.len() > 0 && !r.lenient { fail orge.error("there is no column `$name`; the file has ${list([f.name.clone() for f in fields])}") }
+        sides.push(at)
+    }
+    for name in r.ignore {
+        let known = false
+        for i in 0..fields.len() {
+            if fields[i].name == name || fields[i].top == name {
+                used[i] = true
+                known = true
+            }
+        }
+        if !known && find(fields, name) is .Some(i) {
+            used[i] = true
+            known = true
+        }
+        if !known && !r.lenient { fail orge.error("there is no column `$name` to ignore; the file has ${list([f.name.clone() for f in fields])}") }
+    }
+    let places: Map<str, u64> = Map.new<str, u64>()
+    let twice: Vec<str> = []
+    for i in 0..fields.len() {
+        if places.contains(fields[i].name) { twice.push(fields[i].name.clone()) } else { places.insert(fields[i].name.clone(), i) }
+    }
+    let features: Vec<u64> = []
+    if r.features.len() == 0 { for i in 0..fields.len() { if !used[i] { features.push(i) } } } else {
+        let absent: Vec<str> = []
+        for name in r.features { if places.get_cloned(name) is .Some(i) { features.push(i) } else { absent.push(name.clone()) } }
+        if absent.len() > 0 { fail orge.error("the data has no column for ${if absent.len() == 1 { "the feature" } else { "the features" }} ${list(absent)} of the model") }
+    }
+    if features.len() == 0 { fail orge.error("the file has no column that is left as a feature") }
+    let names: Vec<str> = [fields[i].name.clone() for i in features]
+    for name in twice { if names.contains(name) { fail orge.error("two columns are called `$name`") } }
+    Plan { features, sides, names }
+}
+
+/// Part of a column: numbers with NaN for missing values, or codes of the texts in `words`, which come in the order of their first use.
+pub struct Column { values: Vec<f32>, words: Vec<str>, text: bool }
+
+/// Gives texts codes in the order in which they first come. The key keeps hostile texts from slowing down the lookup.
+pub struct Names { priv map: std.SecureMap<Vec<u8>, bool> }
+
+pub fn Names.new() -> Names {
+    let key = [0u8; 16]
+    let time = std.perf.now_ns()
+    for i in 0..8u64 { key[i] = (time >> (8 * i)).to_u8() }
+    Names { map: std.SecureMap.with_key<Vec<u8>, bool>(std.crypto.SipKey.from_bytes(key)) }
+}
+
+/// An empty text is a missing value, as in CSV files.
+pub fn Names.code(mut n: Names, text: [u8]) -> f32 fails { orge.Error } {
+    if text.len() == 0 { return std.f32.NAN }
+    if n.map.index_of_slice_opt(text) is .Some(i) { return i.to_f32() }
+    let i = n.map.len()
+    if !orge.bins.valid_category(i.to_f32()) { fail orge.error("there are too many different texts for categories") }
+    std.bytes.validate_utf8(text) catch { _ => fail orge.error("a text is not UTF-8") }
+    n.map.insert(std.slice.to_vec(text), true)
+    i.to_f32()
+}
+
+/// Changes the codes of `c` to those of all texts so far.
+pub fn Names.merge(mut n: Names, mut c: Column) fails { orge.Error } {
+    let codes: Vec<f32> = Vec.with_capacity(c.words.len())
+    let same = true
+    for w in c.words {
+        let code = n.code(std.bytes.of_str(w))?
+        if code != codes.len().to_f32() { same = false }
+        codes.push(code)
+    }
+    if !same { for v in mut c.values { if !v.is_nan() { v = codes[v.to_u64()] } } }
+}
+
+pub fn Names.words(n: Names) -> Vec<str> fails { orge.Error } {
+    let out: Vec<str> = Vec.with_capacity(n.map.len())
+    for k in n.map.keys_view() { out.push(k.to_str() catch { _ => fail orge.error("a text is not UTF-8") }) }
+    out
+}
+
+/// Where a part of a column belongs. After the features come the places [[LABEL]], [[WEIGHT]] and [[QUERY]], the last with three
+/// parts, so that ids of 64 bits fit into floats.
+pub struct Piece { slot: u64, row: u64, column: Column }
+
+pub const LABEL: u64 = 0
+pub const WEIGHT: u64 = 1
+pub const QUERY: u64 = 2
+pub const SIDES: u64 = 5
+
+/// Puts parts of columns together.
+pub struct Builder {
+    priv rows: u64
+    priv plan: Plan
+    priv values: Vec<f32>
+    priv sides: Vec<Vec<f32>>
+    priv words: Vec<Names>
+    priv text: Vec<bool>
+}
+
+pub fn Builder.new(rows: u64, move plan: Plan) -> Builder {
+    let slots = plan.features.len() + SIDES
+    Builder { rows, values: Vec.filled<f32>(rows * plan.features.len(), 0.0), sides: [[] for _i in 0..SIDES], words: [Names.new() for _i in 0..slots], text: Vec.filled<bool>(slots, false), plan }
+}
+
+/// Takes parts of columns. Those of the same column must come in the order of the rows.
+pub fn Builder.put(mut b: Builder, move pieces: Vec<Piece>) needs { std.tasks.Tasks } fails { orge.Error } {
+    let cols = b.plan.features.len()
+    let (low, high) = (b.rows, 0u64)
+    for p in mut pieces {
+        if p.column.text {
+            if p.slot == cols + LABEL || p.slot == cols + WEIGHT { fail orge.error("the ${if p.slot == cols + LABEL { "label" } else { "weight" }} column holds texts, not numbers") }
+            b.text[p.slot] = true
+            b.words[p.slot].merge(mut p.column)?
+        }
+        if p.slot >= cols {
+            let side = p.slot - cols
+            if b.sides[side].len() == 0 { b.sides[side] = Vec.filled<f32>(b.rows, std.f32.NAN) }
+            for i in 0..p.column.values.len() { b.sides[side][p.row + i] = p.column.values[i] }
+        } else {
+            low = std.num.min(low, p.row)
+            high = std.num.max(high, p.row + p.column.values.len())
+        }
+    }
+    if low >= high { return }
+    // Blocks of rows that fit into a fast cache.
+    let block = std.num.clamp(65536 / cols, 16, 4096)
+    let changed = b.values.slice_mut(low * cols, high * cols)
+    std.tasks.par_for_chunks_mut(mut changed, 8 * block * cols, { i, mut out =>
+        let from = low + 8 * block * i
+        let end = from + out.len() / cols
+        while from < end {
+            let to = std.num.min(from + block, end)
+            for p in pieces {
+                if p.slot >= cols { continue }
+                let (a, z) = (std.num.max(from, p.row), std.num.min(to, p.row + p.column.values.len()))
+                if a >= z { continue }
+                let part = p.column.values[a - p.row..z - p.row]
+                let at = (a - low - 8 * block * i) * cols + p.slot
+                for v in part {
+                    out[at] = v
+                    at += cols
+                }
+            }
+            from = to
+        }
+    })
+}
+
+/// The data set, once all parts are there.
+pub fn Builder.finish(move b: Builder) -> orge.data.Dataset fails { orge.Error } {
+    let cols = b.plan.features.len()
+    let meta = orge.data.Meta { feature_names: b.plan.names.clone(), labels: std.mem.take(mut b.sides[LABEL]), weights: std.mem.take(mut b.sides[WEIGHT]) }
+    if b.sides[QUERY].len() > 0 { meta.group_ptr = b.groups()? }
+    let texts = false
+    for f in 0..cols { if b.text[f] { texts = true } }
+    if texts {
+        for f in 0..cols {
+            meta.categories.columns.push(if b.text[f] { orge.codes.Labels.Strings(b.words[f].words()?) } else { orge.codes.Labels.Empty })
+            meta.feature_types.push(if b.text[f] { orge.data.FeatureType.Categorical } else { orge.data.FeatureType.Quantitative })
+        }
+    }
+    orge.data.Dataset.new(orge.data.Matrix.dense(std.mem.take(mut b.values), b.rows, cols)?, move meta)?
+}
+
+priv fn Builder.id_part(b: Builder, k: u64, row: u64) -> u32 {
+    if b.sides[QUERY + k].len() == 0 { 0 } else { b.sides[QUERY + k][row].to_u32() }
+}
+
+// The offsets of the groups of equal query ids.
+priv fn Builder.groups(b: Builder) -> Vec<u32> fails { orge.Error } {
+    let ids: Vec<(u32, u32, u32)> = []
+    let out: Vec<u32> = []
+    for i in 0..b.rows {
+        if b.sides[QUERY][i].is_nan() { fail orge.error("the query id is missing in row $i") }
+        let id = (b.id_part(0, i), b.id_part(1, i), b.id_part(2, i))
+        if i > 0 && ids[ids.len() - 1] == id { continue }
+        ids.push(id)
+        out.push(i.to_u32())
+    }
+    out.push(b.rows.to_u32())
+    ids.sort()
+    for i in 1..ids.len() { if ids[i] == ids[i - 1] { fail orge.error("the rows of a query must follow each other: sort the data by the query id") } }
+    out
+}

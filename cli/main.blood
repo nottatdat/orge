@@ -85,8 +85,23 @@ priv fn save_model(path: str, m: orge.model.Model) needs { std.sys.Fs } fails { 
 
 priv struct Input {
     name: str = "test", data: str = "", label: str = "", weight: str = "", margin: str = "", group: str = "", qid: str = "", types: str = "", names: str = ""
-    feature_weights: str = "", lower: str = "", upper: str = "", label_column: i64 = 0, weight_column: i64 = -1, delimiter: str = ",", one_based: bool = false
-    texts: Vec<u64> = []
+    feature_weights: str = "", lower: str = "", upper: str = "", delimiter: str = ",", one_based: bool = false
+    // Columns by name or number; "none" for none, and empty if not given.
+    label_column: str = "", weight_column: str = "", qid_column: str = "", ignore: Vec<str> = [], texts: Vec<str> = []
+}
+
+// Whether the columns of the file have names.
+priv fn Input.named(i: Input) -> bool { i.data.ends_with(".parquet") || i.data.ends_with(".pq") }
+
+// The number of a column of a file without names.
+priv fn position(key: str, value: str, missing: i64) -> i64 fails { orge.Error } { if value.len() == 0 { missing } else if value == "none" { -1 } else { small(key, value)? } }
+
+priv fn Input.label_position(i: Input) -> i64 fails { orge.Error } { if i.label.len() > 0 { -1 } else { position("label_column", i.label_column, 0)? } }
+
+priv fn given(column: str) -> str { if column == "none" { "" } else { column.clone() } }
+
+priv fn Input.roles(i: Input, features: Vec<str>, lenient: bool) -> orge.table.Roles {
+    orge.table.Roles { label: if i.label.len() > 0 { "" } else { given(i.label_column) }, weight: given(i.weight_column), query: given(i.qid_column), ignore: i.ignore.clone(), features: features.clone(), lenient }
 }
 
 priv fn Input.set(mut i: Input, key: str, value: str) -> bool fails { orge.Error } {
@@ -102,13 +117,12 @@ priv fn Input.set(mut i: Input, key: str, value: str) -> bool fails { orge.Error
         "feature_weights" => i.feature_weights = value.clone()
         "label_lower_bound" => i.lower = value.clone()
         "label_upper_bound" => i.upper = value.clone()
-        "label_column" => i.label_column = if value == "none" { -1 } else { small(key, value)? }
-        "weight_column" => i.weight_column = if value == "none" { -1 } else { small(key, value)? }
+        "label_column" => i.label_column = value.clone()
+        "weight_column" => i.weight_column = value.clone()
+        "qid_column" => i.qid_column = value.clone()
+        "ignore" => i.ignore = [s.clone() for s in value.split(",")]
         "delimiter" => i.delimiter = if value == "tab" { "\t" } else { value.clone() }
-        "text_features" => {
-            i.texts = []
-            for s in value.split(",") { i.texts.push(number(key, s)?) }
-        }
+        "text_features" => i.texts = [s.clone() for s in value.split(",")]
         "one_based" => i.one_based = value == "1"
         _ => { return false }
     }
@@ -135,14 +149,21 @@ priv fn counts(path: str) -> Vec<u64> needs { std.sys.Fs } fails { orge.Error } 
     out
 }
 
-priv fn load(i: Input, threads: u64, cols: u64 = 0) -> orge.data.Dataset needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
+// In files with names, the features are found by the names in `features`, if there are any.
+priv fn load(i: Input, threads: u64, cols: u64 = 0, features: Vec<str> = [], lenient: bool = false) -> orge.data.Dataset needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
     if i.data.len() == 0 { fail orge.error("no data file given: use data=FILE") }
-    let d = if i.data.ends_with(".orgedata") { orge.data.from_bytes(read(i.data)?)? } else if i.data.ends_with(".npy") {
+    if !i.named() && (i.qid_column.len() > 0 || i.ignore.len() > 0) { fail orge.error("qid_column and ignore need a file whose columns have names, such as .parquet") }
+    let d = if i.named() {
+        if i.texts.len() > 0 { fail orge.error("text_features is not needed: the file itself says which columns hold text") }
+        let f = orge.parquet.File.open(i.data)?
+        let plan = i.roles(features, lenient).plan(f.fields())?
+        provide { orge.Threads(threads) } { f.read(plan, 0, f.parts())? }
+    } else if i.data.ends_with(".orgedata") { orge.data.from_bytes(read(i.data)?)? } else if i.data.ends_with(".npy") {
         orge.data.Dataset.new(orge.io.parse_npy(read(i.data)?)?.to_matrix()?, orge.data.Meta {})?
     } else if i.data.ends_with(".csv") {
         if i.delimiter.len() != 1 { fail orge.error("the delimiter must be one character") }
         let text = read(i.data)?
-        provide { orge.Threads(threads) } { orge.io.parse_csv_parts(text, i.delimiter.byte(0), if i.label.len() > 0 { -1 } else { i.label_column }, i.weight_column, i.texts)? }
+        provide { orge.Threads(threads) } { orge.io.parse_csv_parts(text, i.delimiter.byte(0), i.label_position()?, position("weight_column", i.weight_column, -1)?, [number("text_features", s)? for s in i.texts])? }
     } else {
         let text = read(i.data)?
         if orge.dmatrix.is_binary(text[..]) { orge.dmatrix.read(move text)? } else { provide { orge.Threads(threads) } { orge.io.parse_libsvm_parts(text, cols, i.one_based)? } }
@@ -283,6 +304,13 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
         let eq = args[i].find("=") ?? fail orge.error("expected key=value, found `${args[i]}`")
         j.set(args[i][0..eq].clone(), args[i][eq + 1..args[i].len()].clone(), false)?
     }
+    // Evaluation data has the same columns for the same purposes, unless it says otherwise.
+    for i in 0..j.held.len() { if j.held[i].named() && j.input.named() {
+        if j.held[i].label_column.len() == 0 { j.held[i].label_column = j.input.label_column.clone() }
+        if j.held[i].weight_column.len() == 0 && j.held[i].weight.len() == 0 { j.held[i].weight_column = j.input.weight_column.clone() }
+        if j.held[i].qid_column.len() == 0 && j.held[i].qid.len() + j.held[i].group.len() == 0 { j.held[i].qid_column = j.input.qid_column.clone() }
+    } }
+    if (args[0] == "train" || args[0] == "cv") && j.input.named() && j.input.label.len() + j.input.label_column.len() == 0 { fail orge.error("say which column is the label, with label_column=NAME") }
     provide { orge.Threads(j.params.nthread) } {
         match args[0] {
             "train" => train(move j)?
@@ -312,9 +340,9 @@ priv fn train(move j: Job) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } 
     if j.config_out.len() > 0 { save(j.config_out, std.bytes.of_str(j.params.to_config()))? }
     if j.cache.len() > 0 || j.batch > 0 { return train_in_batches(j)? }
     let t0 = std.perf.now_ns()
-    let d = load(j.input, j.params.nthread)?
-    let cols = d.x.cols()
     let from: Option<orge.model.Model> = if j.model.len() > 0 { .Some(load_model(j)?) } else { .None }
+    let d = load(j.input, j.params.nthread, 0, if from is .Some(m) { m.feature_names.clone() } else { [] })?
+    let cols = d.x.cols()
     if from is .Some(m) { check_texts(m, d)? }
     if j.timing {
         forget_peak()?
@@ -332,7 +360,7 @@ priv fn train_in_batches(j: Job) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Ta
     if i.texts.len() > 0 { fail orge.error("text_features does not work with batches") }
     if i.delimiter.len() != 1 { fail orge.error("the delimiter must be one character") }
     let given = i.label.len() > 0 || i.data.ends_with(".npy")
-    let source = orge.io.Source.open(i.data, (if j.batch > 0 { j.batch } else { 64u64 }) << 20, i.delimiter.byte(0), if i.label.len() > 0 { -1 } else { i.label_column }, i.weight_column, 0, i.one_based)?
+    let source = orge.io.Source.open(i.data, (if j.batch > 0 { j.batch } else { 64u64 }) << 20, i.delimiter.byte(0), i.label_position()?, position("weight_column", i.weight_column, -1)?, 0, i.one_based)?
     let b = orge.batches.Builder.new(j.params.max_bin, j.params.sparse_threshold)
     let meta = orge.data.Meta {}
     describe(i, mut meta)?
@@ -409,7 +437,7 @@ priv fn boost(j: Job, move r: orge.fit.Run, cols: u64, file: [u8], t0: u64, t1: 
     let t2 = std.perf.now_ns()
     if j.eval_train { r.watch_train("train") }
     for h in j.held {
-        let d = load(h, j.params.nthread, cols)?
+        let d = load(h, j.params.nthread, cols, r.trainer.model.feature_names)?
         check_texts(r.trainer.model, d)?
         r.watch(h.name, move d)?
     }
@@ -430,7 +458,7 @@ priv fn boost(j: Job, move r: orge.fit.Run, cols: u64, file: [u8], t0: u64, t1: 
 priv fn predict(j: Job) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { orge.Error } {
     let t0 = std.perf.now_ns()
     let m = load_model(j)?
-    let d = load(j.input, j.params.nthread, m.features)?
+    let d = load(j.input, j.params.nthread, m.features, m.feature_names, true)?
     check_texts(m, d)?
     let t1 = std.perf.now_ns()
     let v = match j.output {

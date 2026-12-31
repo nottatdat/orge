@@ -1,0 +1,6 @@
+namespace orge.unpack
+
+test "Snappy and LZ4 blocks" {
+    // The example of the format description: a literal, and a copy that overlaps itself.
+    assert unpack(.Snappy, [7u8, 8, 'x', 'a', 'b', 0b01, 2], 7)? == std.bytes.of_str("xababab")
+}

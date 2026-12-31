@@ -1,0 +1,801 @@
+/// Reading Parquet files, written from the format's description at https://github.com/apache/parquet-format.
+///
+/// All plain columns can be read, with every encoding that is not marked as a preview. Lists and maps cannot. Files are untrusted:
+/// lengths and counts are checked before they are used, and errors name the part of the file and the column.
+namespace orge.parquet
+
+// Thrift's compact protocol.
+
+priv fn varint(d: [u8], mut at: u64) -> u64 fails { orge.Error } {
+    let (x, shift) = (0u64, 0u64)
+    loop {
+        if at >= d.len() || shift > 63 { fail orge.error("the metadata is damaged") }
+        let b = d[at].to_u64()
+        at += 1
+        x = x | ((b & 127) << shift)
+        if b < 128 { return x }
+        shift += 7
+        continue()
+    }
+}
+
+priv fn zigzag(x: u64) -> i64 { (x >> 1).to_i64() ^ (0i64 - (x & 1).to_i64()) }
+
+/// Walks over the fields of a struct.
+priv struct Fields { id: i64 = 0, kind: u64 = 0 }
+
+// Goes to the next field; false at the end of the struct.
+priv fn Fields.next(mut f: Fields, d: [u8], mut at: u64) -> bool fails { orge.Error } {
+    if at >= d.len() { fail orge.error("the metadata is damaged") }
+    let b = d[at].to_u64()
+    at += 1
+    if b == 0 { return false }
+    f.kind = b & 15
+    f.id = if b >= 16 { f.id.wrapping_add((b >> 4).to_i64()) } else { zigzag(varint(d, mut at)?) }
+    true
+}
+
+priv fn Fields.int(f: Fields, d: [u8], mut at: u64) -> i64 fails { orge.Error } {
+    if f.kind < 4 || f.kind > 6 { fail orge.error("the metadata is damaged") }
+    zigzag(varint(d, mut at)?)
+}
+
+// A number that must not be negative. The limit leaves room for sums.
+priv fn Fields.count(f: Fields, d: [u8], mut at: u64) -> u64 fails { orge.Error } {
+    let x = f.int(d, mut at)?
+    if x < 0 || x >= 1i64 << 48 { fail orge.error("the metadata is damaged") }
+    x.to_u64()
+}
+
+priv fn Fields.bytes(f: Fields, d: [u8], mut at: u64) -> [u8] from { d } fails { orge.Error } {
+    let n = if f.kind == 8 { varint(d, mut at)? } else { d.len() }
+    if n > d.len() - at { fail orge.error("the metadata is damaged") }
+    at += n
+    d[at - n..at]
+}
+
+priv fn Fields.expect(f: Fields, kind: u64) fails { orge.Error } { if f.kind != kind { fail orge.error("the metadata is damaged") } }
+
+// The kind and number of a list's elements. Every element takes at least a byte.
+priv fn elements(d: [u8], mut at: u64) -> (u64, u64) fails { orge.Error } {
+    if at >= d.len() { fail orge.error("the metadata is damaged") }
+    let b = d[at].to_u64()
+    at += 1
+    let n = if b >> 4 == 15 { varint(d, mut at)? } else { b >> 4 }
+    if n > d.len() - at { fail orge.error("the metadata is damaged") }
+    (b & 15, n)
+}
+
+priv fn skip(d: [u8], mut at: u64, kind: u64, depth: u64 = 0) fails { orge.Error } {
+    if depth > 32 { fail orge.error("the metadata is damaged") }
+    let bytes: u64 = 0
+    match kind {
+        1 | 2 => {}
+        3 => bytes = 1
+        4 | 5 | 6 => { varint(d, mut at)? }
+        7 => bytes = 8
+        8 => bytes = varint(d, mut at)?
+        9 | 10 => {
+            let (inner, n) = elements(d, mut at)?
+            for _i in 0..n { if inner <= 2 { skip(d, mut at, 3, depth + 1)? } else { skip(d, mut at, inner, depth + 1)? } }
+        }
+        11 => {
+            let n = varint(d, mut at)?
+            if n > d.len() - at { fail orge.error("the metadata is damaged") }
+            if n > 0 {
+                if at >= d.len() { fail orge.error("the metadata is damaged") }
+                let kinds = d[at].to_u64()
+                at += 1
+                for _i in 0..n { for k in [kinds >> 4, kinds & 15] { skip(d, mut at, if k <= 2 { 3 } else { k }, depth + 1)? } }
+            }
+        }
+        12 => {
+            let f = Fields {}
+            while f.next(d, mut at)? { skip(d, mut at, f.kind, depth + 1)? }
+        }
+        _ => fail orge.error("the metadata is damaged")
+    }
+    if bytes > d.len() - at { fail orge.error("the metadata is damaged") }
+    at += bytes
+}
+
+// The file's description.
+
+/// How stored values become numbers.
+@derive(Copy, Eq)
+priv enum Kind { Bool, I32, U32, I64, U64, F16, F32, F64, Int96, Decimal, Text }
+
+priv struct Leaf {
+    name: str
+    /// The outermost column around it.
+    top: str
+    kind: Kind = Kind.Text
+    /// Bytes of a stored value; 0 for texts and other values of any length.
+    width: u64 = 0
+    /// What a number is divided by: units of times, and decimals.
+    unit: f64 = 1.0
+    /// How many of the column and those around it may be null.
+    optional: u64 = 0
+    /// Why the column cannot be read.
+    problem: str = ""
+}
+
+@derive(Copy)
+priv struct Chunk { codec: i64 = 0, values: u64 = 0, at: u64 = 0, len: u64 = 0, kind: i64 = -1, problem: bool = false }
+
+priv struct Group { rows: u64, chunks: Vec<Chunk> }
+
+pub struct File {
+    priv path: str
+    // The whole file, if it does not come from a path.
+    priv data: Vec<u8>
+    priv size: u64
+    priv leaves: Vec<Leaf>
+    priv groups: Vec<Group>
+}
+
+/// Reads the description at the end of a file.
+pub fn File.open(path: str) -> File needs { std.sys.Fs } fails { orge.Error } {
+    let (_none, size) = orge.io.read_part(path, 0, 1)?
+    let f = File { path: path.clone(), data: [], size, leaves: [], groups: [] }
+    f.start()?
+    f
+}
+
+/// The same for a file in memory.
+pub fn File.of(move data: Vec<u8>) -> File needs { std.sys.Fs } fails { orge.Error } {
+    let f = File { path: "", size: data.len(), data, leaves: [], groups: [] }
+    f.start()?
+    f
+}
+
+priv fn File.bytes(f: File, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { orge.Error } {
+    let out = if f.data.len() > 0 { std.slice.to_vec(f.data[at..at + len]) } else {
+        let (part, _size) = orge.io.read_part(f.path, at, len)?
+        part
+    }
+    if out.len() != len { fail orge.error("the file ends too early") }
+    out
+}
+
+priv fn File.start(mut f: File) needs { std.sys.Fs } fails { orge.Error } {
+    if f.size < 12 { fail orge.error("this is not a Parquet file: it is too short") }
+    let near = std.num.min(f.size, 65536)
+    let tail = f.bytes(f.size - near, near)?
+    let magic = tail[near - 4..near]
+    if magic == b"PARE" { fail orge.error("the Parquet file is encrypted, which is not supported") }
+    if magic != b"PAR1" { fail orge.error("this is not a Parquet file, or its end is missing") }
+    let len = std.bytes.load_u32_le(tail, near - 8).to_u64()
+    if len > f.size - 12 { fail orge.error("the metadata is damaged") }
+    if len <= near - 8 { f.describe(tail[near - 8 - len..near - 8])? } else {
+        let all = f.bytes(f.size - 8 - len, len)?
+        f.describe(all[..])?
+    }
+}
+
+priv fn File.describe(mut f: File, d: [u8]) fails { orge.Error } {
+    let (at, t, rows, encrypted) = (0u64, Fields {}, 0u64, false)
+    while t.next(d, mut at)? {
+        match t.id {
+            2 => {
+                t.expect(9)?
+                f.leaves = schema(d, mut at)?
+            }
+            3 => rows = t.count(d, mut at)?
+            4 => {
+                t.expect(9)?
+                let (kind, n) = elements(d, mut at)?
+                if kind != 12 { fail orge.error("the metadata is damaged") }
+                for g in 0..n {
+                    let r = row_group(d, mut at) catch { e => fail orge.error("row group $g: ${e.message}") }
+                    f.groups.push(move r)
+                }
+            }
+            8 => {
+                encrypted = true
+                skip(d, mut at, t.kind)?
+            }
+            _ => skip(d, mut at, t.kind)?
+        }
+    }
+    if encrypted { fail orge.error("the Parquet file has encrypted columns, which are not supported") }
+    let total: u64 = 0
+    for i in 0..f.groups.len() {
+        if f.groups[i].chunks.len() != f.leaves.len() { fail orge.error("row group $i has ${f.groups[i].chunks.len()} columns, the file has ${f.leaves.len()}") }
+        total += f.groups[i].rows
+        if total >= 1u64 << 32 { fail orge.error("the file has more than 4294967295 rows") }
+    }
+    if total != rows { fail orge.error("the row groups have $total rows, the file says $rows") }
+}
+
+priv struct Element { kind: i64 = -1, width: u64 = 0, repetition: i64 = 0, name: str = "", children: u64 = 0, old: i64 = -1, scale: i64 = 0, logical: i64 = -1, unit: i64 = 0, signed: bool = true }
+
+priv fn element(d: [u8], mut at: u64) -> Element fails { orge.Error } {
+    let (e, t) = (Element {}, Fields {})
+    while t.next(d, mut at)? {
+        match t.id {
+            1 => e.kind = t.int(d, mut at)?
+            2 => e.width = t.count(d, mut at)?
+            3 => e.repetition = t.int(d, mut at)?
+            4 => e.name = std.slice.to_vec(t.bytes(d, mut at)?).to_str() catch { _ => fail orge.error("a column name is not UTF-8") }
+            5 => e.children = t.count(d, mut at)?
+            6 => e.old = t.int(d, mut at)?
+            7 => e.scale = t.int(d, mut at)?
+            10 => {
+                // A union: the field that is there says what the type is.
+                t.expect(12)?
+                let u = Fields {}
+                while u.next(d, mut at)? {
+                    e.logical = u.id
+                    u.expect(12)?
+                    let v = Fields {}
+                    while v.next(d, mut at)? {
+                        if u.id == 5 && v.id == 1 { e.scale = v.int(d, mut at)? } else if u.id == 10 && v.id == 2 { e.signed = v.kind == 1 } else if (u.id == 7 || u.id == 8) && v.id == 2 {
+                            v.expect(12)?
+                            let w = Fields {}
+                            while w.next(d, mut at)? {
+                                e.unit = w.id
+                                skip(d, mut at, w.kind)?
+                            }
+                        } else { skip(d, mut at, v.kind)? }
+                    }
+                }
+            }
+            _ => skip(d, mut at, t.kind)?
+        }
+    }
+    e
+}
+
+// The columns that hold values. The schema is a tree in depth-first order.
+priv fn schema(d: [u8], mut at: u64) -> Vec<Leaf> fails { orge.Error } {
+    let (kind, n) = elements(d, mut at)?
+    if kind != 12 || n == 0 { fail orge.error("the metadata is damaged") }
+    let root = element(d, mut at)?
+    // For every open group: how many members are left, its name, how many of the groups may be null, and whether it repeats.
+    let open: Vec<(u64, str, u64, bool)> = [(root.children, "", 0, false)]
+    let out: Vec<Leaf> = []
+    for _i in 1..n {
+        while open.len() > 0 && open[open.len() - 1].0 == 0 { open.truncate(open.len() - 1) }
+        if open.len() == 0 || open.len() > 32 { fail orge.error("the metadata is damaged") }
+        let e = element(d, mut at)?
+        let last = open.len() - 1
+        open[last].0 -= 1
+        let name = if last == 0 { e.name.clone() } else { "${open[last].1}.${e.name}" }
+        let optional = open[last].2 + if e.repetition == 0 { 0 } else { 1 }
+        let repeated = open[last].3 || e.repetition == 2 || e.logical == 2 || e.logical == 3
+        if e.kind < 0 { open.push((e.children, move name, optional, repeated)) } else {
+            let top = if last == 0 { name.clone() } else { open[1].1.clone() }
+            let l = leaf(e, move name, move top)
+            l.optional = optional
+            if repeated { l.problem = "is a list or a map" }
+            out.push(move l)
+        }
+    }
+    out
+}
+
+priv fn leaf(e: Element, move name: str, move top: str) -> Leaf {
+    let l = Leaf { name, top }
+    let decimal = e.logical == 5 || e.logical < 0 && e.old == 5
+    match e.kind {
+        0 => l.kind = .Bool
+        1 => {
+            l.kind = if e.logical == 10 && !e.signed || e.logical < 0 && e.old >= 11 && e.old <= 13 { Kind.U32 } else { Kind.I32 }
+            l.width = 4
+            if e.logical == 7 || e.logical < 0 && e.old == 7 { l.unit = 1e3 }
+        }
+        2 => {
+            l.kind = if e.logical == 10 && !e.signed || e.logical < 0 && e.old == 14 { Kind.U64 } else { Kind.I64 }
+            l.width = 8
+            if e.logical == 7 || e.logical == 8 { l.unit = if e.unit == 1 { 1e3 } else if e.unit == 2 { 1e6 } else { 1e9 } }
+            if e.logical < 0 && e.old == 9 { l.unit = 1e3 }
+            if e.logical < 0 && (e.old == 8 || e.old == 10) { l.unit = 1e6 }
+        }
+        3 => {
+            l.kind = .Int96
+            l.width = 12
+        }
+        4 => {
+            l.kind = .F32
+            l.width = 4
+        }
+        5 => {
+            l.kind = .F64
+            l.width = 8
+        }
+        6 => {
+            l.kind = if decimal { Kind.Decimal } else { Kind.Text }
+            // Text, enumerations and JSON; without a type it can be anything, so the bytes decide.
+            if !decimal && e.logical >= 0 && e.logical != 1 && e.logical != 4 && e.logical != 12 { l.problem = "holds binary data" }
+        }
+        7 => {
+            l.width = e.width
+            if e.logical == 15 && e.width == 2 { l.kind = .F16 } else if decimal && e.width > 0 { l.kind = .Decimal } else { l.problem = "holds binary data" }
+        }
+        _ => l.problem = "has an unknown type"
+    }
+    if decimal {
+        if e.scale < 0 || e.scale > 300 { l.problem = "has a decimal scale of ${e.scale}" } else { for _i in 0..e.scale { l.unit *= 10.0 } }
+    }
+    l
+}
+
+priv fn row_group(d: [u8], mut at: u64) -> Group fails { orge.Error } {
+    let (g, t) = (Group { rows: 0, chunks: [] }, Fields {})
+    while t.next(d, mut at)? {
+        match t.id {
+            1 => {
+                t.expect(9)?
+                let (kind, n) = elements(d, mut at)?
+                if kind != 12 { fail orge.error("the metadata is damaged") }
+                for _i in 0..n { g.chunks.push(chunk(d, mut at)?) }
+            }
+            3 => g.rows = t.count(d, mut at)?
+            _ => skip(d, mut at, t.kind)?
+        }
+    }
+    g
+}
+
+priv fn chunk(d: [u8], mut at: u64) -> Chunk fails { orge.Error } {
+    let (c, t, dictionary) = (Chunk {}, Fields {}, 0u64)
+    while t.next(d, mut at)? {
+        // Values in another file, or encrypted ones.
+        if t.id == 1 || t.id == 8 { c.problem = true }
+        if t.id == 3 && t.kind == 12 {
+            let m = Fields {}
+            while m.next(d, mut at)? {
+                match m.id {
+                    1 => c.kind = m.int(d, mut at)?
+                    4 => c.codec = m.int(d, mut at)?
+                    5 => c.values = m.count(d, mut at)?
+                    7 => c.len = m.count(d, mut at)?
+                    9 => c.at = m.count(d, mut at)?
+                    11 => dictionary = m.count(d, mut at)?
+                    _ => skip(d, mut at, m.kind)?
+                }
+            }
+        } else { skip(d, mut at, t.kind)? }
+    }
+    if dictionary > 0 && dictionary < c.at { c.at = dictionary }
+    c
+}
+
+// Pages.
+
+priv struct Page { kind: i64 = -1, size: u64 = 0, len: u64 = 0, values: u64 = 0, encoding: i64 = -1, levels: i64 = 3, before: u64 = 0, defined: u64 = 0, packed: bool = true }
+
+priv fn page(d: [u8], mut at: u64) -> Page fails { orge.Error } {
+    let (p, t) = (Page {}, Fields {})
+    while t.next(d, mut at)? {
+        match t.id {
+            1 => p.kind = t.int(d, mut at)?
+            2 => p.size = t.count(d, mut at)?
+            3 => p.len = t.count(d, mut at)?
+            5 | 7 | 8 => {
+                t.expect(12)?
+                let v = Fields {}
+                while v.next(d, mut at)? {
+                    match (t.id, v.id) {
+                        (_, 1) => p.values = v.count(d, mut at)?
+                        (5, 2) | (7, 2) | (8, 4) => p.encoding = v.int(d, mut at)?
+                        (5, 3) => p.levels = v.int(d, mut at)?
+                        (8, 5) => p.defined = v.count(d, mut at)?
+                        (8, 6) => p.before = v.count(d, mut at)?
+                        (8, 7) => p.packed = v.kind == 1
+                        _ => skip(d, mut at, v.kind)?
+                    }
+                }
+            }
+            _ => skip(d, mut at, t.kind)?
+        }
+    }
+    p
+}
+
+priv fn codec(id: i64) -> orge.unpack.Codec fails { orge.Error } {
+    match id {
+        0 => .Stored
+        1 => .Snappy
+        2 => .Gzip
+        6 => .Zstd
+        7 => .Lz4
+        _ => fail orge.error("the compression ${match id { 3 => "LZO", 4 => "Brotli", 5 => "LZ4 of old files", _ => "number $id" }} is not supported; write the file with ZSTD, Snappy, GZIP or LZ4_RAW")
+    }
+}
+
+const PAGE: u64 = 67108864
+
+/// Reads one chunk of a column. `part` 0 gives the values as numbers; 1 to 3 give parts of 22 bits of whole numbers, for exact ids.
+priv fn decode(d: [u8], l: Leaf, c: Chunk, rows: u64, part: u64) -> orge.table.Column fails { orge.Error } {
+    let codec = codec(c.codec)?
+    let text = l.kind == .Text
+    let out = Vec.filled<f32>(rows, std.f32.NAN)
+    let row: u64 = 0
+    let names = orge.table.Names.new()
+    let (at, plain, table, known) = (0u64, (Vec.new<u8>(), Vec.new<u64>()), Vec.new<f32>(), Vec.new<f32>())
+    let (dictionary, spent) = (false, 0u64)
+    while row < rows {
+        if at >= d.len() { fail orge.error("there are $row values for $rows rows") }
+        let p = page(d, mut at)?
+        if p.len > d.len() - at { fail orge.error("a page is longer than its column") }
+        let body = d[at..at + p.len]
+        at += p.len
+        // Indexes and pages without values need no work.
+        if p.kind == 1 || p.kind != 2 && p.values == 0 { continue }
+        // Real data shrinks by less than this, and the limit is for all pages together.
+        spent += p.size
+        if spent > std.num.max(PAGE, 1024 * d.len()) && p.size > 1024 * p.len { fail orge.error("the pages would need $spent bytes or more, which is too much for their compressed size") }
+        if p.kind == 2 {
+            if dictionary || p.encoding != 0 && p.encoding != 2 { fail orge.error("the dictionary is damaged") }
+            dictionary = true
+            let raw = orge.unpack.unpack(codec, body, p.size)?
+            if p.values > 8 * raw.len() { fail orge.error("the dictionary is damaged") }
+            if text {
+                if p.values.to_f32() > orge.bins.MAX_CATEGORY { fail orge.error("there are too many different texts for categories") }
+                plain.1 = offsets(raw[..], p.values)?
+                table = [i.to_f32() for i in 0..p.values]
+                known = Vec.filled<f32>(p.values, -1.0)
+                plain.0 = move raw
+            } else {
+                table = Vec.filled<f32>(p.values, 0.0)
+                numbers(raw[..], l, part, mut table)?
+            }
+            continue
+        }
+        if p.kind != 0 && p.kind != 3 { fail orge.error("there is a page of the unknown kind ${p.kind}") }
+        if p.values > rows - row { fail orge.error("there are more values than rows") }
+        // Before the values: one level for each, which tells the nulls.
+        let mask = Vec.filled<f32>(if l.optional > 0 { p.values } else { 0 }, 0.0)
+        let raw: Vec<u8> = []
+        let from: u64 = 0
+        let present = p.values
+        let bits = 64 - l.optional.leading_zeros()
+        let first = if l.optional == 0 { [] } else {
+            let t = Vec.filled<f32>(l.optional + 1, 0.0)
+            t[l.optional] = 1.0
+            t
+        }
+        if p.kind == 0 {
+            raw = orge.unpack.unpack(codec, body, p.size)?
+            if l.optional > 0 {
+                if p.levels != 3 { fail orge.error("the levels have the encoding ${p.levels}, which is not supported") }
+                let n = sized(raw[..], 0)?
+                runs(raw[4..4 + n], bits, first[..], mut mask)?
+                from = 4 + n
+            }
+        } else {
+            if p.before > p.len || p.defined > p.len - p.before || p.before + p.defined > p.size { fail orge.error("the levels are longer than their page") }
+            let start = p.before + p.defined
+            if l.optional > 0 { runs(body[p.before..start], bits, first[..], mut mask)? }
+            if start < p.len { raw = orge.unpack.unpack(if p.packed { codec } else { orge.unpack.Codec.Stored }, body[start..], p.size - start)? }
+        }
+        if l.optional > 0 {
+            present = 0
+            for m in mask { present += m.to_u64() }
+        }
+        let values = raw[from..]
+        let to = out.slice_mut(row, row + present)
+        if present > 0 {
+            match p.encoding {
+                2 | 8 => {
+                    if !dictionary { fail orge.error("the dictionary is missing") }
+                    if values.len() == 0 || values[0] > 32 { fail orge.error("the dictionary's indices are damaged") }
+                    runs(values[1..], values[0].to_u64(), table[..], mut to)?
+                    if text { for i in 0..present {
+                        let k = to[i].to_u64()
+                        if known[k] == -1.0 { known[k] = names.code(plain.0[plain.1[2 * k]..plain.1[2 * k + 1]])? }
+                        to[i] = known[k]
+                    } }
+                }
+                3 => {
+                    if l.kind != .Bool { fail orge.error("the encoding 3 does not fit the type") }
+                    let n = sized(values, 0)?
+                    runs(values[4..4 + n], 1, [0.0f32, 1.0][..], mut to)?
+                }
+                0 | 5 | 6 | 7 | 9 => {
+                    let flat: Vec<u8> = []
+                    if p.encoding != 0 {
+                        if p.encoding == 9 { join_streams(values, l.width, present, mut flat)? } else if p.encoding == 5 {
+                            if l.width != 4 && l.width != 8 { fail orge.error("the encoding 5 does not fit the type") }
+                            for x in deltas(values, mut 0u64, present)? { if l.width == 4 { std.Vec.push_u32_le(mut flat, x.to_u32()) } else { std.Vec.push_u64_le(mut flat, x) } }
+                        } else { join_texts(values, p.encoding == 7, l.width, present, mut flat)? }
+                    }
+                    let v = if p.encoding == 0 { values } else { flat[..] }
+                    if text {
+                        let o = offsets(v, present)?
+                        for i in 0..present { to[i] = names.code(v[o[2 * i]..o[2 * i + 1]])? }
+                    } else { numbers(v, l, part, mut to)? }
+                }
+                _ => fail orge.error("the encoding ${p.encoding} is not supported")
+            }
+        }
+        // Moves the values to their rows, from the last to the first.
+        if present < p.values {
+            let k = present
+            for j in 0..p.values {
+                let i = p.values - 1 - j
+                if mask[i] == 1.0 {
+                    k -= 1
+                    out[row + i] = out[row + k]
+                } else { out[row + i] = std.f32.NAN }
+            }
+        }
+        row += p.values
+    }
+    orge.table.Column { values: out, words: names.words()?, text }
+}
+
+// The length that stands before a part.
+priv fn sized(d: [u8], at: u64) -> u64 fails { orge.Error } {
+    if d.len() < at + 4 || std.bytes.load_u32_le(d, at).to_u64() > d.len() - at - 4 { fail orge.error("a part is longer than its page") }
+    std.bytes.load_u32_le(d, at).to_u64()
+}
+
+/// Fills `to` from small numbers, stored as runs of equal ones and as packed bits, with what `table` has for them.
+priv fn runs(d: [u8], bits: u64, table: [f32], mut to: [f32]) fails { orge.Error } {
+    let (at, i) = (0u64, 0u64)
+    while i < to.len() {
+        let left = to.len() - i
+        let head = varint(d, mut at)?
+        if head & 1 == 0 {
+            let bytes = (bits + 7) / 8
+            if bytes > d.len() - at { fail orge.error("a run is damaged") }
+            let k = orge.unpack.little(d, at, bytes)
+            at += bytes
+            if k >= table.len() { fail orge.error("the index $k is outside of the dictionary") }
+            let (count, v) = (std.num.min(head >> 1, left), table[k])
+            for j in i..i + count { to[j] = v }
+            i += count
+        } else {
+            // Groups of eight numbers; the last one can hold more than are needed.
+            let groups = std.num.min(head >> 1, left / 8 + 1)
+            let count = std.num.min(groups * 8, left)
+            if (count * bits + 7) / 8 > d.len() - at { fail orge.error("a run is damaged") }
+            if !unpack_bits(d[at..], bits, table, mut to[i..i + count]) { fail orge.error("an index is outside of the dictionary") }
+            at += std.num.min(groups * bits, d.len() - at)
+            i += count
+        }
+    }
+}
+
+@inline
+priv fn bits_at(d: [u8], bit: u64, bits: u64) -> u64 {
+    let at = bit >> 3
+    let x = if at + 8 <= d.len() { std.bytes.load_u64_le(d, at) } else { orge.unpack.little(d, at, std.num.min(d.len() - at, 8)) }
+    let low = x >> (bit & 7)
+    // Wide numbers can end in a ninth byte.
+    let all = if (bit & 7) + bits > 64 { low | (d[at + 8].to_u64() << (64 - (bit & 7))) } else { low }
+    if bits == 64 { all } else { all & ((1u64 << bits) - 1) }
+}
+
+// False if a number is outside of the table.
+priv fn unpack_bits(d: [u8], bits: u64, table: [f32], mut to: [f32]) -> bool {
+    let good = true
+    for i in 0..to.len() {
+        let k = if bits == 0 { 0 } else { bits_at(d, i * bits, bits) }
+        if k < table.len() { to[i] = table[k] } else { good = false }
+    }
+    good
+}
+
+/// Reads numbers stored as differences. `at` is where they start, and then where they end.
+priv fn deltas(d: [u8], mut at: u64, n: u64) -> Vec<u64> fails { orge.Error } {
+    let block = varint(d, mut at)?
+    let minis = varint(d, mut at)?
+    let total = varint(d, mut at)?
+    let last = zigzag(varint(d, mut at)?).to_u64()
+    if minis == 0 || minis > 65536 || block == 0 || block > 1u64 << 24 || block % minis != 0 || (block / minis) % 8 != 0 || total != n { fail orge.error("the differences are damaged") }
+    let per = block / minis
+    let out: Vec<u64> = Vec.with_capacity(n)
+    if n > 0 { out.push(last) }
+    while out.len() < n {
+        let low = zigzag(varint(d, mut at)?).to_u64()
+        if minis > d.len() - at { fail orge.error("the differences are damaged") }
+        let widths = at
+        at += minis
+        for m in 0..minis {
+            if out.len() >= n { break }
+            let bits = d[widths + m].to_u64()
+            if bits > 64 || per / 8 * bits > d.len() - at { fail orge.error("the differences are damaged") }
+            let part = d[at..at + per / 8 * bits]
+            at += per / 8 * bits
+            for i in 0..std.num.min(per, n - out.len()) {
+                last = last.wrapping_add(low).wrapping_add(if bits == 0 { 0 } else { bits_at(part, i * bits, bits) })
+                out.push(last)
+            }
+        }
+    }
+    out
+}
+
+// Texts stored as lengths and then bytes, with `shared` after the length of what each has in common with the one before. The
+// result is as in the plain encoding: every text after its length, or without it if they have a fixed width.
+priv fn join_texts(d: [u8], shared: bool, width: u64, n: u64, mut out: Vec<u8>) fails { orge.Error } {
+    let at: u64 = 0
+    let same: Vec<u64> = if shared { deltas(d, mut at, n)? } else { [] }
+    let lens = deltas(d, mut at, n)?
+    let (before, before_len) = (0u64, 0u64)
+    for i in 0..n {
+        let keep = if shared { same[i] } else { 0 }
+        if keep > before_len || lens[i] > d.len() - at { fail orge.error("the texts are damaged") }
+        let len = keep + lens[i]
+        if width > 0 && len != width { fail orge.error("the texts are damaged") }
+        // Long common beginnings can make a small page huge.
+        if out.len() + len > std.num.max(PAGE, 1024 * d.len()) { fail orge.error("the texts of a page are too long") }
+        if width == 0 { std.Vec.push_u32_le(mut out, len.to_u32()) }
+        let start = out.len()
+        out.reserve(len)
+        for k in 0..keep { out.push(out[before + k]) }
+        out.push_bytes(d[at..at + lens[i]])
+        at += lens[i]
+        before = start
+        before_len = len
+    }
+}
+
+// Undoes the split of numbers into one stream for each of their bytes.
+priv fn join_streams(d: [u8], width: u64, n: u64, mut out: Vec<u8>) fails { orge.Error } {
+    if width == 0 { fail orge.error("the encoding 9 does not fit the type") }
+    if d.len() / width < n { fail orge.error("a page has too few values") }
+    let count = d.len() / width
+    out.resize_u8(n * width, 0)
+    for b in 0..width {
+        let stream = d[b * count..b * count + n]
+        for i in 0..n { out[i * width + b] = stream[i] }
+    }
+}
+
+// Where each of `n` texts begins and ends.
+priv fn offsets(d: [u8], n: u64) -> Vec<u64> fails { orge.Error } {
+    if n > d.len() / 4 { fail orge.error("a page has too few values") }
+    let out: Vec<u64> = Vec.with_capacity(2 * n)
+    let at: u64 = 0
+    for _i in 0..n {
+        let len = sized(d, at)?
+        out.push(at + 4)
+        at += 4 + len
+        out.push(at)
+    }
+    out
+}
+
+/// Fills `to` from plain values. Those of 64 bits are rounded once.
+priv fn numbers(d: [u8], l: Leaf, part: u64, mut to: [f32]) fails { orge.Error } {
+    let n = to.len()
+    if l.kind == .Decimal && l.width == 0 {
+        let o = offsets(d, n)?
+        if part > 0 { fail orge.error("a query id must be a whole number or a text") }
+        for i in 0..n { to[i] = (big_endian(d[o[2 * i]..o[2 * i + 1]]) / l.unit).to_f32() }
+        return
+    }
+    let room = if l.kind == .Bool { 8 * d.len() } else { d.len() / l.width }
+    if n > room { fail orge.error("a page has too few values") }
+    if part > 0 {
+        let shift = 22 * (part - 1)
+        for i in 0..n {
+            let x = match l.kind {
+                .Bool => (d[i / 8].to_u64() >> (i % 8)) & 1
+                .I32 | .U32 => std.bytes.load_u32_le(d, 4 * i).to_u64()
+                .I64 | .U64 => std.bytes.load_u64_le(d, 8 * i)
+                _ => fail orge.error("a query id must be a whole number or a text")
+            }
+            to[i] = ((x >> shift) & 0x3f_ffff).to_f32()
+        }
+        return
+    }
+    let whole = l.unit == 1.0
+    match l.kind {
+        .Bool => for i in 0..n { to[i] = ((d[i / 8].to_u64() >> (i % 8)) & 1).to_f32() }
+        .I32 => if whole { for i in 0..n { to[i] = std.bytes.load_i32_le(d, 4 * i).to_f32() } } else { for i in 0..n { to[i] = (std.bytes.load_i32_le(d, 4 * i).to_f64() / l.unit).to_f32() } }
+        .U32 => for i in 0..n { to[i] = std.bytes.load_u32_le(d, 4 * i).to_f32() }
+        .I64 => if whole { for i in 0..n { to[i] = std.bytes.load_i64_le(d, 8 * i).to_f32() } } else { for i in 0..n { to[i] = (std.bytes.load_i64_le(d, 8 * i).to_f64() / l.unit).to_f32() } }
+        .U64 => for i in 0..n { to[i] = std.bytes.load_u64_le(d, 8 * i).to_f32() }
+        .F16 => for i in 0..n { to[i] = f16.from_bits(std.bytes.load_u16_le(d, 2 * i)).to_f32() }
+        .F32 => for i in 0..n { to[i] = f32.from_bits(std.bytes.load_u32_le(d, 4 * i)) }
+        .F64 => for i in 0..n { to[i] = f64.from_bits(std.bytes.load_u64_le(d, 8 * i)).to_f32() }
+        // Nanoseconds of the day, and the day, counted from noon of 4713 BC.
+        .Int96 => for i in 0..n { to[i] = ((std.bytes.load_u32_le(d, 12 * i + 8).to_f64() - 2440588.0) * 86400.0 + std.bytes.load_u64_le(d, 12 * i).to_f64() / 1e9).to_f32() }
+        _ => for i in 0..n { to[i] = (big_endian(d[l.width * i..l.width * (i + 1)]) / l.unit).to_f32() }
+    }
+}
+
+// A signed number of any length, rounded once.
+priv fn big_endian(d: [u8]) -> f64 {
+    if d.len() == 0 { return 0.0 }
+    let negative = d[0] >= 128
+    // The amount is the number, or its complement plus one.
+    let flip: u8 = if negative { 255 } else { 0 }
+    let (x, rest, sticky) = (0u64, 0u64, false)
+    for b in d {
+        if x < 1u64 << 56 { x = (x << 8) | (b ^ flip).to_u64() } else {
+            rest += 1
+            if b ^ flip != 0 { sticky = true }
+        }
+    }
+    if negative && rest == 0 { x += 1 }
+    if sticky || negative && rest > 0 { x = x | 1 }
+    let y = x.to_f64()
+    for _i in 0..rest { y *= 256.0 }
+    if negative { 0.0 - y } else { y }
+}
+
+// Reading.
+
+/// The number of row groups, which can be read apart.
+pub fn File.parts(f: File) -> u64 { f.groups.len() }
+
+pub fn File.rows(f: File) -> u64 {
+    let n: u64 = 0
+    for g in f.groups { n += g.rows }
+    n
+}
+
+pub fn File.fields(f: File) -> Vec<orge.table.Field> { [orge.table.Field { name: l.name.clone(), top: l.top.clone() } for l in f.leaves] }
+
+// A chunk, if its place in the file was checked.
+priv fn File.column(f: File, group: u64, k: u64, part: u64) -> orge.table.Column needs { std.sys.Fs } fails { orge.Error } {
+    let c = f.groups[group].chunks[k]
+    decode(f.bytes(c.at, c.len)?[..], f.leaves[k], c, f.groups[group].rows, part)?
+}
+
+/// How many cells are decoded before they go into the matrix.
+const CELLS: u64 = 33554432
+
+/// Reads the columns of the plan from the row groups `from` to `to`.
+pub fn File.read(f: File, plan: orge.table.Plan, from: u64, to: u64) -> orge.data.Dataset needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
+    let cols = plan.features.len()
+    // What to read of each row group: the column, its place, and the part of its values.
+    let wanted: Vec<(u64, u64, u64)> = [(plan.features[i], i, 0) for i in 0..cols]
+    for s in 0..plan.sides.len() {
+        let .Some(k) = plan.sides[s] else { continue }
+        if s == orge.table.QUERY && f.leaves[k].kind != .Text { for part in 1..4u64 { wanted.push((k, cols + s + part - 1, part)) } } else { wanted.push((k, cols + s, 0)) }
+    }
+    for (k, _slot, _part) in wanted { if f.leaves[k].problem.len() > 0 { fail orge.error("the column `${f.leaves[k].name}` ${f.leaves[k].problem}, which cannot be used; leave it out with ignore=${f.leaves[k].top}") } }
+    let rows: u64 = 0
+    for g in from..to { rows += f.groups[g].rows }
+    // A small file can claim any number of rows.
+    if rows * wanted.len() > std.num.max(134217728, 256 * f.size) { fail orge.error("the file claims $rows rows, too many for its size") }
+    let b = orge.table.Builder.new(rows, plan.clone())
+    let (g, w, row) = (from, 0u64, 0u64)
+    while g < to {
+        let work: Vec<(u64, u64, u64)> = []
+        let cells: u64 = 0
+        while g < to && (cells == 0 || cells + f.groups[g].rows <= CELLS) {
+            let (k, _slot, _part) = wanted[w]
+            let c = f.groups[g].chunks[k]
+            if f.groups[g].rows > 0 {
+                let where = "row group $g, column `${f.leaves[k].name}`"
+                if c.problem { fail orge.error("$where: the values are encrypted or in another file, which is not supported") }
+                if c.values != f.groups[g].rows { fail orge.error("$where: there are ${c.values} values for ${f.groups[g].rows} rows") }
+                if c.at > f.size || c.len > f.size - c.at { fail orge.error("$where: the column is outside of the file") }
+                work.push((g, w, row))
+                cells += f.groups[g].rows
+            }
+            w += 1
+            if w == wanted.len() {
+                row += f.groups[g].rows
+                w = 0
+                g += 1
+            }
+        }
+        let done = std.tasks.par_map_dynamic(work, 1, { job =>
+            let (g, w, _row) = job
+            let c: Result<orge.table.Column, orge.Error> = .Ok(f.column(g, wanted[w].0, wanted[w].2) catch { e => return Result<orge.table.Column, orge.Error>.Err(e) })
+            c
+        })
+        let pieces: Vec<orge.table.Piece> = []
+        let i: u64 = 0
+        for d in move done {
+            let (k, slot, _part) = wanted[work[i].1]
+            match move d {
+                .Ok(column) => pieces.push(orge.table.Piece { slot, row: work[i].2, column })
+                .Err(e) => fail orge.error("row group ${work[i].0}, column `${f.leaves[k].name}`: ${e.message}")
+            }
+            i += 1
+        }
+        b.put(move pieces)?
+    }
+    b.finish()?
+}

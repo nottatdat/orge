@@ -1,0 +1,120 @@
+/// Decompression for data files: Snappy and LZ4 here, written from their format descriptions, GZIP and ZSTD from Blood's library.
+/// Input is untrusted: every function fails rather than write more than `most` bytes.
+namespace orge.unpack
+
+@derive(Copy, Eq)
+pub enum Codec { Stored, Snappy, Gzip, Zstd, Lz4 }
+
+/// The original bytes, of which there must be `size`.
+pub fn unpack(codec: Codec, data: [u8], size: u64) -> Vec<u8> fails { orge.Error } {
+    let out: Vec<u8> = []
+    match codec {
+        .Stored => out.push_bytes(data)
+        .Snappy => snappy(data, size, mut out)?
+        .Lz4 => lz4(data, size, mut out)?
+        .Gzip => {
+            std.compress.gzip.decompress_into(data, size, mut out) catch { _ => fail orge.error("the GZIP data is damaged") }
+        }
+        .Zstd => {
+            std.compress.zstd.decompress_into(data, size, mut out) catch { _ => fail orge.error("the ZSTD data is damaged") }
+        }
+    }
+    if out.len() != size { fail orge.error("the compressed data holds ${out.len()} bytes, not $size") }
+    out
+}
+
+/// Appends the content of a Snappy block, which starts with its size.
+pub fn snappy(data: [u8], most: u64, mut out: Vec<u8>) fails { orge.Error } {
+    let (size, at, shift) = (0u64, 0u64, 0u64)
+    loop {
+        if at >= data.len() || shift > 28 { fail orge.error("the Snappy data has no valid size") }
+        let b = data[at].to_u64()
+        size = size | ((b & 127) << shift)
+        at += 1
+        shift += 7
+        if b < 128 { break }
+        continue()
+    }
+    if size > most { fail orge.error("the Snappy data holds more bytes than expected") }
+    let good = false
+    out.write_spare_u8(size, { mut w => good = snappy_elements(data, at, mut w) })
+    if !good { fail orge.error("the Snappy data is damaged") }
+}
+
+// False if the data is damaged.
+priv fn snappy_elements(data: [u8], from: u64, mut w: std.bytes.SpareWriter) -> bool {
+    let at = from
+    while at < data.len() {
+        let tag = data[at].to_u64()
+        at += 1
+        // How many bytes of a length or an offset follow.
+        let more = if tag & 3 == 0 { if tag < 240 { 0 } else { (tag >> 2) - 59 } } else if tag & 3 == 3 { 4 } else { tag & 3 }
+        if data.len() - at < more { return false }
+        let x = little(data, at, more)
+        at += more
+        if tag & 3 == 0 {
+            let n = (if more == 0 { tag >> 2 } else { x }) + 1
+            if n > data.len() - at || n > w.remaining() { return false }
+            w.push_bytes(data[at..at + n])
+            at += n
+        } else {
+            let (n, back) = if tag & 3 == 1 { (4 + ((tag >> 2) & 7), ((tag >> 5) << 8) | x) } else { ((tag >> 2) + 1, x) }
+            if back == 0 || back > w.written_len() || n > w.remaining() { return false }
+            w.copy_within(back, n)
+        }
+    }
+    true
+}
+
+/// Appends the content of an LZ4 block. A match may reach back into what `out` holds already.
+pub fn lz4(data: [u8], most: u64, mut out: Vec<u8>) fails { orge.Error } {
+    let good = false
+    out.write_spare_u8(most, { mut w => good = lz4_sequences(data, mut w) })
+    if !good { fail orge.error("the LZ4 data is damaged") }
+}
+
+// False if the data is damaged.
+priv fn lz4_sequences(data: [u8], mut w: std.bytes.SpareWriter) -> bool {
+    let at: u64 = 0
+    while at < data.len() {
+        let token = data[at].to_u64()
+        at += 1
+        let n = token >> 4
+        if n == 15 { n += extra(data, mut at) }
+        if n > data.len() - at || n > w.remaining() { return false }
+        w.push_bytes(data[at..at + n])
+        at += n
+        // The last sequence is only literals.
+        if at == data.len() { break }
+        if data.len() - at < 2 { return false }
+        let back = little(data, at, 2)
+        at += 2
+        let m = token & 15
+        if m == 15 { m += extra(data, mut at) }
+        m += 4
+        if back == 0 || back > w.total_len() || m > w.remaining() { return false }
+        w.copy_within(back, m)
+    }
+    true
+}
+
+// The rest of a length: bytes that are added up until one is not 255. At the end of the data it is too large for any output.
+priv fn extra(data: [u8], mut at: u64) -> u64 {
+    let n: u64 = 0
+    loop {
+        if at >= data.len() { return 1u64 << 40 }
+        let b = data[at]
+        at += 1
+        n += b.to_u64()
+        if b != 255 { return n }
+        continue()
+    }
+}
+
+/// A little-endian number of up to 8 bytes.
+@inline
+pub fn little(data: [u8], at: u64, bytes: u64) -> u64 {
+    let x: u64 = 0
+    for i in 0..bytes { x = x | (data[at + i].to_u64() << (8 * i)) }
+    x
+}

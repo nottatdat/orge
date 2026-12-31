@@ -164,6 +164,19 @@ test "damaged binary data files" (seed: u64) {
     }
 }
 
+test "damaged Parquet files" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = orge.num.Mt19937.new(seed.to_u32() + 1)
+        for file in orge.parquet.samples() {
+            for _i in 0..200 {
+                let f = orge.parquet.File.of(damage(file.clone(), mut r)) catch { _ => continue }
+                let plan = orge.table.Roles {}.plan(f.fields()) catch { _ => continue }
+                let _ = f.read(plan, 0, f.parts()) catch { _ => continue }
+            }
+        }
+    }
+}
+
 test "a configuration can be written and read back" {
     let p = orge.param.Params.from_config("# comment\nobjective = binary:logistic\neval_metric=auc  # two metrics\neval_metric=logloss\neta=0.25\n")?
     let q = orge.param.Params.from_config(p.to_config())?

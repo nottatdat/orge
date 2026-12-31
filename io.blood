@@ -405,7 +405,8 @@ pub struct Source {
     priv one_based: bool
 }
 
-priv fn read_part(path: str, at: u64, len: u64) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { orge.Error } {
+/// The bytes of a part of a file, fewer at its end, and the size of the file.
+pub fn read_part(path: str, at: u64, len: u64) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { orge.Error } {
     let fd = std.sys.Fs.open(path, .Read) catch { _ => fail orge.error("cannot read `$path`") }
     let into = std.bytes.Bytes.new()
     let size = std.sys.Fs.size(fd) catch { _ => 0u64 }
@@ -419,7 +420,7 @@ priv fn read_part(path: str, at: u64, len: u64) -> (Vec<u8>, u64) needs { std.sy
     }
     std.sys.Fs.close_quiet(move fd)
     if failed { fail orge.error("cannot read `$path`") }
-    (std.slice.to_vec(into.view_of()), size)
+    (into.into_vec(), size)
 }
 
 /// Opens a file for reading about `batch_bytes` at a time. The other options are those of [[parse_csv]] and [[parse_libsvm]].
