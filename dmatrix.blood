@@ -1,0 +1,244 @@
+/// XGBoost's binary data files, those of `DMatrix.save_binary`.
+///
+/// A file starts with four magic bytes and the version. Then come the named fields of XGBoost's `MetaInfo` in a fixed order, the row
+/// offsets, and for every value that is present its column (`u32`) and the value (`f32`). Numbers are little-endian, apart from those
+/// in the last field, `cats`: a UBJSON document with the labels of the categories, which files of versions before 3.1 do not have.
+/// All input is untrusted and checked.
+namespace orge.dmatrix
+
+const MAGIC: [u8; 4] = [0x01, 0xab, 0xff, 0xff]
+// The types of fields.
+const FLOATS: u8 = 1
+const UINTS: u8 = 3
+const LONGS: u8 = 4
+const TEXTS: u8 = 5
+
+/// Whether a file's first bytes are those of XGBoost's binary data.
+pub fn is_binary(data: [u8]) -> bool { data.len() >= 4 && data[0] == MAGIC[0] && data[1] == MAGIC[1] && data[2] == MAGIC[2] && data[3] == MAGIC[3] }
+
+priv struct Reader { data: Vec<u8>, at: u64 }
+
+priv fn Reader.number(mut r: Reader, bytes: u64) -> u64 fails { orge.Error } {
+    if r.data.len() - r.at < bytes { fail orge.error("the binary file ends too early") }
+    let x: u64 = 0
+    for i in 0..bytes { x = x | (r.data[r.at + i].to_u64() << (8 * i)) }
+    r.at += bytes
+    x
+}
+
+// How many elements of `width` bytes follow.
+priv fn Reader.count(mut r: Reader, width: u64) -> u64 fails { orge.Error } {
+    let n = r.number(8)?
+    if n > (r.data.len() - r.at) / width { fail orge.error("the binary file ends too early") }
+    n
+}
+
+priv fn Reader.text(mut r: Reader) -> str fails { orge.Error } {
+    let n = r.count(1)?
+    r.at += n
+    r.data.to_str_range(r.at - n, r.at) catch { _ => fail orge.error("the binary file has a name that is not UTF-8") }
+}
+
+// The start of a field: its name, type, and whether it is a single number.
+priv fn Reader.field(mut r: Reader, name: str, kind: u8, single: bool = false) fails { orge.Error } {
+    let found = r.text()?
+    if found != name { fail orge.error("the binary file has `$found` where `$name` is expected") }
+    if r.number(1)? != kind.to_u64() || r.number(1)? != (if single { 1u64 } else { 0u64 }) { fail orge.error("`$name` in the binary file has another type than expected") }
+}
+
+priv fn Reader.single(mut r: Reader, name: str) -> u64 fails { orge.Error } {
+    r.field(name, LONGS, true)?
+    r.number(8)?
+}
+
+// The start of a list, which may be a table: its columns. The numbers follow, after their count.
+priv fn Reader.list(mut r: Reader, name: str, kind: u8) -> u64 fails { orge.Error } {
+    r.field(name, kind)?
+    r.number(8)?
+    r.number(8)?
+}
+
+priv fn Reader.floats(mut r: Reader, name: str) -> (Vec<f32>, u64) fails { orge.Error } {
+    let cols = r.list(name, FLOATS)?
+    let n = r.count(4)?
+    let x = r.data[r.at..r.at + 4 * n]
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { out.push(std.f32.from_bits(four(x, 4 * i))) }
+    r.at += 4 * n
+    (out, cols)
+}
+
+priv fn Reader.texts(mut r: Reader, name: str) -> Vec<str> fails { orge.Error } {
+    r.list(name, TEXTS)?
+    let n = r.count(8)?
+    let out: Vec<str> = []
+    for _i in 0..n { out.push(r.text()?) }
+    out
+}
+
+@inline
+priv fn four(x: [u8], at: u64) -> u32 { x[at].to_u32() | (x[at + 1].to_u32() << 8) | (x[at + 2].to_u32() << 16) | (x[at + 3].to_u32() << 24) }
+
+/// Reads a file of XGBoost 1.7 to 3.5. The matrix is dense if that takes no more memory than the file.
+pub fn read(move data: Vec<u8>) -> orge.data.Dataset fails { orge.Error } {
+    if !is_binary(data[..]) { fail orge.error("this is not a binary data file of XGBoost") }
+    let r = Reader { data, at: 4 }
+    let tag = "version:"
+    for i in 0..tag.len() { if r.number(1)? != tag.byte(i).to_u64() { fail orge.error("the binary file has no version") } }
+    let (major, minor, _patch) = (r.number(4)?, r.number(4)?, r.number(4)?)
+    let fields = r.number(8)?
+    if fields != 12 && fields != 13 { fail orge.error("the binary file of XGBoost $major.$minor has $fields fields; orge reads those with 12 or 13, of versions 1.7 to 3.5") }
+    let (rows, cols, present) = (r.single("num_row")?, r.single("num_col")?, r.single("num_nonzero")?)
+    let meta = orge.data.Meta {}
+    let (labels, label_cols) = r.floats("labels")?
+    meta.labels = labels
+    if label_cols > 0 { meta.label_cols = label_cols }
+    r.list("group_ptr", UINTS)?
+    let groups = r.count(4)?
+    for _i in 0..groups { meta.group_ptr.push(r.number(4)?.to_u32()) }
+    meta.weights = r.floats("weights")?.0
+    meta.base_margin = r.floats("base_margin")?.0
+    meta.lower_bound = r.floats("labels_lower_bound")?.0
+    meta.upper_bound = r.floats("labels_upper_bound")?.0
+    meta.feature_names = r.texts("feature_names")?
+    for t in r.texts("feature_types")? { meta.feature_types.push(orge.data.FeatureType.parse(t)?) }
+    meta.feature_weights = r.floats("feature_weights")?.0
+    if fields == 13 {
+        r.list("cats", TEXTS)?
+        let n = r.count(1)?
+        meta.categories = orge.codes.Codes.from_doc(orge.doc.parse_ubjson(std.slice.to_vec(r.data[r.at..r.at + n]))?, cols)?
+        r.at += n
+    }
+    orge.data.Dataset.new(r.values(rows, cols, present)?, meta)?
+}
+
+priv fn Reader.values(mut r: Reader, rows: u64, cols: u64, present: u64) -> orge.data.Matrix fails { orge.Error } {
+    let offsets = r.count(8)?
+    if offsets == 0 || offsets - 1 != rows { fail orge.error("the binary file has $offsets row offsets for $rows rows") }
+    let ptr: Vec<u64> = Vec.with_capacity(offsets)
+    for _i in 0..offsets { ptr.push(r.number(8)?) }
+    let n = r.count(8)?
+    if n != present || ptr[0] != 0 || ptr[rows] != n { fail orge.error("the binary file has $n values, but names $present") }
+    if r.data.len() - r.at != 8 * n { fail orge.error("the binary file goes on after its values") }
+    let x = r.data[r.at..r.at + 8 * n]
+    // A column and a value take as much as two values. The first check keeps the product small.
+    if cols > 0 && rows <= 2 * n && cols <= 2 * n / (if rows == 0 { 1 } else { rows }) {
+        let values = Vec.filled<f32>(rows * cols, std.f32.NAN)
+        for i in 0..rows {
+            let (a, b) = (ptr[i], ptr[i + 1])
+            if b < a || b > n { fail orge.error("the row offsets of the binary file decrease at row $i") }
+            let row = i * cols
+            let next: u64 = 0
+            for k in a..b {
+                let c = four(x, 8 * k).to_u64()
+                if c >= cols { fail orge.error("row $i has column $c, but the matrix has $cols columns") }
+                // Columns out of order may come twice; the sparse matrix finds out.
+                if c < next { return r.sparse(ptr, cols)? }
+                next = c + 1
+                values[row + c] = std.f32.from_bits(four(x, 8 * k + 4))
+            }
+        }
+        return orge.data.Matrix.dense(values, rows, cols)?
+    }
+    r.sparse(ptr, cols)?
+}
+
+priv fn Reader.sparse(r: Reader, ptr: Vec<u64>, cols: u64) -> orge.data.Matrix fails { orge.Error } {
+    let n = (r.data.len() - r.at) / 8
+    let x = r.data[r.at..r.at + 8 * n]
+    let indices: Vec<u32> = Vec.with_capacity(n)
+    let values: Vec<f32> = Vec.with_capacity(n)
+    for k in 0..n {
+        indices.push(four(x, 8 * k))
+        values.push(std.f32.from_bits(four(x, 8 * k + 4)))
+    }
+    orge.data.Matrix.csr(ptr, indices, values, cols)?
+}
+
+// ---- Writing ----
+
+priv fn start(mut out: Vec<u8>, name: str, kind: u8, single: bool = false) {
+    text(mut out, name)
+    out.push(kind)
+    out.push(if single { 1 } else { 0 })
+}
+
+priv fn text(mut out: Vec<u8>, s: str) {
+    out.push_u64_le(s.len())
+    out.push_str(s)
+}
+
+priv fn single(mut out: Vec<u8>, name: str, x: u64) {
+    start(mut out, name, LONGS, true)
+    out.push_u64_le(x)
+}
+
+// The start of a list: its shape, and how many elements follow.
+priv fn list(mut out: Vec<u8>, name: str, kind: u8, n: u64, rows: u64, cols: u64) {
+    start(mut out, name, kind)
+    for x in [rows, cols, n] { out.push_u64_le(x) }
+}
+
+priv fn floats(mut out: Vec<u8>, name: str, x: Vec<f32>, rows: u64, cols: u64 = 1) {
+    list(mut out, name, FLOATS, x.len(), rows, cols)
+    for v in x { out.push_u32_le(v.to_bits()) }
+}
+
+priv fn texts(mut out: Vec<u8>, name: str, x: Vec<str>) {
+    list(mut out, name, TEXTS, x.len(), x.len(), 1)
+    for s in x { text(mut out, s) }
+}
+
+/// The data as a file that XGBoost 3.1 and newer load with `DMatrix(path)`.
+pub fn write(d: orge.data.Dataset) -> Vec<u8> fails { orge.Error } {
+    let (rows, cols) = (d.x.rows(), d.x.cols())
+    if d.x.is_hollow() { fail orge.error("quantized data cannot be saved") }
+    let present = d.x.present()
+    let out: Vec<u8> = Vec.with_capacity(1024 + 8 * present + 8 * rows + 4 * (d.meta.labels.len() + d.meta.weights.len() + d.meta.base_margin.len()))
+    for b in MAGIC { out.push(b) }
+    out.push_str("version:")
+    for v in [3u32, 1u32, 0u32] { out.push_u32_le(v) }
+    out.push_u64_le(13)
+    single(mut out, "num_row", rows)
+    single(mut out, "num_col", cols)
+    single(mut out, "num_nonzero", present)
+    floats(mut out, "labels", d.meta.labels, d.meta.labels.len() / d.meta.label_cols, if d.meta.labels.len() == 0 { 0 } else { d.meta.label_cols })
+    list(mut out, "group_ptr", UINTS, d.meta.group_ptr.len(), d.meta.group_ptr.len(), 1)
+    for v in d.meta.group_ptr { out.push_u32_le(v) }
+    floats(mut out, "weights", d.meta.weights, d.meta.weights.len())
+    let margins = if rows == 0 { 0 } else { d.meta.base_margin.len() / rows }
+    floats(mut out, "base_margin", d.meta.base_margin, if margins == 0 { 0 } else { rows }, margins)
+    floats(mut out, "labels_lower_bound", d.meta.lower_bound, d.meta.lower_bound.len())
+    floats(mut out, "labels_upper_bound", d.meta.upper_bound, d.meta.upper_bound.len())
+    texts(mut out, "feature_names", d.meta.feature_names)
+    texts(mut out, "feature_types", [t.name() for t in d.meta.feature_types])
+    floats(mut out, "feature_weights", d.meta.feature_weights, d.meta.feature_weights.len())
+    let cats = orge.doc.to_ubjson(d.meta.categories.to_doc())
+    list(mut out, "cats", TEXTS, cats.len(), cats.len(), 1)
+    for b in cats { out.push(b) }
+    out.push_u64_le(rows + 1)
+    let at: u64 = 0
+    out.push_u64_le(0)
+    for i in 0..rows {
+        if d.x.is_sparse() { at += d.x.row_indices(i).len() } else { for v in d.x.dense_values()[i * cols..(i + 1) * cols] { if !v.is_nan() { at += 1 } } }
+        out.push_u64_le(at)
+    }
+    out.push_u64_le(present)
+    for i in 0..rows {
+        if d.x.is_sparse() {
+            let (c, v) = (d.x.row_indices(i), d.x.row_values(i))
+            for k in 0..c.len() {
+                out.push_u32_le(c[k])
+                out.push_u32_le(v[k].to_bits())
+            }
+        } else {
+            let v = d.x.dense_values()[i * cols..(i + 1) * cols]
+            for k in 0..cols {
+                if v[k].is_nan() { continue }
+                out.push_u32_le(k.to_u32())
+                out.push_u32_le(v[k].to_bits())
+            }
+        }
+    }
+    out
+}

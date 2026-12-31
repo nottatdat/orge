@@ -10,11 +10,11 @@ commands
   predict     predict with a model
   cv          cross-validate
   dump        print a model's trees (format=text|json|dot, stats=1, fmap=FILE)
-  convert     write the input as one binary file that loads fast (out=FILE.orgedata)
+  convert     write the input as one binary file that loads fast (out=FILE.orgedata), or as XGBoost's (out=FILE.buffer)
   importance  print feature importance (output=weight|gain|total_gain|cover|total_cover)
   help        print this text
 
-input: data=FILE (.npy, .csv, .orgedata, otherwise LibSVM). With .npy or .csv, more arrays can follow as .npy files:
+input: data=FILE (.npy, .csv, .orgedata, what XGBoost's save_binary wrote under any other name, otherwise LibSVM). With .npy or .csv, more arrays can follow as .npy files:
   label  weight  base_margin  group (group sizes)  qid  label_lower_bound  label_upper_bound  feature_weights
   feature_types=q,c,int,float,i  feature_names=a,b,c
   for .csv: label_column=N|none (default 0)  weight_column=N  delimiter=CHAR|tab
@@ -145,7 +145,7 @@ priv fn load(i: Input, threads: u64, cols: u64 = 0) -> orge.data.Dataset needs {
         provide { orge.Threads(threads) } { orge.io.parse_csv_parts(text, i.delimiter.byte(0), if i.label.len() > 0 { -1 } else { i.label_column }, i.weight_column, i.texts)? }
     } else {
         let text = read(i.data)?
-        provide { orge.Threads(threads) } { orge.io.parse_libsvm_parts(text, cols, i.one_based)? }
+        if orge.dmatrix.is_binary(text[..]) { orge.dmatrix.read(move text)? } else { provide { orge.Threads(threads) } { orge.io.parse_libsvm_parts(text, cols, i.one_based)? } }
     }
     let meta = move d.meta
     describe(i, mut meta)?
@@ -291,7 +291,8 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
             "dump" => dump(j)?
             "convert" => {
                 if j.out.len() == 0 { fail orge.error("no output file given: use out=FILE.orgedata") }
-                save(j.out, load(j.input, j.params.nthread)?.to_bytes()?)?
+                let d = load(j.input, j.params.nthread)?
+                save(j.out, if j.out.ends_with(".buffer") { orge.dmatrix.write(d)? } else { d.to_bytes()? })?
             }
             "importance" => importance(j)?
             _ => fail orge.error("unknown command `${args[0]}`; `orge help` lists the commands")

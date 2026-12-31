@@ -150,8 +150,14 @@ test "damaged binary data files" (seed: u64) {
             let file = x.to_bytes()?
             // Saving what was loaded gives the same bytes.
             assert orge.data.from_bytes(file.clone())?.to_bytes()? == file
-            for _i in 0..150 {
-                let y = orge.data.from_bytes(damage(file.clone(), mut r)) catch { _ => continue }
+            let theirs = orge.dmatrix.write(x)?
+            let back = orge.dmatrix.read(theirs.clone())?
+            assert orge.dmatrix.write(back)? == theirs
+            // Loading may turn a sparse matrix into a dense one, but not change its values.
+            assert back.x.is_sparse() == x.x.is_sparse()
+            assert back.to_bytes()? == file
+            for i in 0..300 {
+                let y = if i % 2 == 0 { orge.data.from_bytes(damage(file.clone(), mut r)) catch { _ => continue } } else { orge.dmatrix.read(damage(theirs.clone(), mut r)) catch { _ => continue } }
                 let _ = orge.train.train(orge.param.Params.from_config("max_depth=2")?, y, 1) catch { _ => continue }
             }
         }

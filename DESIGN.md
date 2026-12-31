@@ -10,6 +10,7 @@ One package, `orge`; one namespace per file group.
 | Namespace | Holds |
 |---|---|
 | `num`, `fmt`, `doc`, `io` | numeric helpers and mt19937; number formats; JSON and UBJSON; `.npy`, CSV and LibSVM files |
+| `dmatrix` | XGBoost's binary data files |
 | `limit` | `max_categories`: which categories count, and their attribute in model files |
 | `data`, `codes` | `Matrix` (dense with NaN as missing, or CSR), `Meta` (labels, weights, groups, bounds); labels behind category codes |
 | `sketch`, `bins`, `batches` | weighted quantiles; the quantized matrix; building it from batches, in memory or in a mapped file |

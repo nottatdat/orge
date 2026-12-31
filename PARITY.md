@@ -29,7 +29,7 @@ Unless noted, trees and margins equal XGBoost's exactly or within 1e-5 on the te
 | external memory (`ExtMemQuantileDMatrix`) | done | B | the bins are in one file that is mapped into memory |
 | external memory with `approx` (`SparsePageDMatrix`) | partial | | train with `hist`; other methods refuse such data |
 | row selection (`slice`) | done | P R | |
-| binary matrix file (`save_binary`) | done | Z R | orge's own format; XGBoost's binary files are not read |
+| binary matrix file (`save_binary`) | done | Z R | orge's own format, and XGBoost's: files of 1.7 to 3.5 are read, and those written load in 3.1 and newer. From the command line and Blood, not from Python |
 
 ## Boosters and tree construction
 

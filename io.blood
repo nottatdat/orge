@@ -426,7 +426,8 @@ priv fn read_part(path: str, at: u64, len: u64) -> (Vec<u8>, u64) needs { std.sy
 /// For LibSVM without `cols`, the whole file is read once to count the features.
 pub fn Source.open(path: str, batch_bytes: u64 = 67108864, delimiter: u8 = ',', label: i64 = 0, weight: i64 = -1, cols: u64 = 0, one_based: bool = false) -> Source needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
     let kind: u8 = if path.ends_with(".npy") { 'n' } else if path.ends_with(".csv") { 'c' } else { 's' }
-    let (head, size) = read_part(path, 0, if kind == 'n' { 65536 } else { 0 })?
+    let (head, size) = read_part(path, 0, if kind == 'n' { 65536 } else { 4 })?
+    if kind == 's' && orge.dmatrix.is_binary(head[..]) { fail orge.error("XGBoost's binary files cannot be read in batches") }
     let layout = if kind == 'n' { layout_of(head)? } else { Layout { kind: 0, width: 1, fortran: false, shape: [], count: 0, body: 0 } }
     if kind == 'n' {
         if layout.fortran { fail orge.error("a .npy file in Fortran order cannot be read in batches") }

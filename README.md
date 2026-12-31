@@ -72,6 +72,9 @@ blood build orge_cli.main --release -o orge
 ./orge predict model=model.ubj data=test.csv label_column=none out=predictions.npy
 ```
 
+Files that XGBoost's `DMatrix.save_binary` wrote are recognized under any name but `.npy`, `.csv` and `.orgedata`, and `./orge convert data=train.csv out=train.buffer`
+writes one for XGBoost 3.1 or newer. `out=train.orgedata` writes orge's own format, which is half as large for dense data.
+
 The first CSV column is the label unless `label_column` says otherwise. `./orge help` lists all commands and options; every training
 parameter of XGBoost is accepted under its own name.
 
@@ -123,7 +126,7 @@ let predictions = orge.predict.predict(model, test)?
 
 | | |
 |---|---|
-| `orge.data.Dataset`, `orge.data.Matrix`, `orge.io` | data from arrays, NumPy, CSV and LibSVM files; `set_strings` for text categories |
+| `orge.data.Dataset`, `orge.data.Matrix`, `orge.io`, `orge.dmatrix` | data from arrays, NumPy, CSV and LibSVM files, and XGBoost's binary files; `set_strings` for text categories |
 | `orge.param.Params` | parameters by name |
 | `orge.fit.Run`, `orge.fit.cross_validate` | training round by round with evaluation and early stopping; cross-validation |
 | `orge.predict.predict`, `margins`, `Predictor` | batches; `Predictor` keeps the packed trees, for single rows with low latency and for repeated small batches |

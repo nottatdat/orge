@@ -123,4 +123,26 @@ orge("convert", f"data={T}a.csv", "text_features=0", f"out={T}a.orgedata")
 orge("train", "rounds=4", f"data={T}a.csv", "text_features=0", f"model_out={T}one.json", f"config_out={T}saved.txt", *q)
 orge("train", "rounds=4", f"data={T}a.orgedata", f"config={T}saved.txt", f"model_out={T}two.json")
 report("binary data and saved configuration", open(T + "one.json").read() == open(T + "two.json").read())
+
+# XGBoost's binary files, both ways. Theirs names the version of the program, ours the oldest that reads the layout; theirs has no order of the labels.
+import pandas as pd
+import scipy.sparse as sp
+hole = np.where(r.random(X.shape) < 0.2, np.nan, X).astype("f4"); thin = sp.random(n, 40, 0.05, "csr", "f4", random_state=1); k = r.randint(0, 6, n)
+tables = {"plain": (dict(data=X, label=y), {"objective": "binary:logistic"}), "missing": (dict(data=hole, label=y, weight=r.random(n)), {}), "sparse": (dict(data=thin, label=y), {}), "no label": (dict(data=X), None),
+          "names": (dict(data=X, label=y, feature_names=list("abcdé"), feature_types=["q", "int", "float", "i", "q"], feature_weights=[1, 2, 3, 4, 5]), {"colsample_bytree": 0.6}),
+          "groups": (dict(data=X, label=k, group=[n // 4] * 4, weight=[1, 2, 3, 4]), {"objective": "rank:ndcg"}), "outputs": (dict(data=X, label=np.c_[y, X[:, 1]], base_margin=np.c_[y, y] / 9), {}),
+          "bounds": (dict(data=X, label_lower_bound=np.exp(X[:, 0]), label_upper_bound=np.exp(X[:, 0]) + k), {"objective": "survival:aft"}),
+          "codes": (dict(data=np.c_[k, X].astype("f4"), label=y, feature_types=["c"] + ["q"] * 5), {}),
+          "text": (dict(data=pd.DataFrame({"n": X[:, 0], "t": pd.Categorical(np.array(["b", "a", "é", "", "zz", "c"])[k]), "i": pd.Categorical(k * 10 - 7)}), label=y, enable_categorical=True), {"max_cat_to_onehot": 2})}
+for name, (a, q) in tables.items():
+    d = xgb.DMatrix(**a); d.save_binary(T + "theirs.bin"); orge("convert", f"data={T}theirs.bin", f"out={T}ours.buffer"); theirs, ours = (open(T + f, "rb").read() for f in ("theirs.bin", "ours.buffer"))
+    back = xgb.DMatrix(T + "ours.buffer"); back.save_binary(T + "again.bin"); again = open(T + "again.bin", "rb").read()
+    if name == "text": orge("convert", f"data={T}again.bin", f"out={T}twice.buffer"); same = open(T + "twice.buffer", "rb").read() == ours
+    else: same = again == theirs and ours[:12] + theirs[12:24] + ours[24:] == theirs
+    report("binary file, bytes: " + name, same, f"{len(theirs)} {len(ours)} {len(again)}")
+    if q is None: continue
+    q = {"max_depth": 4, "nthread": 4, "seed": 3, **q}; want = xgb.train(q, d, 4); got = xgb.train(q, back, 4)
+    orge("train", "rounds=4", f"data={T}theirs.bin", f"model_out={T}b.ubj", *[f"{i}={v}" for i, v in q.items()]); orge("predict", f"model={T}b.ubj", f"data={T}theirs.bin", f"out={T}b.npy")
+    w = want.predict(d); report("binary file, models: " + name, np.array_equal(w, got.predict(back)) and np.allclose(np.load(T + "b.npy").reshape(w.shape), w, atol=1e-5, rtol=1e-5))
+report("binary file in batches", "in batches" in refused("train", f"data={T}theirs.bin", "batch_mb=1"))
 finish()
