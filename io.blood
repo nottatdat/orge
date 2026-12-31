@@ -38,10 +38,19 @@ priv fn layout_of(data: Vec<u8>) -> Layout fails { orge.Error } {
 priv fn Layout.values(l: Layout, data: Vec<u8>, at: u64, n: u64) -> Vec<f32> {
     let out: Vec<f32> = Vec.with_capacity(n)
     let (t, width) = (l.kind, l.width)
-    // The two most common types, with widths that the compiler knows.
+    // The most common types, with widths that the compiler knows.
     if t == 'f' && width == 4 {
         let x = data[at..at + 4 * n]
         for i in 0..n { out.push(std.f32.from_bits(x[4 * i].to_u32() | (x[4 * i + 1].to_u32() << 8) | (x[4 * i + 2].to_u32() << 16) | (x[4 * i + 3].to_u32() << 24))) }
+        return out
+    }
+    if t == 'f' {
+        let x = data[at..at + 8 * n]
+        for i in 0..n {
+            let b: u64 = 0
+            for k in 0..8u64 { b = b | (x[8 * i + k].to_u64() << (8 * k)) }
+            out.push(std.f64.from_bits(b).to_f32())
+        }
         return out
     }
     if t == 'i' && width == 2 {
@@ -51,8 +60,7 @@ priv fn Layout.values(l: Layout, data: Vec<u8>, at: u64, n: u64) -> Vec<f32> {
     }
     for i in 0..n {
         let x = le(data, at + i * width, width)
-        out.push(if t == 'f' { if width == 4 { std.f32.from_bits(x.to_u32()) } else { std.f64.from_bits(x).to_f32() } }
-            else if t == 'i' {
+        out.push(if t == 'i' {
                 let shift = 64 - 8 * width
                 ((x << shift).cast_signed() >> shift.to_i64()).to_f32()
             } else { x.to_f32() })
@@ -142,17 +150,17 @@ priv fn line_end(data: Vec<u8>, at: u64) -> u64 {
     i
 }
 
-/// Reads CSV text without a header. Column `label` holds labels and column `weight` weights; -1 means none.
-/// Empty cells are missing. The features listed in `texts` (counted without the label and weight columns) are categories of any text;
-/// there are no quotation marks, so a text cannot contain the delimiter.
-pub fn parse_csv(data: Vec<u8>, delimiter: u8 = ',', label: i64 = 0, weight: i64 = -1, texts: Vec<u64> = []) -> orge.data.Dataset fails { orge.Error } {
+// What some lines of CSV text hold. `words` are the texts of the features that hold texts.
+priv struct Lines { rows: u64 = 0, cols: u64 = 0, values: Vec<f32> = [], labels: Vec<f32> = [], weights: Vec<f32> = [], words: Vec<Vec<str>> = [] }
+
+// Reads the lines between `from` and `to`, where a line starts.
+priv fn csv_lines(data: Vec<u8>, from: u64, to: u64, delimiter: u8, label: i64, weight: i64, texts: Vec<u64>) -> Lines fails { orge.Error } {
     let words: Vec<Vec<str>> = [[] for _t in texts]
-    let values: Vec<f32> = []
-    let meta = orge.data.Meta {}
+    let (values, labels, weights): (Vec<f32>, Vec<f32>, Vec<f32>) = ([], [], [])
     let cols: u64 = 0
     let row: u64 = 0
-    let at: u64 = 0
-    while at < data.len() {
+    let at = from
+    while at < to {
         let end = line_end(data, at)
         let stop = if end > at && data[end - 1] == '\r' { end - 1 } else { end }
         if stop == at {
@@ -168,7 +176,7 @@ pub fn parse_csv(data: Vec<u8>, delimiter: u8 = ',', label: i64 = 0, weight: i64
             let slot = if col == label || col == weight { texts.len() } else { position(texts, kept) }
             if slot < texts.len() { words[slot].push(data.to_str_range(i, j) catch { _ => fail orge.error("line ${row + 1}, column $col is not UTF-8") }) }
             let v = if slot < texts.len() { std.f32.NAN } else { number(data, i, j) catch { _ => fail orge.error("line ${row + 1}, column $col is not a number") } }
-            if col == label { meta.labels.push(v) } else if col == weight { meta.weights.push(v) } else {
+            if col == label { labels.push(v) } else if col == weight { weights.push(v) } else {
                 values.push(v)
                 kept += 1
             }
@@ -177,15 +185,80 @@ pub fn parse_csv(data: Vec<u8>, delimiter: u8 = ',', label: i64 = 0, weight: i64
             i = j + 1
             continue()
         }
-        if row == 0 { cols = kept } else if kept != cols { fail orge.error("line ${row + 1} has $kept features, the first line has $cols") }
-        if (label >= 0 && meta.labels.len() != row + 1) || (weight >= 0 && meta.weights.len() != row + 1) { fail orge.error("line ${row + 1} is too short") }
+        if row == 0 {
+            cols = kept
+            // Room for lines like the first one.
+            values.reserve(kept * ((to - at) / (end + 1 - at) + 1))
+        } else if kept != cols { fail orge.error("line ${row + 1} has $kept features, the first line has $cols") }
+        if (label >= 0 && labels.len() != row + 1) || (weight >= 0 && weights.len() != row + 1) { fail orge.error("line ${row + 1} is too short") }
         row += 1
         at = end + 1
     }
-    let x = orge.data.Matrix.dense(values, row, cols)?
-    let d = orge.data.Dataset.new(x, meta)?
+    Lines { rows: row, cols, values, labels, weights, words }
+}
+
+priv fn csv_dataset(move l: Lines, texts: Vec<u64>) -> orge.data.Dataset fails { orge.Error } {
+    let Lines { rows, cols, values, labels, weights, words } = move l
+    let d = orge.data.Dataset.new(orge.data.Matrix.dense(values, rows, cols)?, orge.data.Meta { labels, weights })?
     for i in 0..texts.len() { d.set_strings(texts[i], words[i])? }
     d
+}
+
+/// Reads CSV text without a header. Column `label` holds labels and column `weight` weights; -1 means none.
+/// Empty cells are missing. The features listed in `texts` (counted without the label and weight columns) are categories of any text;
+/// there are no quotation marks, so a text cannot contain the delimiter.
+pub fn parse_csv(data: Vec<u8>, delimiter: u8 = ',', label: i64 = 0, weight: i64 = -1, texts: Vec<u64> = []) -> orge.data.Dataset fails { orge.Error } {
+    csv_dataset(csv_lines(data, 0, data.len(), delimiter, label, weight, texts)?, texts)?
+}
+
+/// [[parse_csv]] with several threads, each of which reads about `part` bytes at a time. Results and errors are the same.
+pub fn parse_csv_parts(data: Vec<u8>, delimiter: u8 = ',', label: i64 = 0, weight: i64 = -1, texts: Vec<u64> = [], part: u64 = PART) -> orge.data.Dataset needs { std.tasks.Tasks } fails { orge.Error } {
+    let starts = if std.tasks.Tasks.width() == 1 { [] } else { line_starts(data, part) }
+    if starts.len() < 3 { return parse_csv(data, delimiter, label, weight, texts)? }
+    let parts = std.tasks.par_map_dynamic([i for i in 0..starts.len() - 1], 1, { i =>
+        let l: Option<Lines> = .Some(csv_lines(data, starts[i], starts[i + 1], delimiter, label, weight, texts) catch { _ => return Option<Lines>.None })
+        l
+    })
+    let (rows, cols, good) = (0u64, 0u64, true)
+    for p in parts {
+        let .Some(l) = p else {
+            good = false
+            break
+        }
+        if l.rows == 0 { continue }
+        if rows > 0 && l.cols != cols { good = false }
+        cols = l.cols
+        rows += l.rows
+    }
+    // The error of the first bad line, with its number, comes from reading everything once more.
+    if !good { return parse_csv(data, delimiter, label, weight, texts)? }
+    let all = Lines { rows, cols, words: [[] for _t in texts] }
+    all.values.reserve(rows * cols)
+    for p in move parts {
+        let .Some(l) = move p else { continue }
+        all.values.append_copy(l.values)
+        all.labels.append_copy(l.labels)
+        all.weights.append_copy(l.weights)
+        for i in 0..texts.len() { for w in l.words[i] { all.words[i].push(w.clone()) } }
+    }
+    csv_dataset(move all, texts)?
+}
+
+const PART: u64 = 1048576
+
+// Divides text into parts of about `part` bytes that start where a line starts. The last entry is the end.
+priv fn line_starts(data: Vec<u8>, part: u64) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    loop {
+        let at = out[out.len() - 1] + std.num.max(part, 1)
+        if at >= data.len() { break }
+        let next = line_end(data, at) + 1
+        if next >= data.len() { break }
+        out.push(next)
+        continue()
+    }
+    out.push(data.len())
+    out
 }
 
 priv fn position(xs: Vec<u64>, x: u64) -> u64 {
@@ -207,18 +280,15 @@ priv fn number(data: Vec<u8>, a: u64, b: u64) -> f32 fails { orge.Error } {
     std.num.parse_f32_bytes(data.view_range(i, j)) catch { _ => fail orge.error("not a number") }
 }
 
-/// Reads LibSVM text: `label[:weight] [qid:n] index:value ...`. Text after `#` is ignored.
-/// `cols` is the number of features, or 0 to take it from the data.
-pub fn parse_libsvm(data: Vec<u8>, cols: u64 = 0, one_based: bool = false) -> orge.data.Dataset fails { orge.Error } {
-    let meta = orge.data.Meta {}
-    let indptr: Vec<u64> = [0]
-    let indices: Vec<u32> = []
-    let values: Vec<f32> = []
-    let qids: Vec<u64> = []
-    let widest: u64 = 0
+// What some lines of LibSVM text hold. `indptr` has the end of every row.
+priv struct Entries { labels: Vec<f32> = [], weights: Vec<f32> = [], qids: Vec<u64> = [], indptr: Vec<u64> = [0], indices: Vec<u32> = [], values: Vec<f32> = [], widest: u64 = 0 }
+
+// Reads the lines between `from` and `to`, where a line starts.
+priv fn libsvm_lines(data: Vec<u8>, from: u64, to: u64, one_based: bool) -> Entries fails { orge.Error } {
+    let l = Entries {}
     let line: u64 = 0
-    let at: u64 = 0
-    while at < data.len() {
+    let at = from
+    while at < to {
         let end = line_end(data, at)
         line += 1
         let first = true
@@ -238,13 +308,13 @@ pub fn parse_libsvm(data: Vec<u8>, cols: u64 = 0, one_based: bool = false) -> or
             }
             if first {
                 let stop = if colon < j { colon } else { j }
-                meta.labels.push(number(data, i, stop) catch { _ => fail orge.error("line $line has an invalid label") })
-                if colon < j { meta.weights.push(number(data, colon + 1, j) catch { _ => fail orge.error("line $line has an invalid weight") }) }
+                l.labels.push(number(data, i, stop) catch { _ => fail orge.error("line $line has an invalid label") })
+                if colon < j { l.weights.push(number(data, colon + 1, j) catch { _ => fail orge.error("line $line has an invalid weight") }) }
                 first = false
             } else {
                 if colon >= j { fail orge.error("line $line has an entry without `:`") }
                 if colon - i == 3 && data[i] == 'q' && data[i + 1] == 'i' && data[i + 2] == 'd' {
-                    qids.push(whole(data, colon + 1, j) catch { _ => fail orge.error("line $line has an invalid qid") })
+                    l.qids.push(whole(data, colon + 1, j) catch { _ => fail orge.error("line $line has an invalid qid") })
                 } else {
                     let wide = whole(data, i, colon) catch { _ => fail orge.error("line $line has an invalid feature index") }
                     if wide >= 0x7fff_ffff { fail orge.error("line $line has an invalid feature index") }
@@ -253,16 +323,22 @@ pub fn parse_libsvm(data: Vec<u8>, cols: u64 = 0, one_based: bool = false) -> or
                         if k == 0 { fail orge.error("line $line uses feature 0, but indices start at 1") }
                         k -= 1
                     }
-                    if k.to_u64() + 1 > widest { widest = k.to_u64() + 1 }
-                    indices.push(k)
-                    values.push(number(data, colon + 1, j) catch { _ => fail orge.error("line $line has an invalid value") })
+                    if k.to_u64() + 1 > l.widest { l.widest = k.to_u64() + 1 }
+                    l.indices.push(k)
+                    l.values.push(number(data, colon + 1, j) catch { _ => fail orge.error("line $line has an invalid value") })
                 }
             }
             i = j
         }
-        if !first { indptr.push(indices.len()) }
+        if !first { l.indptr.push(l.indices.len()) }
         at = end + 1
     }
+    l
+}
+
+priv fn libsvm_dataset(move l: Entries, cols: u64) -> orge.data.Dataset fails { orge.Error } {
+    let Entries { labels, weights, qids, indptr, indices, values, widest } = move l
+    let meta = orge.data.Meta { labels, weights }
     let rows = indptr.len() - 1
     if meta.weights.len() != 0 && meta.weights.len() != rows { fail orge.error("only some lines have a weight") }
     if qids.len() != 0 {
@@ -272,6 +348,43 @@ pub fn parse_libsvm(data: Vec<u8>, cols: u64 = 0, one_based: bool = false) -> or
     let n = if cols > 0 { cols } else if widest > 0 { widest } else { 1u64 }
     let x = orge.data.Matrix.csr(indptr, indices, values, n)?
     orge.data.Dataset.new(x, meta)?
+}
+
+/// Reads LibSVM text: `label[:weight] [qid:n] index:value ...`. Text after `#` is ignored.
+/// `cols` is the number of features, or 0 to take it from the data.
+pub fn parse_libsvm(data: Vec<u8>, cols: u64 = 0, one_based: bool = false) -> orge.data.Dataset fails { orge.Error } {
+    libsvm_dataset(libsvm_lines(data, 0, data.len(), one_based)?, cols)?
+}
+
+/// [[parse_libsvm]] with several threads, each of which reads about `part` bytes at a time. Results and errors are the same.
+pub fn parse_libsvm_parts(data: Vec<u8>, cols: u64 = 0, one_based: bool = false, part: u64 = PART) -> orge.data.Dataset needs { std.tasks.Tasks } fails { orge.Error } {
+    let starts = if std.tasks.Tasks.width() == 1 { [] } else { line_starts(data, part) }
+    if starts.len() < 3 { return parse_libsvm(data, cols, one_based)? }
+    let parts = std.tasks.par_map_dynamic([i for i in 0..starts.len() - 1], 1, { i =>
+        let l: Option<Entries> = .Some(libsvm_lines(data, starts[i], starts[i + 1], one_based) catch { _ => return Option<Entries>.None })
+        l
+    })
+    let count: u64 = 0
+    for p in parts {
+        // The error of the first bad line, with its number, comes from reading everything once more.
+        let .Some(l) = p else { return parse_libsvm(data, cols, one_based)? }
+        count += l.values.len()
+    }
+    let all = Entries {}
+    all.values.reserve(count)
+    all.indices.reserve(count)
+    for p in move parts {
+        let .Some(l) = move p else { continue }
+        let before = all.values.len()
+        for i in 1..l.indptr.len() { all.indptr.push(before + l.indptr[i]) }
+        all.labels.append_copy(l.labels)
+        all.weights.append_copy(l.weights)
+        all.qids.append_copy(l.qids)
+        all.indices.append_copy(l.indices)
+        all.values.append_copy(l.values)
+        all.widest = std.num.max(all.widest, l.widest)
+    }
+    libsvm_dataset(move all, cols)?
 }
 
 // ---- Reading a file in batches ----
@@ -311,7 +424,7 @@ priv fn read_part(path: str, at: u64, len: u64) -> (Vec<u8>, u64) needs { std.sy
 
 /// Opens a file for reading about `batch_bytes` at a time. The other options are those of [[parse_csv]] and [[parse_libsvm]].
 /// For LibSVM without `cols`, the whole file is read once to count the features.
-pub fn Source.open(path: str, batch_bytes: u64 = 67108864, delimiter: u8 = ',', label: i64 = 0, weight: i64 = -1, cols: u64 = 0, one_based: bool = false) -> Source needs { std.sys.Fs } fails { orge.Error } {
+pub fn Source.open(path: str, batch_bytes: u64 = 67108864, delimiter: u8 = ',', label: i64 = 0, weight: i64 = -1, cols: u64 = 0, one_based: bool = false) -> Source needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
     let kind: u8 = if path.ends_with(".npy") { 'n' } else if path.ends_with(".csv") { 'c' } else { 's' }
     let (head, size) = read_part(path, 0, if kind == 'n' { 65536 } else { 0 })?
     let layout = if kind == 'n' { layout_of(head)? } else { Layout { kind: 0, width: 1, fortran: false, shape: [], count: 0, body: 0 } }
@@ -364,7 +477,7 @@ priv fn last_query(data: Vec<u8>) -> u64 {
 }
 
 /// The next batch of whole rows and, for LibSVM, whole queries. None at the end of the file.
-pub fn Source.next(mut s: Source) -> Option<orge.data.Dataset> needs { std.sys.Fs } fails { orge.Error } {
+pub fn Source.next(mut s: Source) -> Option<orge.data.Dataset> needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
     if s.kind == 'n' {
         let cols = if s.layout.shape.len() == 2 { s.layout.shape[1] } else { 1u64 }
         let rows = s.layout.shape[0]
@@ -395,7 +508,7 @@ pub fn Source.next(mut s: Source) -> Option<orge.data.Dataset> needs { std.sys.F
             continue()
         }
         s.at += end
-        let d = if s.kind == 'c' { parse_csv(data, s.delimiter, s.label, s.weight)? } else { parse_libsvm(data, s.cols, s.one_based)? }
+        let d = if s.kind == 'c' { parse_csv_parts(data, s.delimiter, s.label, s.weight)? } else { parse_libsvm_parts(data, s.cols, s.one_based)? }
         if d.x.rows() > 0 { return .Some(move d) }
         want = s.batch
     }

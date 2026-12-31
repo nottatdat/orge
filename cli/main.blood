@@ -135,14 +135,18 @@ priv fn counts(path: str) -> Vec<u64> needs { std.sys.Fs } fails { orge.Error } 
     out
 }
 
-priv fn load(i: Input, cols: u64 = 0) -> orge.data.Dataset needs { std.sys.Fs } fails { orge.Error } {
+priv fn load(i: Input, threads: u64, cols: u64 = 0) -> orge.data.Dataset needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
     if i.data.len() == 0 { fail orge.error("no data file given: use data=FILE") }
     let d = if i.data.ends_with(".orgedata") { orge.data.from_bytes(read(i.data)?)? } else if i.data.ends_with(".npy") {
         orge.data.Dataset.new(orge.io.parse_npy(read(i.data)?)?.to_matrix()?, orge.data.Meta {})?
     } else if i.data.ends_with(".csv") {
         if i.delimiter.len() != 1 { fail orge.error("the delimiter must be one character") }
-        orge.io.parse_csv(read(i.data)?, i.delimiter.byte(0), if i.label.len() > 0 { -1 } else { i.label_column }, i.weight_column, i.texts)?
-    } else { orge.io.parse_libsvm(read(i.data)?, cols, i.one_based)? }
+        let text = read(i.data)?
+        provide { orge.Threads(threads) } { orge.io.parse_csv_parts(text, i.delimiter.byte(0), if i.label.len() > 0 { -1 } else { i.label_column }, i.weight_column, i.texts)? }
+    } else {
+        let text = read(i.data)?
+        provide { orge.Threads(threads) } { orge.io.parse_libsvm_parts(text, cols, i.one_based)? }
+    }
     let meta = move d.meta
     describe(i, mut meta)?
     orge.data.Dataset.new(move d.x, meta)?
@@ -287,7 +291,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
             "dump" => dump(j)?
             "convert" => {
                 if j.out.len() == 0 { fail orge.error("no output file given: use out=FILE.orgedata") }
-                save(j.out, load(j.input)?.to_bytes()?)?
+                save(j.out, load(j.input, j.params.nthread)?.to_bytes()?)?
             }
             "importance" => importance(j)?
             _ => fail orge.error("unknown command `${args[0]}`; `orge help` lists the commands")
@@ -307,7 +311,7 @@ priv fn train(move j: Job) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } 
     if j.config_out.len() > 0 { save(j.config_out, std.bytes.of_str(j.params.to_config()))? }
     if j.cache.len() > 0 || j.batch > 0 { return train_in_batches(j)? }
     let t0 = std.perf.now_ns()
-    let d = load(j.input)?
+    let d = load(j.input, j.params.nthread)?
     let cols = d.x.cols()
     let from: Option<orge.model.Model> = if j.model.len() > 0 { .Some(load_model(j)?) } else { .None }
     if from is .Some(m) { check_texts(m, d)? }
@@ -337,12 +341,12 @@ priv fn train_in_batches(j: Job) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Ta
     if j.cache.len() == 0 {
         while b.next_pass() {
             source.rewind()
-            while source.next()? is .Some(d) { b.add(d)? }
+            while next(mut source, j.params.nthread)? is .Some(d) { b.add(d)? }
         }
         return train_quantized(j, move b, [], t0)?
     }
     let fd = std.sys.Fs.open(j.cache, .ReadWriteCreateNew) catch { _ => fail orge.error("cannot create `${j.cache}`; it must not exist yet") }
-    fill(mut b, mut source, fd) catch { e => {
+    fill(mut b, mut source, fd, j.params.nthread) catch { e => {
         std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.remove(j.cache) catch { _ => {} }
         fail e
@@ -360,10 +364,14 @@ priv fn train_in_batches(j: Job) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Ta
     if failed is .Some(e) { fail e }
 }
 
-priv fn fill(mut b: orge.batches.Builder, mut source: orge.io.Source, fd: std.os.Fd) needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
+priv fn next(mut source: orge.io.Source, threads: u64) -> Option<orge.data.Dataset> needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
+    provide { orge.Threads(threads) } { source.next()? }
+}
+
+priv fn fill(mut b: orge.batches.Builder, mut source: orge.io.Source, fd: std.os.Fd, threads: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
     while b.next_pass() {
         source.rewind()
-        while source.next()? is .Some(d) { b.add_to(d, fd)? }
+        while next(mut source, threads)? is .Some(d) { b.add_to(d, fd)? }
     }
 }
 
@@ -400,7 +408,7 @@ priv fn boost(j: Job, move r: orge.fit.Run, cols: u64, file: [u8], t0: u64, t1: 
     let t2 = std.perf.now_ns()
     if j.eval_train { r.watch_train("train") }
     for h in j.held {
-        let d = load(h, cols)?
+        let d = load(h, j.params.nthread, cols)?
         check_texts(r.trainer.model, d)?
         r.watch(h.name, move d)?
     }
@@ -421,7 +429,7 @@ priv fn boost(j: Job, move r: orge.fit.Run, cols: u64, file: [u8], t0: u64, t1: 
 priv fn predict(j: Job) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { orge.Error } {
     let t0 = std.perf.now_ns()
     let m = load_model(j)?
-    let d = load(j.input, m.features)?
+    let d = load(j.input, j.params.nthread, m.features)?
     check_texts(m, d)?
     let t1 = std.perf.now_ns()
     let v = match j.output {
@@ -462,7 +470,7 @@ priv fn predict(j: Job) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fai
 
 priv fn cross_validate(j: Job) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { orge.Error } {
     let o = orge.fit.CvOptions { run: j.options(), ..j.cv.clone() }
-    let all = orge.fit.cross_validate(j.params, load(j.input)?, o)?
+    let all = orge.fit.cross_validate(j.params, load(j.input, j.params.nthread)?, o)?
     if all.len() == 0 { return }
     for r in 0..all[0].mean.len() {
         let line = "[$r]"
