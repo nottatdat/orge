@@ -156,11 +156,17 @@ This library has the boosting part only. `blood build orge-c`, with a dash, adds
 
 ## Python
 
+For Linux with glibc 2.34 or newer on x86-64 with AVX2, and Python 3.10 or newer:
+
+```sh
+pip install "orge[scikit-learn] @ https://github.com/nottatdat/orge/releases/download/v0.1.0/orge-0.1.0-py3-none-manylinux_2_34_x86_64.whl"
+```
+
+For boosting alone, `pip install https://github.com/nottatdat/orge/releases/download/v0.1.0/orge-0.1.0-py3-none-manylinux_2_34_x86_64.whl` is enough: it needs only numpy. From source, with Blood and a C compiler:
+
 ```sh
 cd python && sh native/build.sh && pip install ".[scikit-learn]"
 ```
-
-For boosting alone, `pip install .` is enough: it needs only numpy.
 
 ```python
 import orge

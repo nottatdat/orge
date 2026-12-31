@@ -6,8 +6,10 @@ Two parts in one library, for the CPU:
 - **`orge.linear_model`, `orge.tree`, `orge.ensemble`**: scikit-learn's linear models, decision trees, forests and boosting under the same names. They need scikit-learn 1.6 to 1.10, see [below](#scikit-learns-models).
 
 ```sh
-pip install orge-0.1.0-py3-none-manylinux_2_34_x86_64.whl                      # boosting
-pip install "orge-0.1.0-py3-none-manylinux_2_34_x86_64.whl[scikit-learn]"      # everything
+# boosting
+pip install https://github.com/nottatdat/orge/releases/download/v0.1.0/orge-0.1.0-py3-none-manylinux_2_34_x86_64.whl
+# everything
+pip install "orge[scikit-learn] @ https://github.com/nottatdat/orge/releases/download/v0.1.0/orge-0.1.0-py3-none-manylinux_2_34_x86_64.whl"
 ```
 
 ## Boosted trees
