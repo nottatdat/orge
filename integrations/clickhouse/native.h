@@ -31,5 +31,7 @@ bool whole_at(const Column *c, uint64_t row, int64_t *out); /* false for NULL or
 void write_varint(FILE *out, uint64_t v);
 void write_text(FILE *out, const char *p, size_t n);
 
+/* Whether the input ends by itself, so that die can read what is left of it. */
+extern bool drain;
 _Noreturn void die(const char *format, ...) __attribute__((format(printf, 1, 2)));
 #endif

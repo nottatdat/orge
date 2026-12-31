@@ -386,7 +386,7 @@ int main(int argc, char **argv) {
     setvbuf(stdin, in, _IOFBF, sizeof in);
     const char *what = argc > 1 ? argv[1] : "";
     bool one = !strcmp(what, "predict");
-    if (!strcmp(what, "train")) return train(argc - 2, argv + 2), 0;
+    if (!strcmp(what, "train")) return drain = true, train(argc - 2, argv + 2), 0;
     if (!one && strcmp(what, "predict_list")) die("usage: orge-clickhouse predict|predict_list [models=DIR], or train label=COLUMN [name=value ...]");
     for (int i = 2; i < argc; i++) {
         if (strncmp(argv[i], "models=", 7)) die("unknown argument `%s`", argv[i]);

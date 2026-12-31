@@ -101,6 +101,8 @@ def errors():
     for f in ("link", "folder", "pipe"): error(f"SELECT orge_predict('{f}', [1., 2., 3., 4.])", "no model")
     error("SELECT orge_predict('four', [1., 2., 3.])", "features"); error("SELECT orge_predict_map('four', map('a', '1'))", "`b`"); error("SELECT orge_predict_map('four', map('a', 'x', 'b', '1', 'c', '1', 'd', '1'))", "not a number")
     error("SELECT orge_predict_list('four', [1., 2., 3., 4.], 'nonsense')", "unknown output"); error("SELECT orge_predict('four', 'x')", "")
+    p = subprocess.Popen([".build/orge-clickhouse", "train"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p.stdin.write(bytes(1 << 22)); assert b"label=" in p.communicate()[1] and p.returncode == 1, "an error reads the input to its end"
     base = "SELECT i, a, b, y FROM t"
     for args, part in {"label=y etaa=1": "etaa", "label=y eta=x": "eta", "label=nope": "nope", "": "label", "label=y order=a": "order", "label=a": "label", "label=y rounds=0": "rounds", "label=y nonsense": "name=value",
                        "label=y model=../x models=" + MODELS: "letters"}.items(): error(f"SELECT length(model) FROM {train(base, args)}", part)

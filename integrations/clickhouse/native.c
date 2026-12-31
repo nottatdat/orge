@@ -3,10 +3,13 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* The message goes to stderr, which ClickHouse puts into the error of the query. The `executable` table function ignores both stderr and
    the exit code unless told otherwise, and would take a failed training for an empty result. So the output gets a column whose type is the
    message: no type has such a name, and the query fails with it. */
+bool drain;
+
 void die(const char *format, ...) {
     char message[600] = "orge: ";
     va_list a;
@@ -17,6 +20,10 @@ void die(const char *format, ...) {
     for (char *c = message; *c; c++) if (*c == ';') *c = ','; /* the server's message would end there */
     write_varint(stdout, 1), write_varint(stdout, 1);
     write_text(stdout, "error", 5), write_text(stdout, message, strlen(message));
+    fflush(stdout);
+    /* A server that is still sending would report a broken pipe instead of the message. */
+    char rest[1 << 12];
+    while (drain && read(0, rest, sizeof rest) > 0) {}
     exit(1);
 }
 
