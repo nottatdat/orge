@@ -15,7 +15,8 @@ pub struct Roles {
 }
 
 /// A column's name, and for a member of a nested column the name of the outermost one.
-pub struct Field { name: str, top: str }
+/// Whether it holds texts, and why it cannot be read, if so.
+pub struct Field { name: str, top: str, text: bool = false, problem: str = "" }
 
 /// The places of the features and of the label, the weight and the query id.
 pub struct Plan { features: Vec<u64>, sides: Vec<Option<u64>>, names: Vec<str> }
@@ -84,13 +85,14 @@ pub fn Roles.plan(r: Roles, fields: Vec<Field>) -> Plan fails { orge.Error } {
 pub struct Column { values: Vec<f32>, words: Vec<str>, text: bool }
 
 /// Gives texts codes in the order in which they first come. The key keeps hostile texts from slowing down the lookup.
-pub struct Names { priv map: std.SecureMap<Vec<u8>, bool> }
+/// `room` is how many bytes the different texts may still take.
+pub struct Names { priv map: std.SecureMap<Vec<u8>, bool>, priv room: u64 }
 
-pub fn Names.new() -> Names {
+pub fn Names.new(room: u64 = 1099511627776) -> Names {
     let key = [0u8; 16]
     let time = std.perf.now_ns()
     for i in 0..8u64 { key[i] = (time >> (8 * i)).to_u8() }
-    Names { map: std.SecureMap.with_key<Vec<u8>, bool>(std.crypto.SipKey.from_bytes(key)) }
+    Names { map: std.SecureMap.with_key<Vec<u8>, bool>(std.crypto.SipKey.from_bytes(key)), room }
 }
 
 /// An empty text is a missing value, as in CSV files.
@@ -99,10 +101,15 @@ pub fn Names.code(mut n: Names, text: [u8]) -> f32 fails { orge.Error } {
     if n.map.index_of_slice_opt(text) is .Some(i) { return i.to_f32() }
     let i = n.map.len()
     if !orge.bins.valid_category(i.to_f32()) { fail orge.error("there are too many different texts for categories") }
+    if text.len() > n.room { fail orge.error("the different texts are too long for the compressed size") }
+    n.room -= text.len()
     std.bytes.validate_utf8(text) catch { _ => fail orge.error("a text is not UTF-8") }
     n.map.insert(std.slice.to_vec(text), true)
     i.to_f32()
 }
+
+/// The names for data that takes `bytes` in a file, which bounds what a damaged or hostile file can use.
+pub fn Names.within(bytes: u64) -> Names { Names.new(65536 + 256 * bytes) }
 
 /// Changes the codes of `c` to those of all texts so far.
 pub fn Names.merge(mut n: Names, mut c: Column) fails { orge.Error } {
@@ -225,4 +232,230 @@ priv fn Builder.groups(b: Builder) -> Vec<u32> fails { orge.Error } {
     ids.sort()
     for i in 1..ids.len() { if ids[i] == ids[i - 1] { fail orge.error("the rows of a query must follow each other: sort the data by the query id") } }
     out
+}
+
+// Numbers as Parquet and Arrow files store them.
+
+/// The types; `Decimal` is a signed number with the highest byte first, `Int96` a time of old Parquet files.
+@derive(Copy, Eq)
+pub enum Kind { Bool, I8, U8, I16, U16, I32, U32, I64, U64, F16, F32, F64, Int96, Decimal, Text }
+
+@derive(Copy)
+pub struct Stored {
+    kind: Kind = Kind.Text
+    /// Bytes of a value; 0 for texts and other values of any length.
+    width: u64 = 0
+    /// What a number is divided by: units of times, and decimals.
+    unit: f64 = 1.0
+}
+
+/// The length that stands before a part.
+pub fn sized(d: [u8], at: u64) -> u64 fails { orge.Error } {
+    if d.len() < at + 4 || std.bytes.load_u32_le(d, at).to_u64() > d.len() - at - 4 { fail orge.error("a part is longer than its page") }
+    std.bytes.load_u32_le(d, at).to_u64()
+}
+
+/// Where each of `n` texts begins and ends, if its length stands before it.
+pub fn offsets(d: [u8], n: u64) -> Vec<u64> fails { orge.Error } {
+    if n > d.len() / 4 { fail orge.error("a page has too few values") }
+    let out: Vec<u64> = Vec.with_capacity(2 * n)
+    let at: u64 = 0
+    for _i in 0..n {
+        let len = sized(d, at)?
+        out.push(at + 4)
+        at += 4 + len
+        out.push(at)
+    }
+    out
+}
+
+/// Fills `to` from numbers that stand next to each other. Those of 64 bits are rounded once. `part` 0 gives the values; 1 to 3 give
+/// parts of 22 bits of whole numbers, for exact ids.
+pub fn numbers(d: [u8], l: Stored, part: u64, mut to: [f32]) fails { orge.Error } {
+    let n = to.len()
+    if l.kind == .Decimal && l.width == 0 {
+        let o = offsets(d, n)?
+        if part > 0 { fail orge.error("a query id must be a whole number or a text") }
+        for i in 0..n { to[i] = (big_endian(d[o[2 * i]..o[2 * i + 1]]) / l.unit).to_f32() }
+        return
+    }
+    let room = if l.kind == .Bool { 8 * d.len() } else { d.len() / l.width }
+    if n > room { fail orge.error("a page has too few values") }
+    if part > 0 {
+        let shift = 22 * (part - 1)
+        for i in 0..n {
+            let x = match l.kind {
+                .Bool => (d[i / 8].to_u64() >> (i % 8)) & 1
+                .I8 | .U8 => d[i].to_u64()
+                .I16 | .U16 => std.bytes.load_u16_le(d, 2 * i).to_u64()
+                .I32 | .U32 => std.bytes.load_u32_le(d, 4 * i).to_u64()
+                .I64 | .U64 => std.bytes.load_u64_le(d, 8 * i)
+                _ => fail orge.error("a query id must be a whole number or a text")
+            }
+            to[i] = ((x >> shift) & 0x3f_ffff).to_f32()
+        }
+        return
+    }
+    let whole = l.unit == 1.0
+    match l.kind {
+        .Bool => for i in 0..n { to[i] = ((d[i / 8].to_u64() >> (i % 8)) & 1).to_f32() }
+        .I8 => for i in 0..n { to[i] = d[i].to_i8().to_f32() }
+        .U8 => for i in 0..n { to[i] = d[i].to_f32() }
+        .I16 => for i in 0..n { to[i] = std.bytes.load_i16_le(d, 2 * i).to_f32() }
+        .U16 => for i in 0..n { to[i] = std.bytes.load_u16_le(d, 2 * i).to_f32() }
+        .I32 => if whole { for i in 0..n { to[i] = std.bytes.load_i32_le(d, 4 * i).to_f32() } } else { for i in 0..n { to[i] = (std.bytes.load_i32_le(d, 4 * i).to_f64() / l.unit).to_f32() } }
+        .U32 => for i in 0..n { to[i] = std.bytes.load_u32_le(d, 4 * i).to_f32() }
+        .I64 => if whole { for i in 0..n { to[i] = std.bytes.load_i64_le(d, 8 * i).to_f32() } } else { for i in 0..n { to[i] = (std.bytes.load_i64_le(d, 8 * i).to_f64() / l.unit).to_f32() } }
+        .U64 => for i in 0..n { to[i] = std.bytes.load_u64_le(d, 8 * i).to_f32() }
+        .F16 => for i in 0..n { to[i] = f16.from_bits(std.bytes.load_u16_le(d, 2 * i)).to_f32() }
+        .F32 => for i in 0..n { to[i] = f32.from_bits(std.bytes.load_u32_le(d, 4 * i)) }
+        .F64 => for i in 0..n { to[i] = f64.from_bits(std.bytes.load_u64_le(d, 8 * i)).to_f32() }
+        // Nanoseconds of the day, and the day, counted from noon of 4713 BC.
+        .Int96 => for i in 0..n { to[i] = ((std.bytes.load_u32_le(d, 12 * i + 8).to_f64() - 2440588.0) * 86400.0 + std.bytes.load_u64_le(d, 12 * i).to_f64() / 1e9).to_f32() }
+        _ => for i in 0..n { to[i] = (big_endian(d[l.width * i..l.width * (i + 1)]) / l.unit).to_f32() }
+    }
+}
+
+// A signed number of any length, rounded once.
+priv fn big_endian(d: [u8]) -> f64 {
+    if d.len() == 0 { return 0.0 }
+    let negative = d[0] >= 128
+    // The amount is the number, or its complement plus one.
+    let flip: u8 = if negative { 255 } else { 0 }
+    let (x, rest, sticky) = (0u64, 0u64, false)
+    for b in d {
+        if x < 1u64 << 56 { x = (x << 8) | (b ^ flip).to_u64() } else {
+            rest += 1
+            if b ^ flip != 0 { sticky = true }
+        }
+    }
+    if negative && rest == 0 { x += 1 }
+    if sticky || negative && rest > 0 { x = x | 1 }
+    let y = x.to_f64()
+    for _i in 0..rest { y *= 256.0 }
+    if negative { 0.0 - y } else { y }
+}
+
+// Files.
+
+/// A file on disk or, without a path, in memory.
+pub struct Bytes { path: str = "", data: Vec<u8> = [], size: u64 }
+
+pub fn Bytes.of(path: str) -> Bytes needs { std.sys.Fs } fails { orge.Error } {
+    let (_none, size) = orge.io.read_part(path, 0, 1)?
+    Bytes { path: path.clone(), size }
+}
+
+pub fn Bytes.read(b: Bytes, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { orge.Error } {
+    if at > b.size || len > b.size - at { fail orge.error("the file ends too early") }
+    if b.path.len() == 0 { return std.slice.to_vec(b.data[at..at + len]) }
+    let (out, _size) = orge.io.read_part(b.path, at, len)?
+    if out.len() != len { fail orge.error("the file ends too early") }
+    out
+}
+
+/// A file with typed columns. It has parts: row groups or record batches.
+pub enum File { Parquet(orge.parquet.File), Arrow(orge.arrow.File) }
+
+/// Whether the name of a file is that of a kind that [[File.open]] reads.
+pub fn is_typed(path: str) -> bool {
+    for e in [".parquet", ".pq", ".arrow", ".arrows", ".feather", ".ipc"] { if path.ends_with(e) { return true } }
+    false
+}
+
+pub fn File.open(move b: Bytes) -> File needs { std.sys.Fs } fails { orge.Error } {
+    let head = b.read(0, std.num.min(b.size, 4))?
+    if head[..] == b"PAR1" || head[..] == b"PARE" { .Parquet(orge.parquet.File.open(move b)?) } else { .Arrow(orge.arrow.File.open(move b)?) }
+}
+
+pub fn File.parts(f: File) -> u64 {
+    match f {
+        .Parquet(p) => p.parts()
+        .Arrow(a) => a.parts()
+    }
+}
+
+pub fn File.rows(f: File, part: u64) -> u64 {
+    match f {
+        .Parquet(p) => p.rows(part)
+        .Arrow(a) => a.rows(part)
+    }
+}
+
+pub fn File.fields(f: File) -> Vec<Field> {
+    match f {
+        .Parquet(p) => p.fields()
+        .Arrow(a) => a.fields()
+    }
+}
+
+priv fn File.size(f: File) -> u64 {
+    match f {
+        .Parquet(p) => p.data.size
+        .Arrow(a) => a.data.size
+    }
+}
+
+priv fn File.column(f: File, at: u64, k: u64, part: u64, dictionaries: Vec<Option<Column>>) -> Column needs { std.sys.Fs } fails { orge.Error } {
+    match f {
+        .Parquet(p) => p.column(at, k, part)?
+        .Arrow(a) => a.column(at, k, part, dictionaries)?
+    }
+}
+
+/// How many cells are decoded before they go into the matrix.
+const CELLS: u64 = 33554432
+
+/// Reads the columns of the plan from the parts `from` to `to` of the file.
+pub fn File.read(f: File, plan: Plan, from: u64, to: u64) -> orge.data.Dataset needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
+    let cols = plan.features.len()
+    let fields = f.fields()
+    // What to read of each part: the column, its place, and the part of its values.
+    let wanted: Vec<(u64, u64, u64)> = [(plan.features[i], i, 0) for i in 0..cols]
+    for s in 0..plan.sides.len() {
+        let .Some(k) = plan.sides[s] else { continue }
+        if s == QUERY && !fields[k].text { for part in 1..4u64 { wanted.push((k, cols + s + part - 1, part)) } } else { wanted.push((k, cols + s, 0)) }
+    }
+    for (k, _slot, _part) in wanted { if fields[k].problem.len() > 0 { fail orge.error("the column `${fields[k].name}` ${fields[k].problem}, which cannot be used; leave it out with ignore=${fields[k].top}") } }
+    let rows: u64 = 0
+    for g in from..to { rows += f.rows(g) }
+    // A small file can claim any number of rows.
+    if rows >= 1u64 << 32 || rows * wanted.len() > std.num.max(134217728, 256 * f.size()) { fail orge.error("the file claims $rows rows, too many for its size") }
+    let (unit, dictionaries): (str, Vec<Option<Column>>) = match f {
+        .Parquet(_) => ("row group", [])
+        .Arrow(a) => ("record batch", a.dictionaries([w.0 for w in wanted])?)
+    }
+    let b = Builder.new(rows, plan.clone())
+    let (g, w, row) = (from, 0u64, 0u64)
+    while g < to {
+        let work: Vec<(u64, u64, u64)> = []
+        let cells: u64 = 0
+        while g < to && (cells == 0 || cells + f.rows(g) <= CELLS) {
+            if f.rows(g) > 0 { work.push((g, w, row)) }
+            cells += f.rows(g)
+            w += 1
+            if w == wanted.len() {
+                row += f.rows(g)
+                w = 0
+                g += 1
+            }
+        }
+        let done = std.tasks.par_map_dynamic(work, 1, { job =>
+            let (g, w, _row) = job
+            let c: Result<Column, orge.Error> = .Ok(f.column(g, wanted[w].0, wanted[w].2, dictionaries) catch { e => return Result<Column, orge.Error>.Err(e) })
+            c
+        })
+        let pieces: Vec<Piece> = []
+        let i: u64 = 0
+        for d in move done {
+            let (k, slot, _part) = wanted[work[i].1]
+            match move d {
+                .Ok(column) => pieces.push(Piece { slot, row: work[i].2, column })
+                .Err(e) => fail orge.error("$unit ${work[i].0}, column `${fields[k].name}`: ${e.message}")
+            }
+            i += 1
+        }
+        b.put(move pieces)?
+    }
+    b.finish()?
 }

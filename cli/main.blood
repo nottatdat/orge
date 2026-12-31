@@ -91,7 +91,7 @@ priv struct Input {
 }
 
 // Whether the columns of the file have names.
-priv fn Input.named(i: Input) -> bool { orge.io.is_parquet(i.data) || i.header && i.data.ends_with(".csv") }
+priv fn Input.named(i: Input) -> bool { orge.table.is_typed(i.data) || i.header && i.data.ends_with(".csv") }
 
 // The number of a column of a file without names.
 priv fn position(key: str, value: str, missing: i64) -> i64 fails { orge.Error } { if value.len() == 0 { missing } else if value == "none" { -1 } else { small(key, value)? } }
@@ -172,7 +172,7 @@ priv fn load(i: Input, threads: u64, cols: u64 = 0, features: Vec<str> = [], len
         provide { orge.Threads(threads) } { h.rows(text[..], h.body, plan, texts)? }
     } else if i.named() {
         if i.texts.len() > 0 { fail orge.error("text_features is not needed: the file itself says which columns hold text") }
-        let f = orge.parquet.File.open(i.data)?
+        let f = orge.table.File.open(orge.table.Bytes.of(i.data)?)?
         let plan = i.roles(features, lenient).plan(f.fields())?
         provide { orge.Threads(threads) } { f.read(plan, 0, f.parts())? }
     } else if i.data.ends_with(".orgedata") { orge.data.from_bytes(read(i.data)?)? } else if i.data.ends_with(".npy") {

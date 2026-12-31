@@ -25,34 +25,35 @@ pub fn samples() -> Vec<Vec<u8>> {
 }
 
 priv fn dataset(move data: Vec<u8>, roles: orge.table.Roles) -> orge.data.Dataset needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
-    let f = File.of(move data)?
+    let f = orge.table.File.open(orge.table.Bytes { size: data.len(), data })?
     f.read(roles.plan(f.fields())?, 0, f.parts())?
 }
 
-test "encodings, codecs and kinds of pages" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        for file in samples() {
-            let d = dataset(file.clone(), orge.table.Roles { label: "b" })?
-            assert d.x.rows() == 24 && d.meta.feature_names == ["i", "d", "t"]
-            let words: Vec<str> = []
-            for i in 0..24u64 {
-                assert d.meta.labels[i] == if i % 3 == 0 { 1.0f32 } else { 0.0f32 }
-                assert d.x.at(i, 0) == ((i * 7) % 5).to_f32() - 2.0
-                let text = if i % 3 == 0 { "green tea" } else { ["tea", "milk", "", "green tea"][i * i % 4] }
-                if i % 5 == 2 || text == "" {
-                    assert d.x.at(i, 2).is_nan()
-                } else {
-                    if !words.contains(text) { words.push(text.clone()) }
-                    let .Strings(w) = d.meta.categories.columns[2] else { fail orge.error("no texts") }
-                    assert w[d.x.at(i, 2).to_u64()] == text
-                }
-                assert if i % 5 == 2 { d.x.at(i, 1).is_nan() } else { d.x.at(i, 1) == i.to_f32() / 2.0 }
-            }
-            // The codes are in the order of the first use.
+/// Whether a file has what is described above. `long` is the longest text.
+pub fn check_sample(file: Vec<u8>, long: str) needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
+    let d = dataset(file.clone(), orge.table.Roles { label: "b" })?
+    assert d.x.rows() == 24 && d.meta.feature_names == ["i", "d", "t"]
+    let words: Vec<str> = []
+    for i in 0..24u64 {
+        assert d.meta.labels[i] == if i % 3 == 0 { 1.0f32 } else { 0.0f32 }
+        assert d.x.at(i, 0) == ((i * 7) % 5).to_f32() - 2.0
+        let text = if i % 3 == 0 { long.clone() } else { ["tea", "milk", "", long.clone()][i * i % 4] }
+        if i % 5 == 2 || text == "" {
+            assert d.x.at(i, 2).is_nan()
+        } else {
+            if !words.contains(text) { words.push(text.clone()) }
             let .Strings(w) = d.meta.categories.columns[2] else { fail orge.error("no texts") }
-            assert w == words
+            assert w[d.x.at(i, 2).to_u64()] == text
         }
+        assert if i % 5 == 2 { d.x.at(i, 1).is_nan() } else { d.x.at(i, 1) == i.to_f32() / 2.0 }
     }
+    // The codes are in the order of the first use.
+    let .Strings(w) = d.meta.categories.columns[2] else { fail orge.error("no texts") }
+    assert w == words
+}
+
+test "encodings, codecs and kinds of pages" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { for file in samples() { check_sample(file, "green tea")? } }
 }
 
 priv fn said(file: Vec<u8>, roles: orge.table.Roles) -> str needs { std.sys.Fs, std.tasks.Tasks } {

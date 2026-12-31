@@ -394,7 +394,7 @@ pub fn parse_libsvm_parts(data: Vec<u8>, cols: u64 = 0, one_based: bool = false,
 /// A data file that is read piece by piece, as often as needed. Made by [[Source.open]].
 pub struct Source {
     path: str
-    /// The kind follows from the file name, as for the command line: `.npy`, `.csv`, `.parquet`, otherwise LibSVM.
+    /// The kind follows from the file name, as for the command line: `.npy`, `.csv`, `.parquet`, `.arrow`, otherwise LibSVM.
     priv kind: u8
     priv size: u64
     priv at: u64
@@ -408,7 +408,7 @@ pub struct Source {
     // For files whose columns have names.
     priv plan: Option<orge.table.Plan>
     priv header: Option<Header>
-    priv parquet: Option<orge.parquet.File>
+    priv table: Option<orge.table.File>
 }
 
 /// The bytes of a part of a file, fewer at its end, and the size of the file.
@@ -430,10 +430,10 @@ pub fn read_part(path: str, at: u64, len: u64) -> (Vec<u8>, u64) needs { std.sys
 }
 
 /// Opens a file for reading about `batch_bytes` at a time. The other options are those of [[parse_csv]] and [[parse_libsvm]].
-/// For LibSVM without `cols`, the whole file is read once to count the features. `roles` are for Parquet files, which come in whole
-/// row groups, and for CSV files whose first line has names.
+/// For LibSVM without `cols`, the whole file is read once to count the features. `roles` are for Parquet and Arrow files, which come
+/// in whole row groups or record batches, and for CSV files whose first line has names.
 pub fn Source.open(path: str, batch_bytes: u64 = 67108864, delimiter: u8 = ',', label: i64 = 0, weight: i64 = -1, cols: u64 = 0, one_based: bool = false, roles: Option<orge.table.Roles> = .None) -> Source needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
-    let kind: u8 = if path.ends_with(".npy") { 'n' } else if is_parquet(path) { 'p' } else if path.ends_with(".csv") { 'c' } else { 's' }
+    let kind: u8 = if path.ends_with(".npy") { 'n' } else if orge.table.is_typed(path) { 't' } else if path.ends_with(".csv") { 'c' } else { 's' }
     let (head, size) = read_part(path, 0, if kind == 'n' { 65536 } else { 4 })?
     if kind == 's' && orge.dmatrix.is_binary(head[..]) { fail orge.error("XGBoost's binary files cannot be read in batches") }
     let layout = if kind == 'n' { layout_of(head)? } else { Layout { kind: 0, width: 1, fortran: false, shape: [], count: 0, body: 0 } }
@@ -442,8 +442,8 @@ pub fn Source.open(path: str, batch_bytes: u64 = 67108864, delimiter: u8 = ',', 
         if layout.shape.len() > 2 { fail orge.error("a matrix needs a two-dimensional array") }
         if size < layout.body || (size - layout.body) / layout.width < layout.count { fail orge.error("the .npy file is shorter than its shape says") }
     }
-    let s = Source { path: path.clone(), kind, size, at: 0, batch: if batch_bytes < 1 { 1 } else { batch_bytes }, layout, delimiter, label, weight, cols, one_based, plan: .None, header: .None, parquet: .None }
-    if kind == 'p' || kind == 'c' && roles is .Some(_) { s.named(roles ?? orge.table.Roles {})? }
+    let s = Source { path: path.clone(), kind, size, at: 0, batch: if batch_bytes < 1 { 1 } else { batch_bytes }, layout, delimiter, label, weight, cols, one_based, plan: .None, header: .None, table: .None }
+    if kind == 't' || kind == 'c' && roles is .Some(_) { s.named(roles ?? orge.table.Roles {})? }
     if kind == 's' && cols == 0 {
         let widest: u64 = 0
         while s.next()? is .Some(d) { if d.x.cols() > widest { widest = d.x.cols() } }
@@ -453,15 +453,14 @@ pub fn Source.open(path: str, batch_bytes: u64 = 67108864, delimiter: u8 = ',', 
     s
 }
 
-pub fn is_parquet(path: str) -> bool { path.ends_with(".parquet") || path.ends_with(".pq") }
-
 // Finds the columns by their names.
 priv fn Source.named(mut s: Source, roles: orge.table.Roles) needs { std.sys.Fs } fails { orge.Error } {
-    let plan: orge.table.Plan = if s.kind == 'p' {
-        let f = orge.parquet.File.open(s.path)?
-        let p = roles.plan(f.fields())?
-        for i in p.features { if f.is_text(i) { fail orge.error("the column `${f.fields()[i].name}` holds text, which does not work with batches; leave it out with ignore") } }
-        s.parquet = .Some(move f)
+    let plan: orge.table.Plan = if s.kind == 't' {
+        let f = orge.table.File.open(orge.table.Bytes.of(s.path)?)?
+        let fields = f.fields()
+        let p = roles.plan(fields)?
+        for i in p.features { if fields[i].text { fail orge.error("the column `${fields[i].name}` holds text, which does not work with batches; leave it out with ignore") } }
+        s.table = .Some(move f)
         p
     } else {
         let want: u64 = 65536
@@ -529,10 +528,10 @@ pub fn Source.next(mut s: Source) -> Option<orge.data.Dataset> needs { std.sys.F
         s.at += n
         return .Some(orge.data.Dataset.new(orge.data.Matrix.dense(s.layout.values(data, 0, n * cols), n, cols)?, orge.data.Meta {})?)
     }
-    if s.parquet is .Some(f) && s.plan is .Some(p) {
+    if s.table is .Some(f) && s.plan is .Some(p) {
         let (from, bytes) = (s.at, 0u64)
-        while s.at < f.parts() && (bytes == 0 || bytes + f.bytes_of(s.at, p.features.len()) <= s.batch) {
-            bytes += f.bytes_of(s.at, p.features.len())
+        while s.at < f.parts() && (bytes == 0 || bytes + 4 * f.rows(s.at) * p.features.len() <= s.batch) {
+            bytes += 4 * f.rows(s.at) * p.features.len()
             s.at += 1
         }
         return if bytes == 0 { .None } else { .Some(f.read(p, from, s.at)?) }

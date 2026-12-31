@@ -3,7 +3,10 @@
 namespace orge.unpack
 
 @derive(Copy, Eq)
-pub enum Codec { Stored, Snappy, Gzip, Zstd, Lz4 }
+pub enum Codec { Stored, Snappy, Gzip, Zstd, Lz4, Lz4Frame }
+
+/// Whether so few bytes can really become `size` bytes. Real data shrinks by less than this.
+pub fn plausible(size: u64, packed: u64) -> bool { size <= std.num.max(67108864, packed.wrapping_mul(1024)) }
 
 /// The original bytes, of which there must be `size`.
 pub fn unpack(codec: Codec, data: [u8], size: u64) -> Vec<u8> fails { orge.Error } {
@@ -12,6 +15,7 @@ pub fn unpack(codec: Codec, data: [u8], size: u64) -> Vec<u8> fails { orge.Error
         .Stored => out.push_bytes(data)
         .Snappy => snappy(data, size, mut out)?
         .Lz4 => lz4(data, size, mut out)?
+        .Lz4Frame => lz4_frame(data, size, mut out)?
         .Gzip => {
             std.compress.gzip.decompress_into(data, size, mut out) catch { _ => fail orge.error("the GZIP data is damaged") }
         }
@@ -71,6 +75,28 @@ pub fn lz4(data: [u8], most: u64, mut out: Vec<u8>) fails { orge.Error } {
     let good = false
     out.write_spare_u8(most, { mut w => good = lz4_sequences(data, mut w) })
     if !good { fail orge.error("the LZ4 data is damaged") }
+}
+
+/// Appends the content of an LZ4 frame: blocks after a short description. Checksums are not looked at.
+pub fn lz4_frame(data: [u8], most: u64, mut out: Vec<u8>) fails { orge.Error } {
+    if data.len() < 7 || std.bytes.load_u32_le(data, 0) != 0x184d_2204 || data[4] >> 6 != 1 { fail orge.error("the LZ4 frame is damaged") }
+    let flags = data[4]
+    if flags & 1 != 0 { fail orge.error("the LZ4 frame needs a dictionary, which is not supported") }
+    let at: u64 = if flags & 8 != 0 { 15 } else { 7 }
+    loop {
+        if data.len() < 4 || at > data.len() - 4 { fail orge.error("the LZ4 frame is damaged") }
+        let size = std.bytes.load_u32_le(data, at).to_u64()
+        at += 4
+        if size == 0 { return }
+        let n = size & 0x7fff_ffff
+        if n > data.len() - at { fail orge.error("the LZ4 frame is damaged") }
+        if size != n {
+            if n > most - out.len() { fail orge.error("the LZ4 frame holds more bytes than expected") }
+            out.push_bytes(data[at..at + n])
+        } else { lz4(data[at..at + n], most - out.len(), mut out)? }
+        at += n + if flags & 16 != 0 { 4 } else { 0 }
+        continue()
+    }
 }
 
 // False if the data is damaged.

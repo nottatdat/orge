@@ -101,19 +101,11 @@ priv fn skip(d: [u8], mut at: u64, kind: u64, depth: u64 = 0) fails { orge.Error
 
 // The file's description.
 
-/// How stored values become numbers.
-@derive(Copy, Eq)
-priv enum Kind { Bool, I32, U32, I64, U64, F16, F32, F64, Int96, Decimal, Text }
-
 priv struct Leaf {
     name: str
     /// The outermost column around it.
     top: str
-    kind: Kind = Kind.Text
-    /// Bytes of a stored value; 0 for texts and other values of any length.
-    width: u64 = 0
-    /// What a number is divided by: units of times, and decimals.
-    unit: f64 = 1.0
+    stored: orge.table.Stored = orge.table.Stored {}
     /// How many of the column and those around it may be null.
     optional: u64 = 0
     /// Why the column cannot be read.
@@ -126,49 +118,29 @@ priv struct Chunk { codec: i64 = 0, values: u64 = 0, at: u64 = 0, len: u64 = 0, 
 priv struct Group { rows: u64, chunks: Vec<Chunk> }
 
 pub struct File {
-    priv path: str
-    // The whole file, if it does not come from a path.
-    priv data: Vec<u8>
-    priv size: u64
+    priv data: orge.table.Bytes
     priv leaves: Vec<Leaf>
     priv groups: Vec<Group>
 }
 
 /// Reads the description at the end of a file.
-pub fn File.open(path: str) -> File needs { std.sys.Fs } fails { orge.Error } {
-    let (_none, size) = orge.io.read_part(path, 0, 1)?
-    let f = File { path: path.clone(), data: [], size, leaves: [], groups: [] }
+pub fn File.open(move data: orge.table.Bytes) -> File needs { std.sys.Fs } fails { orge.Error } {
+    let f = File { data, leaves: [], groups: [] }
     f.start()?
     f
-}
-
-/// The same for a file in memory.
-pub fn File.of(move data: Vec<u8>) -> File needs { std.sys.Fs } fails { orge.Error } {
-    let f = File { path: "", size: data.len(), data, leaves: [], groups: [] }
-    f.start()?
-    f
-}
-
-priv fn File.bytes(f: File, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { orge.Error } {
-    let out = if f.data.len() > 0 { std.slice.to_vec(f.data[at..at + len]) } else {
-        let (part, _size) = orge.io.read_part(f.path, at, len)?
-        part
-    }
-    if out.len() != len { fail orge.error("the file ends too early") }
-    out
 }
 
 priv fn File.start(mut f: File) needs { std.sys.Fs } fails { orge.Error } {
-    if f.size < 12 { fail orge.error("this is not a Parquet file: it is too short") }
-    let near = std.num.min(f.size, 65536)
-    let tail = f.bytes(f.size - near, near)?
+    if f.data.size < 12 { fail orge.error("this is not a Parquet file: it is too short") }
+    let near = std.num.min(f.data.size, 65536)
+    let tail = f.data.read(f.data.size - near, near)?
     let magic = tail[near - 4..near]
     if magic == b"PARE" { fail orge.error("the Parquet file is encrypted, which is not supported") }
     if magic != b"PAR1" { fail orge.error("this is not a Parquet file, or its end is missing") }
     let len = std.bytes.load_u32_le(tail, near - 8).to_u64()
-    if len > f.size - 12 { fail orge.error("the metadata is damaged") }
+    if len > f.data.size - 12 { fail orge.error("the metadata is damaged") }
     if len <= near - 8 { f.describe(tail[near - 8 - len..near - 8])? } else {
-        let all = f.bytes(f.size - 8 - len, len)?
+        let all = f.data.read(f.data.size - 8 - len, len)?
         f.describe(all[..])?
     }
 }
@@ -279,44 +251,44 @@ priv fn leaf(e: Element, move name: str, move top: str) -> Leaf {
     let l = Leaf { name, top }
     let decimal = e.logical == 5 || e.logical < 0 && e.old == 5
     match e.kind {
-        0 => l.kind = .Bool
+        0 => l.stored.kind = .Bool
         1 => {
-            l.kind = if e.logical == 10 && !e.signed || e.logical < 0 && e.old >= 11 && e.old <= 13 { Kind.U32 } else { Kind.I32 }
-            l.width = 4
-            if e.logical == 7 || e.logical < 0 && e.old == 7 { l.unit = 1e3 }
+            l.stored.kind = if e.logical == 10 && !e.signed || e.logical < 0 && e.old >= 11 && e.old <= 13 { orge.table.Kind.U32 } else { orge.table.Kind.I32 }
+            l.stored.width = 4
+            if e.logical == 7 || e.logical < 0 && e.old == 7 { l.stored.unit = 1e3 }
         }
         2 => {
-            l.kind = if e.logical == 10 && !e.signed || e.logical < 0 && e.old == 14 { Kind.U64 } else { Kind.I64 }
-            l.width = 8
-            if e.logical == 7 || e.logical == 8 { l.unit = if e.unit == 1 { 1e3 } else if e.unit == 2 { 1e6 } else { 1e9 } }
-            if e.logical < 0 && e.old == 9 { l.unit = 1e3 }
-            if e.logical < 0 && (e.old == 8 || e.old == 10) { l.unit = 1e6 }
+            l.stored.kind = if e.logical == 10 && !e.signed || e.logical < 0 && e.old == 14 { orge.table.Kind.U64 } else { orge.table.Kind.I64 }
+            l.stored.width = 8
+            if e.logical == 7 || e.logical == 8 { l.stored.unit = if e.unit == 1 { 1e3 } else if e.unit == 2 { 1e6 } else { 1e9 } }
+            if e.logical < 0 && e.old == 9 { l.stored.unit = 1e3 }
+            if e.logical < 0 && (e.old == 8 || e.old == 10) { l.stored.unit = 1e6 }
         }
         3 => {
-            l.kind = .Int96
-            l.width = 12
+            l.stored.kind = .Int96
+            l.stored.width = 12
         }
         4 => {
-            l.kind = .F32
-            l.width = 4
+            l.stored.kind = .F32
+            l.stored.width = 4
         }
         5 => {
-            l.kind = .F64
-            l.width = 8
+            l.stored.kind = .F64
+            l.stored.width = 8
         }
         6 => {
-            l.kind = if decimal { Kind.Decimal } else { Kind.Text }
+            l.stored.kind = if decimal { orge.table.Kind.Decimal } else { orge.table.Kind.Text }
             // Text, enumerations and JSON; without a type it can be anything, so the bytes decide.
             if !decimal && e.logical >= 0 && e.logical != 1 && e.logical != 4 && e.logical != 12 { l.problem = "holds binary data" }
         }
         7 => {
-            l.width = e.width
-            if e.logical == 15 && e.width == 2 { l.kind = .F16 } else if decimal && e.width > 0 { l.kind = .Decimal } else { l.problem = "holds binary data" }
+            l.stored.width = e.width
+            if e.logical == 15 && e.width == 2 { l.stored.kind = .F16 } else if decimal && e.width > 0 { l.stored.kind = .Decimal } else { l.problem = "holds binary data" }
         }
         _ => l.problem = "has an unknown type"
     }
     if decimal {
-        if e.scale < 0 || e.scale > 300 { l.problem = "has a decimal scale of ${e.scale}" } else { for _i in 0..e.scale { l.unit *= 10.0 } }
+        if e.scale < 0 || e.scale > 300 { l.problem = "has a decimal scale of ${e.scale}" } else { for _i in 0..e.scale { l.stored.unit *= 10.0 } }
     }
     l
 }
@@ -407,13 +379,13 @@ priv fn codec(id: i64) -> orge.unpack.Codec fails { orge.Error } {
 
 const PAGE: u64 = 67108864
 
-/// Reads one chunk of a column. `part` 0 gives the values as numbers; 1 to 3 give parts of 22 bits of whole numbers, for exact ids.
+/// Reads one chunk of a column. `part` is that of [[orge.table.numbers]].
 priv fn decode(d: [u8], l: Leaf, c: Chunk, rows: u64, part: u64) -> orge.table.Column fails { orge.Error } {
     let codec = codec(c.codec)?
-    let text = l.kind == .Text
+    let text = l.stored.kind == .Text
     let out = Vec.filled<f32>(rows, std.f32.NAN)
     let row: u64 = 0
-    let names = orge.table.Names.new()
+    let names = orge.table.Names.within(d.len())
     let (at, plain, table, known) = (0u64, (Vec.new<u8>(), Vec.new<u64>()), Vec.new<f32>(), Vec.new<f32>())
     let (dictionary, spent) = (false, 0u64)
     while row < rows {
@@ -426,7 +398,7 @@ priv fn decode(d: [u8], l: Leaf, c: Chunk, rows: u64, part: u64) -> orge.table.C
         if p.kind == 1 || p.kind != 2 && p.values == 0 { continue }
         // Real data shrinks by less than this, and the limit is for all pages together.
         spent += p.size
-        if spent > std.num.max(PAGE, 1024 * d.len()) && p.size > 1024 * p.len { fail orge.error("the pages would need $spent bytes or more, which is too much for their compressed size") }
+        if !orge.unpack.plausible(spent, d.len()) && p.size > 1024 * p.len { fail orge.error("the pages would need $spent bytes or more, which is too much for their compressed size") }
         if p.kind == 2 {
             if dictionary || p.encoding != 0 && p.encoding != 2 { fail orge.error("the dictionary is damaged") }
             dictionary = true
@@ -434,13 +406,13 @@ priv fn decode(d: [u8], l: Leaf, c: Chunk, rows: u64, part: u64) -> orge.table.C
             if p.values > 8 * raw.len() { fail orge.error("the dictionary is damaged") }
             if text {
                 if p.values.to_f32() > orge.bins.MAX_CATEGORY { fail orge.error("there are too many different texts for categories") }
-                plain.1 = offsets(raw[..], p.values)?
+                plain.1 = orge.table.offsets(raw[..], p.values)?
                 table = [i.to_f32() for i in 0..p.values]
                 known = Vec.filled<f32>(p.values, -1.0)
                 plain.0 = move raw
             } else {
                 table = Vec.filled<f32>(p.values, 0.0)
-                numbers(raw[..], l, part, mut table)?
+                orge.table.numbers(raw[..], l.stored, part, mut table)?
             }
             continue
         }
@@ -461,7 +433,7 @@ priv fn decode(d: [u8], l: Leaf, c: Chunk, rows: u64, part: u64) -> orge.table.C
             raw = orge.unpack.unpack(codec, body, p.size)?
             if l.optional > 0 {
                 if p.levels != 3 { fail orge.error("the levels have the encoding ${p.levels}, which is not supported") }
-                let n = sized(raw[..], 0)?
+                let n = orge.table.sized(raw[..], 0)?
                 runs(raw[4..4 + n], bits, first[..], mut mask)?
                 from = 4 + n
             }
@@ -490,23 +462,23 @@ priv fn decode(d: [u8], l: Leaf, c: Chunk, rows: u64, part: u64) -> orge.table.C
                     } }
                 }
                 3 => {
-                    if l.kind != .Bool { fail orge.error("the encoding 3 does not fit the type") }
-                    let n = sized(values, 0)?
+                    if l.stored.kind != .Bool { fail orge.error("the encoding 3 does not fit the type") }
+                    let n = orge.table.sized(values, 0)?
                     runs(values[4..4 + n], 1, [0.0f32, 1.0][..], mut to)?
                 }
                 0 | 5 | 6 | 7 | 9 => {
                     let flat: Vec<u8> = []
                     if p.encoding != 0 {
-                        if p.encoding == 9 { join_streams(values, l.width, present, mut flat)? } else if p.encoding == 5 {
-                            if l.width != 4 && l.width != 8 { fail orge.error("the encoding 5 does not fit the type") }
-                            for x in deltas(values, mut 0u64, present)? { if l.width == 4 { std.Vec.push_u32_le(mut flat, x.to_u32()) } else { std.Vec.push_u64_le(mut flat, x) } }
-                        } else { join_texts(values, p.encoding == 7, l.width, present, mut flat)? }
+                        if p.encoding == 9 { join_streams(values, l.stored.width, present, mut flat)? } else if p.encoding == 5 {
+                            if l.stored.width != 4 && l.stored.width != 8 { fail orge.error("the encoding 5 does not fit the type") }
+                            for x in deltas(values, mut 0u64, present)? { if l.stored.width == 4 { std.Vec.push_u32_le(mut flat, x.to_u32()) } else { std.Vec.push_u64_le(mut flat, x) } }
+                        } else { join_texts(values, p.encoding == 7, l.stored.width, present, mut flat)? }
                     }
                     let v = if p.encoding == 0 { values } else { flat[..] }
                     if text {
-                        let o = offsets(v, present)?
+                        let o = orge.table.offsets(v, present)?
                         for i in 0..present { to[i] = names.code(v[o[2 * i]..o[2 * i + 1]])? }
-                    } else { numbers(v, l, part, mut to)? }
+                    } else { orge.table.numbers(v, l.stored, part, mut to)? }
                 }
                 _ => fail orge.error("the encoding ${p.encoding} is not supported")
             }
@@ -525,12 +497,6 @@ priv fn decode(d: [u8], l: Leaf, c: Chunk, rows: u64, part: u64) -> orge.table.C
         row += p.values
     }
     orge.table.Column { values: out, words: names.words()?, text }
-}
-
-// The length that stands before a part.
-priv fn sized(d: [u8], at: u64) -> u64 fails { orge.Error } {
-    if d.len() < at + 4 || std.bytes.load_u32_le(d, at).to_u64() > d.len() - at - 4 { fail orge.error("a part is longer than its page") }
-    std.bytes.load_u32_le(d, at).to_u64()
 }
 
 /// Fills `to` from small numbers, stored as runs of equal ones and as packed bits, with what `table` has for them.
@@ -647,160 +613,19 @@ priv fn join_streams(d: [u8], width: u64, n: u64, mut out: Vec<u8>) fails { orge
     }
 }
 
-// Where each of `n` texts begins and ends.
-priv fn offsets(d: [u8], n: u64) -> Vec<u64> fails { orge.Error } {
-    if n > d.len() / 4 { fail orge.error("a page has too few values") }
-    let out: Vec<u64> = Vec.with_capacity(2 * n)
-    let at: u64 = 0
-    for _i in 0..n {
-        let len = sized(d, at)?
-        out.push(at + 4)
-        at += 4 + len
-        out.push(at)
-    }
-    out
-}
-
-/// Fills `to` from plain values. Those of 64 bits are rounded once.
-priv fn numbers(d: [u8], l: Leaf, part: u64, mut to: [f32]) fails { orge.Error } {
-    let n = to.len()
-    if l.kind == .Decimal && l.width == 0 {
-        let o = offsets(d, n)?
-        if part > 0 { fail orge.error("a query id must be a whole number or a text") }
-        for i in 0..n { to[i] = (big_endian(d[o[2 * i]..o[2 * i + 1]]) / l.unit).to_f32() }
-        return
-    }
-    let room = if l.kind == .Bool { 8 * d.len() } else { d.len() / l.width }
-    if n > room { fail orge.error("a page has too few values") }
-    if part > 0 {
-        let shift = 22 * (part - 1)
-        for i in 0..n {
-            let x = match l.kind {
-                .Bool => (d[i / 8].to_u64() >> (i % 8)) & 1
-                .I32 | .U32 => std.bytes.load_u32_le(d, 4 * i).to_u64()
-                .I64 | .U64 => std.bytes.load_u64_le(d, 8 * i)
-                _ => fail orge.error("a query id must be a whole number or a text")
-            }
-            to[i] = ((x >> shift) & 0x3f_ffff).to_f32()
-        }
-        return
-    }
-    let whole = l.unit == 1.0
-    match l.kind {
-        .Bool => for i in 0..n { to[i] = ((d[i / 8].to_u64() >> (i % 8)) & 1).to_f32() }
-        .I32 => if whole { for i in 0..n { to[i] = std.bytes.load_i32_le(d, 4 * i).to_f32() } } else { for i in 0..n { to[i] = (std.bytes.load_i32_le(d, 4 * i).to_f64() / l.unit).to_f32() } }
-        .U32 => for i in 0..n { to[i] = std.bytes.load_u32_le(d, 4 * i).to_f32() }
-        .I64 => if whole { for i in 0..n { to[i] = std.bytes.load_i64_le(d, 8 * i).to_f32() } } else { for i in 0..n { to[i] = (std.bytes.load_i64_le(d, 8 * i).to_f64() / l.unit).to_f32() } }
-        .U64 => for i in 0..n { to[i] = std.bytes.load_u64_le(d, 8 * i).to_f32() }
-        .F16 => for i in 0..n { to[i] = f16.from_bits(std.bytes.load_u16_le(d, 2 * i)).to_f32() }
-        .F32 => for i in 0..n { to[i] = f32.from_bits(std.bytes.load_u32_le(d, 4 * i)) }
-        .F64 => for i in 0..n { to[i] = f64.from_bits(std.bytes.load_u64_le(d, 8 * i)).to_f32() }
-        // Nanoseconds of the day, and the day, counted from noon of 4713 BC.
-        .Int96 => for i in 0..n { to[i] = ((std.bytes.load_u32_le(d, 12 * i + 8).to_f64() - 2440588.0) * 86400.0 + std.bytes.load_u64_le(d, 12 * i).to_f64() / 1e9).to_f32() }
-        _ => for i in 0..n { to[i] = (big_endian(d[l.width * i..l.width * (i + 1)]) / l.unit).to_f32() }
-    }
-}
-
-// A signed number of any length, rounded once.
-priv fn big_endian(d: [u8]) -> f64 {
-    if d.len() == 0 { return 0.0 }
-    let negative = d[0] >= 128
-    // The amount is the number, or its complement plus one.
-    let flip: u8 = if negative { 255 } else { 0 }
-    let (x, rest, sticky) = (0u64, 0u64, false)
-    for b in d {
-        if x < 1u64 << 56 { x = (x << 8) | (b ^ flip).to_u64() } else {
-            rest += 1
-            if b ^ flip != 0 { sticky = true }
-        }
-    }
-    if negative && rest == 0 { x += 1 }
-    if sticky || negative && rest > 0 { x = x | 1 }
-    let y = x.to_f64()
-    for _i in 0..rest { y *= 256.0 }
-    if negative { 0.0 - y } else { y }
-}
-
 // Reading.
 
-/// The number of row groups, which can be read apart.
+/// The number of row groups.
 pub fn File.parts(f: File) -> u64 { f.groups.len() }
 
-/// The size of the numbers in the first `cols` columns of a row group.
-pub fn File.bytes_of(f: File, part: u64, cols: u64) -> u64 { 4 * f.groups[part].rows * cols }
+pub fn File.rows(f: File, part: u64) -> u64 { f.groups[part].rows }
 
-pub fn File.is_text(f: File, column: u64) -> bool { f.leaves[column].kind == .Text }
+pub fn File.fields(f: File) -> Vec<orge.table.Field> { [orge.table.Field { name: l.name.clone(), top: l.top.clone(), text: l.stored.kind == .Text, problem: l.problem.clone() } for l in f.leaves] }
 
-pub fn File.rows(f: File) -> u64 {
-    let n: u64 = 0
-    for g in f.groups { n += g.rows }
-    n
-}
-
-pub fn File.fields(f: File) -> Vec<orge.table.Field> { [orge.table.Field { name: l.name.clone(), top: l.top.clone() } for l in f.leaves] }
-
-// A chunk, if its place in the file was checked.
-priv fn File.column(f: File, group: u64, k: u64, part: u64) -> orge.table.Column needs { std.sys.Fs } fails { orge.Error } {
-    let c = f.groups[group].chunks[k]
-    decode(f.bytes(c.at, c.len)?[..], f.leaves[k], c, f.groups[group].rows, part)?
-}
-
-/// How many cells are decoded before they go into the matrix.
-const CELLS: u64 = 33554432
-
-/// Reads the columns of the plan from the row groups `from` to `to`.
-pub fn File.read(f: File, plan: orge.table.Plan, from: u64, to: u64) -> orge.data.Dataset needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
-    let cols = plan.features.len()
-    // What to read of each row group: the column, its place, and the part of its values.
-    let wanted: Vec<(u64, u64, u64)> = [(plan.features[i], i, 0) for i in 0..cols]
-    for s in 0..plan.sides.len() {
-        let .Some(k) = plan.sides[s] else { continue }
-        if s == orge.table.QUERY && f.leaves[k].kind != .Text { for part in 1..4u64 { wanted.push((k, cols + s + part - 1, part)) } } else { wanted.push((k, cols + s, 0)) }
-    }
-    for (k, _slot, _part) in wanted { if f.leaves[k].problem.len() > 0 { fail orge.error("the column `${f.leaves[k].name}` ${f.leaves[k].problem}, which cannot be used; leave it out with ignore=${f.leaves[k].top}") } }
-    let rows: u64 = 0
-    for g in from..to { rows += f.groups[g].rows }
-    // A small file can claim any number of rows.
-    if rows * wanted.len() > std.num.max(134217728, 256 * f.size) { fail orge.error("the file claims $rows rows, too many for its size") }
-    let b = orge.table.Builder.new(rows, plan.clone())
-    let (g, w, row) = (from, 0u64, 0u64)
-    while g < to {
-        let work: Vec<(u64, u64, u64)> = []
-        let cells: u64 = 0
-        while g < to && (cells == 0 || cells + f.groups[g].rows <= CELLS) {
-            let (k, _slot, _part) = wanted[w]
-            let c = f.groups[g].chunks[k]
-            if f.groups[g].rows > 0 {
-                let where = "row group $g, column `${f.leaves[k].name}`"
-                if c.problem { fail orge.error("$where: the values are encrypted or in another file, which is not supported") }
-                if c.values != f.groups[g].rows { fail orge.error("$where: there are ${c.values} values for ${f.groups[g].rows} rows") }
-                if c.at > f.size || c.len > f.size - c.at { fail orge.error("$where: the column is outside of the file") }
-                work.push((g, w, row))
-                cells += f.groups[g].rows
-            }
-            w += 1
-            if w == wanted.len() {
-                row += f.groups[g].rows
-                w = 0
-                g += 1
-            }
-        }
-        let done = std.tasks.par_map_dynamic(work, 1, { job =>
-            let (g, w, _row) = job
-            let c: Result<orge.table.Column, orge.Error> = .Ok(f.column(g, wanted[w].0, wanted[w].2) catch { e => return Result<orge.table.Column, orge.Error>.Err(e) })
-            c
-        })
-        let pieces: Vec<orge.table.Piece> = []
-        let i: u64 = 0
-        for d in move done {
-            let (k, slot, _part) = wanted[work[i].1]
-            match move d {
-                .Ok(column) => pieces.push(orge.table.Piece { slot, row: work[i].2, column })
-                .Err(e) => fail orge.error("row group ${work[i].0}, column `${f.leaves[k].name}`: ${e.message}")
-            }
-            i += 1
-        }
-        b.put(move pieces)?
-    }
-    b.finish()?
+/// Reads column `k` of a row group. `part` is that of [[orge.table.numbers]].
+pub fn File.column(f: File, group: u64, k: u64, part: u64) -> orge.table.Column needs { std.sys.Fs } fails { orge.Error } {
+    let (c, rows) = (f.groups[group].chunks[k], f.groups[group].rows)
+    if c.problem { fail orge.error("the values are encrypted or in another file, which is not supported") }
+    if c.values != rows { fail orge.error("there are ${c.values} values for $rows rows") }
+    decode(f.data.read(c.at, c.len)?[..], f.leaves[k], c, rows, part)?
 }

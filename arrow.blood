@@ -1,0 +1,399 @@
+/// Reading Arrow's IPC format: files (also called Feather, version 2) and streams, written from its description at
+/// https://arrow.apache.org/docs/format/Columnar.html. A file is a stream with a list of its parts at the end.
+///
+/// Lists, maps, unions and run-end encoded columns cannot be used. As with Parquet, every place and length is checked before it is used.
+namespace orge.arrow
+
+// FlatBuffers: a table has a list of the places of its fields.
+
+priv fn get(d: [u8], at: u64, bytes: u64) -> u64 fails { orge.Error } {
+    if at > d.len() || bytes > d.len() - at { fail orge.error("the metadata is damaged") }
+    orge.unpack.little(d, at, bytes)
+}
+
+// Where field `k` of the table at `t` is. None if it has its default value.
+priv fn field(d: [u8], t: u64, k: u64) -> Option<u64> fails { orge.Error } {
+    let back = get(d, t, 4)?.to_u32().to_i32().to_i64()
+    let v = t.to_i64() - back
+    if v < 0 { fail orge.error("the metadata is damaged") }
+    if 4 + 2 * k >= get(d, v.to_u64(), 2)? { return .None }
+    let at = get(d, v.to_u64() + 4 + 2 * k, 2)?
+    if at == 0 { .None } else { .Some(t + at) }
+}
+
+priv fn number(d: [u8], t: u64, k: u64, bytes: u64, missing: u64) -> u64 fails { orge.Error } { if field(d, t, k)? is .Some(at) { get(d, at, bytes)? } else { missing } }
+
+// The table, list or text that field `k` points to.
+priv fn target(d: [u8], t: u64, k: u64) -> Option<u64> fails { orge.Error } { if field(d, t, k)? is .Some(at) { .Some(at + get(d, at, 4)?) } else { .None } }
+
+// The first element of a list, and how many there are.
+priv fn list(d: [u8], t: u64, k: u64, bytes: u64) -> (u64, u64) fails { orge.Error } {
+    let at = target(d, t, k)? ?? return (0, 0)
+    let n = get(d, at, 4)?
+    if n > (d.len() - at - 4) / bytes { fail orge.error("the metadata is damaged") }
+    (at + 4, n)
+}
+
+// The file's description.
+
+@derive(Copy, Eq)
+priv enum Form { Nothing, Numbers, Texts, LongTexts, Views, Codes }
+
+/// A column, and where its parts are among those of a record batch.
+priv struct Leaf {
+    name: str
+    top: str
+    problem: str = ""
+    form: Form = Form.Numbers
+    stored: orge.table.Stored = orge.table.Stored {}
+    node: u64 = 0
+    buffer: u64 = 0
+    /// How many columns of views come before it.
+    views: u64 = 0
+    /// The nulls of the structs around it: their buffers, with the views before them.
+    above: Vec<(u64, u64)> = []
+    /// For a column of codes, whose type is `stored`: the dictionary, and the form and type of its values.
+    id: u64 = 0
+    entries: Form = Form.Nothing
+    entry: orge.table.Stored = orge.table.Stored {}
+}
+
+priv fn Leaf.is_text(l: Leaf) -> bool {
+    let f = if l.form == .Codes { l.entries } else { l.form }
+    f == .Texts || f == .LongTexts || f == .Views
+}
+
+/// Rows or a dictionary: the description and the place of the data.
+priv struct Batch { rows: u64, meta: Vec<u8>, table: u64, at: u64, len: u64, id: u64 = 0, before: u64 = 0 }
+
+pub struct File {
+    pub data: orge.table.Bytes
+    priv leaves: Vec<Leaf> = []
+    priv batches: Vec<Batch> = []
+    priv lookups: Vec<Batch> = []
+    // The size of the descriptions so far.
+    priv described: u64 = 0
+}
+
+/// Reads the descriptions of all parts of a file or stream.
+pub fn File.open(move data: orge.table.Bytes) -> File needs { std.sys.Fs } fails { orge.Error } {
+    let f = File { data }
+    let size = f.data.size
+    let head = f.data.read(0, std.num.min(size, 6))?
+    if head.len() >= 4 && head[0..4] == b"FEA1" { fail orge.error("this is a Feather file of the old version 1; write it again as version 2 or Parquet") }
+    if head[..] != b"ARROW1" {
+        let at: u64 = 0
+        while f.message(mut at)? {}
+        if f.leaves.len() == 0 { fail orge.error("this is not an Arrow file, or it has no columns") }
+        return f
+    }
+    // A file has a list of its parts at the end.
+    let tail = f.data.read(size - std.num.min(size, 10), std.num.min(size, 10))?
+    if size < 20 || tail[4..10] != b"ARROW1" { fail orge.error("the end of the Arrow file is missing") }
+    let len = std.bytes.load_u32_le(tail, 0).to_u64()
+    if len > size - 18 { fail orge.error("the metadata is damaged") }
+    let d = f.data.read(size - 10 - len, len)?
+    let t = get(d[..], 0, 4)?
+    f.describe(d[..], target(d[..], t, 1)? ?? fail orge.error("the metadata is damaged"), number(d[..], t, 0, 2, 0)?)?
+    for k in [2u64, 3] {
+        let (from, n) = list(d[..], t, k, 24)?
+        for i in 0..n {
+            let at = get(d[..], from + 24 * i, 8)?
+            f.message(mut at)?
+        }
+    }
+    f
+}
+
+// Reads the description of the part at `at`, and goes behind that part. False at the end of the stream.
+priv fn File.message(mut f: File, mut at: u64) -> bool needs { std.sys.Fs } fails { orge.Error } {
+    if at > f.data.size || f.data.size - at < 8 { return false }
+    // The size of the description, in newer files after a mark of its own.
+    let start = f.data.read(at, 8)?
+    let marked = std.bytes.load_u32_le(start, 0) == 0xffff_ffff
+    let len = std.bytes.load_u32_le(start, if marked { 4 } else { 0 }).to_u64()
+    at += if marked { 8 } else { 4 }
+    if len == 0 { return false }
+    let known = f.leaves.len() > 0
+    if len > f.data.size - at { fail orge.error(if known { "the file ends too early" } else { "this is not an Arrow file" }) }
+    // Parts that a damaged list names several times.
+    f.described += len
+    if f.described > f.data.size { fail orge.error("the metadata is damaged") }
+    let meta = f.data.read(at, len)?
+    at += len
+    let d = meta[..]
+    let m = get(d, 0, 4)?
+    let (kind, body) = (number(d, m, 1, 1, 0)?, number(d, m, 3, 8, 0)?)
+    if body > f.data.size - at { fail orge.error("the file ends too early") }
+    let table = target(d, m, 2)? ?? fail orge.error("the metadata is damaged")
+    if known == (kind == 1) { fail orge.error(if known { "the file has two descriptions of its columns" } else { "this is not an Arrow file" }) }
+    if kind == 1 { f.describe(d, table, number(d, m, 0, 2, 0)?)? } else if kind == 2 {
+        if number(d, table, 2, 1, 0)? != 0 { fail orge.error("the file adds to its dictionaries (delta dictionaries), which is not supported") }
+        let inner = target(d, table, 1)? ?? fail orge.error("the metadata is damaged")
+        f.lookups.push(Batch { rows: number(d, inner, 0, 8, 0)?, id: number(d, table, 0, 8, 0)?, table: inner, at, len: body, meta: meta.clone() })
+    } else if kind == 3 {
+        let rows = number(d, table, 0, 8, 0)?
+        if rows >= 1u64 << 32 { fail orge.error("record batch ${f.batches.len()} claims $rows rows") }
+        f.batches.push(Batch { rows, table, at, len: body, before: f.lookups.len(), meta: meta.clone() })
+    }
+    at += body
+    true
+}
+
+priv fn File.describe(mut f: File, d: [u8], schema: u64, version: u64) fails { orge.Error } {
+    if number(d, schema, 0, 2, 0)? != 0 { fail orge.error("the file has numbers with the highest byte first, which is not supported") }
+    let w = Walk { version }
+    let (at, n) = list(d, schema, 1, 4)?
+    for i in 0..n { w.add(d, at + 4 * i + get(d, at + 4 * i, 4)?, "", "", "", [], 0)? }
+    f.leaves = std.mem.take(mut w.leaves)
+}
+
+/// Counts the parts of the columns, which come in the order of the tree.
+priv struct Walk { version: u64, node: u64 = 0, buffer: u64 = 0, views: u64 = 0, leaves: Vec<Leaf> = [] }
+
+// Adds the column at `t` and those in it.
+priv fn Walk.add(mut w: Walk, d: [u8], t: u64, prefix: str, outer: str, problem: str, above: Vec<(u64, u64)>, depth: u64) fails { orge.Error } {
+    // Damaged files can use the same table many times.
+    if depth > 32 || w.node > d.len() { fail orge.error("the metadata is damaged") }
+    let name = prefix.clone()
+    if target(d, t, 0)? is .Some(at) {
+        let n = get(d, at, 4)?
+        if n > d.len() - at - 4 { fail orge.error("the metadata is damaged") }
+        name.push(std.slice.to_vec(d[at + 4..at + 4 + n]).to_str() catch { _ => fail orge.error("a column name is not UTF-8") })
+    }
+    let kind = number(d, t, 2, 1, 0)?
+    let l = Leaf { top: if depth == 0 { name.clone() } else { outer.clone() }, name, problem: problem.clone(), node: w.node, buffer: w.buffer, views: w.views, above: above.clone() }
+    w.node += 1
+    let of = target(d, t, 3)? ?? fail orge.error("the metadata is damaged")
+    let nested = kind == 12 || kind == 13 || kind == 14 || kind == 16 || kind == 17 || kind == 21 || kind == 22 || kind == 25 || kind == 26
+    if target(d, t, 4)? is .Some(e) {
+        let (form, stored, bad) = form_of(d, of, kind)?
+        l.id = number(d, e, 0, 8, 0)?
+        l.entries = form
+        l.entry = stored
+        l.form = .Codes
+        l.stored = if target(d, e, 1)? is .Some(i) { whole(number(d, i, 0, 4, 0)?, number(d, i, 1, 1, 0)? != 0)? } else { orge.table.Stored { kind: .I32, width: 4 } }
+        w.buffer += 2
+        if l.problem.len() == 0 { l.problem = if nested { "is a dictionary of lists or structs" } else { bad } }
+    } else if nested {
+        let inside = above.clone()
+        if kind == 13 { inside.push((w.buffer, w.views)) }
+        w.buffer += match kind {
+            12 | 17 | 21 => 2
+            13 | 16 => 1
+            // Unions had their own nulls before version 5.
+            14 => (if number(d, of, 0, 2, 0)? == 0 { 1 } else { 2 }) + if w.version < 4 { 1 } else { 0 }
+            25 | 26 => 3
+            _ => 0
+        }
+        let bad = if problem.len() > 0 { problem.clone() } else { match kind {
+            13 => ""
+            14 => "is a union"
+            22 => "is run-end encoded"
+            _ => "is a list or a map"
+        } }
+        let (at, n) = list(d, t, 5, 4)?
+        for i in 0..n { w.add(d, at + 4 * i + get(d, at + 4 * i, 4)?, "${l.name}.", l.top, bad, inside, depth + 1)? }
+        return
+    } else {
+        let (form, stored, bad) = form_of(d, of, kind)?
+        l.form = form
+        l.stored = stored
+        if l.problem.len() == 0 { l.problem = bad }
+        w.buffer += match form {
+            .Nothing => if kind == 1 { 0 } else { 2 }
+            .Texts | .LongTexts => 3
+            _ => 2
+        }
+        if form == .Views { w.views += 1 }
+    }
+    w.leaves.push(move l)
+}
+
+priv fn whole(bits: u64, signed: bool) -> orge.table.Stored fails { orge.Error } {
+    let kind: orge.table.Kind = match bits {
+        8 => if signed { .I8 } else { .U8 }
+        16 => if signed { .I16 } else { .U16 }
+        32 => if signed { .I32 } else { .U32 }
+        64 => if signed { .I64 } else { .U64 }
+        _ => fail orge.error("the metadata is damaged")
+    }
+    orge.table.Stored { kind, width: bits / 8 }
+}
+
+priv fn time_of(unit: u64, bits: u64) -> orge.table.Stored {
+    orge.table.Stored { kind: if bits == 32 { .I32 } else { .I64 }, width: if bits == 32 { 4 } else { 8 }, unit: match unit { 0 => 1.0, 1 => 1e3, 2 => 1e6, _ => 1e9 } }
+}
+
+// How the values of a type are stored, and why they cannot be used, if so.
+priv fn form_of(d: [u8], of: u64, kind: u64) -> (Form, orge.table.Stored, str) fails { orge.Error } {
+    let s = orge.table.Stored {}
+    match kind {
+        1 => (.Nothing, s, "")
+        2 => (.Numbers, whole(number(d, of, 0, 4, 0)?, number(d, of, 1, 1, 0)? != 0)?, "")
+        3 => (.Numbers, match number(d, of, 0, 2, 0)? {
+            0 => orge.table.Stored { kind: .F16, width: 2 }
+            1 => orge.table.Stored { kind: .F32, width: 4 }
+            _ => orge.table.Stored { kind: .F64, width: 8 }
+        }, "")
+        4 | 5 => (.Texts, s, "")
+        6 => (.Numbers, orge.table.Stored { kind: .Bool }, "")
+        7 => {
+            let (scale, bits) = (number(d, of, 1, 4, 0)?, number(d, of, 2, 4, 128)?)
+            s = orge.table.Stored { kind: .Decimal, width: bits / 8 }
+            if scale > 300 || bits % 8 != 0 || bits == 0 || bits > 256 { return (.Numbers, s, "has a decimal scale that is not supported") }
+            for _i in 0..scale { s.unit *= 10.0 }
+            (.Numbers, s, "")
+        }
+        8 => (.Numbers, if number(d, of, 0, 2, 1)? == 0 { orge.table.Stored { kind: .I32, width: 4 } } else { orge.table.Stored { kind: .I64, width: 8, unit: 86400000.0 } }, "")
+        9 => (.Numbers, time_of(number(d, of, 0, 2, 1)?, number(d, of, 1, 4, 32)?), "")
+        10 => (.Numbers, time_of(number(d, of, 0, 2, 0)?, 64), "")
+        18 => (.Numbers, time_of(number(d, of, 0, 2, 1)?, 64), "")
+        19 | 20 => (.LongTexts, s, "")
+        23 | 24 => (.Views, s, "")
+        _ => (.Nothing, s, "holds binary data")
+    }
+}
+
+// Reading.
+
+pub fn File.parts(f: File) -> u64 { f.batches.len() }
+
+pub fn File.rows(f: File, part: u64) -> u64 { f.batches[part].rows }
+
+pub fn File.fields(f: File) -> Vec<orge.table.Field> {
+    [orge.table.Field { name: l.name.clone(), top: l.top.clone(), text: l.is_text(), problem: l.problem.clone() } for l in f.leaves]
+}
+
+// How many buffers the first `views` columns of views have besides the usual two. The description says it for each.
+priv fn more_buffers(b: Batch, views: u64) -> u64 fails { orge.Error } {
+    if views == 0 { return 0 }
+    let (at, n) = list(b.meta[..], b.table, 4, 8)?
+    if views > n { fail orge.error("a buffer is missing") }
+    let sum: u64 = 0
+    for i in 0..views {
+        sum = sum.wrapping_add(get(b.meta[..], at + 8 * i, 8)?)
+        if sum > b.meta.len() { fail orge.error("a buffer is missing") }
+    }
+    sum
+}
+
+// The content of buffer `k` of a batch.
+priv fn File.buffer(f: File, b: Batch, k: u64) -> Vec<u8> needs { std.sys.Fs } fails { orge.Error } {
+    let d = b.meta[..]
+    let (at, n) = list(d, b.table, 2, 16)?
+    if k >= n { fail orge.error("a buffer is missing") }
+    let (from, len) = (get(d, at + 16 * k, 8)?, get(d, at + 16 * k + 8, 8)?)
+    if from > b.len || len > b.len - from { fail orge.error("a buffer is outside of the file") }
+    let raw = f.data.read(b.at + from, len)?
+    let c = target(d, b.table, 3)? ?? return raw
+    if len == 0 { return raw }
+    if len < 8 { fail orge.error("a buffer is damaged") }
+    let size = std.bytes.load_u64_le(raw, 0)
+    if size == 0xffff_ffff_ffff_ffff { return std.slice.to_vec(raw[8..]) }
+    if !orge.unpack.plausible(size, len) { fail orge.error("a buffer claims $size bytes, too many for its compressed size") }
+    if size == 0 { return [] }
+    orge.unpack.unpack(match number(d, c, 0, 1, 0)? {
+        0 => orge.unpack.Codec.Lz4Frame
+        1 => orge.unpack.Codec.Zstd
+        _ => fail orge.error("the compression is not supported")
+    }, raw[8..], size)?
+}
+
+/// Reads the dictionaries that the columns need, for [[File.column]].
+pub fn File.dictionaries(f: File, columns: Vec<u64>) -> Vec<Option<orge.table.Column>> needs { std.sys.Fs } fails { orge.Error } {
+    let out: Vec<Option<orge.table.Column>> = [.None for _l in f.lookups]
+    let rows: u64 = 0
+    for k in columns {
+        if f.leaves[k].form != .Codes { continue }
+        for i in 0..f.lookups.len() {
+            if f.lookups[i].id != f.leaves[k].id || out[i] is .Some(_) { continue }
+            let l = Leaf { name: "", top: "", form: f.leaves[k].entries, stored: f.leaves[k].entry }
+            // A small file can claim any number of entries.
+            if f.lookups[i].rows > std.num.max(16777216, 256 * f.data.size) - rows { fail orge.error("the dictionary of `${f.leaves[k].name}` is too large") }
+            rows += f.lookups[i].rows
+            out[i] = .Some(f.values(f.lookups[i], l, 0, []) catch { e => fail orge.error("the dictionary of `${f.leaves[k].name}`: ${e.message}") })
+        }
+    }
+    out
+}
+
+/// Reads column `k` of a record batch. `part` is that of [[orge.table.numbers]].
+pub fn File.column(f: File, batch: u64, k: u64, part: u64, dictionaries: Vec<Option<orge.table.Column>>) -> orge.table.Column needs { std.sys.Fs } fails { orge.Error } { f.values(f.batches[batch], f.leaves[k], part, dictionaries)? }
+
+priv fn File.values(f: File, b: Batch, l: Leaf, part: u64, dictionaries: Vec<Option<orge.table.Column>>) -> orge.table.Column needs { std.sys.Fs } fails { orge.Error } {
+    let rows = b.rows
+    let to = Vec.filled<f32>(rows, std.f32.NAN)
+    let names = orge.table.Names.within(if l.form == .Codes { 1u64 << 32 } else { b.len })
+    let (nodes, n) = list(b.meta[..], b.table, 1, 16)?
+    if l.node >= n || get(b.meta[..], nodes + 16 * l.node, 8)? != rows { fail orge.error("the column does not have $rows rows") }
+    if l.form == .Nothing || rows == 0 { return orge.table.Column { values: to, words: [], text: l.is_text() } }
+    let first = l.buffer + more_buffers(b, l.views)?
+    // The nulls, as bits. An empty buffer means that there are none.
+    let valid: Vec<Vec<u8>> = []
+    for (k, views) in l.above { valid.push(f.buffer(b, k + more_buffers(b, views)?)?) }
+    valid.push(f.buffer(b, first)?)
+    valid.retain({ v => v.len() > 0 })
+    for v in valid { if v.len() < (rows + 7) / 8 { fail orge.error("the nulls are damaged") } }
+    let is_null = Vec.filled<bool>(if valid.len() > 0 { rows } else { 0 }, false)
+    for v in valid { for i in 0..rows { if (v[i / 8].to_u64() >> (i % 8)) & 1 == 0 { is_null[i] = true } } }
+    let data = f.buffer(b, first + 1)?
+    match l.form {
+        .Numbers => {
+            // Decimals have their lowest byte first here.
+            if l.stored.kind == .Decimal { for i in 0..data.len() / l.stored.width { for j in 0..l.stored.width / 2 { data.swap(i * l.stored.width + j, (i + 1) * l.stored.width - 1 - j) } } }
+            orge.table.numbers(data[..], l.stored, part, mut to[..])?
+        }
+        .Codes => {
+            let which = b.before
+            while which > 0 && f.lookups[which - 1].id != l.id { which -= 1 }
+            if which == 0 { fail orge.error("the dictionary is missing") }
+            let .Some(entries) = dictionaries[which - 1] else { fail orge.error("the dictionary is missing") }
+            if part > 0 && !entries.text { fail orge.error("a query id must be a whole number or a text, without a dictionary") }
+            if entries.values.len() > 16777216 { fail orge.error("the dictionary is too large") }
+            orge.table.numbers(data[..], orge.table.Stored { kind: l.stored.kind, width: l.stored.width }, 0, mut to[..])?
+            let known = Vec.filled<f32>(entries.words.len(), -1.0)
+            for i in 0..rows {
+                if is_null.len() > 0 && is_null[i] { continue }
+                if !(to[i] >= 0.0 && to[i] < entries.values.len().to_f32()) { fail orge.error("the index ${to[i]} is outside of the dictionary") }
+                let v = entries.values[to[i].to_u64()]
+                if entries.text && !v.is_nan() {
+                    let k = v.to_u64()
+                    if known[k] == -1.0 { known[k] = names.code(std.bytes.of_str(entries.words[k])[..])? }
+                    v = known[k]
+                }
+                to[i] = v
+            }
+        }
+        .Texts | .LongTexts => {
+            let width: u64 = if l.form == .Texts { 4 } else { 8 }
+            let bytes = f.buffer(b, first + 2)?
+            if data.len() / width < rows + 1 { fail orge.error("a buffer is too short") }
+            for i in 0..rows {
+                let (from, end) = (orge.unpack.little(data[..], i * width, width), orge.unpack.little(data[..], (i + 1) * width, width))
+                if from > end || end > bytes.len() { fail orge.error("a text is outside of its buffer") }
+                if is_null.len() == 0 || !is_null[i] { to[i] = names.code(bytes[from..end])? }
+            }
+        }
+        _ => {
+            // Short texts are in the view itself. Longer ones are in further buffers.
+            let end = l.buffer + 2 + more_buffers(b, l.views + 1)?
+            let parts: Vec<Vec<u8>> = []
+            for k in first + 2..end { parts.push(f.buffer(b, k)?) }
+            if data.len() / 16 < rows { fail orge.error("a buffer is too short") }
+            for i in 0..rows {
+                if is_null.len() > 0 && is_null[i] { continue }
+                let len = std.bytes.load_u32_le(data, 16 * i).to_u64()
+                if len <= 12 {
+                    to[i] = names.code(data[16 * i + 4..16 * i + 4 + len])?
+                    continue
+                }
+                let (k, from) = (std.bytes.load_u32_le(data, 16 * i + 8).to_u64(), std.bytes.load_u32_le(data, 16 * i + 12).to_u64())
+                if k >= parts.len() || from + len > parts[k].len() { fail orge.error("a text is outside of its buffer") }
+                to[i] = names.code(parts[k][from..from + len])?
+            }
+        }
+    }
+    for i in 0..is_null.len() { if is_null[i] { to[i] = std.f32.NAN } }
+    orge.table.Column { values: to, words: names.words()?, text: l.is_text() }
+}

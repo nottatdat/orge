@@ -2,7 +2,7 @@
 Needs pyarrow, polars and duckdb, which can be in a folder on PYTHONPATH. `files.py all` tries every combination."""
 import csv, decimal, itertools
 from concurrent.futures import ThreadPoolExecutor
-import pyarrow as pa, pyarrow.parquet as pq, polars as pl, duckdb
+import pyarrow as pa, pyarrow.parquet as pq, pyarrow.feather, polars as pl, duckdb
 import common
 from common import *
 
@@ -73,7 +73,7 @@ def same(name, path, table):
             ref = [f"data={base}.csv", "label_column=none", "text_features=0,1,3,4,5"]
         else:
             np.save(base + ".npy", np.ascontiguousarray(np.stack([floats(table[c]) for c in names], 1))); ref = [f"data={base}.npy"]
-        orge("convert", *ref, "feature_names=" + ",".join(names), f"out={base}.b.orgedata"); orge("convert", f"data={path}", f"out={base}.a.orgedata")
+        orge("convert", *ref, "feature_names=" + ",".join(names), f"out={base}.b.orgedata"); orge("convert", f"data={path}", *(["ignore=l,m,ll"] if "nested" in name else []), f"out={base}.a.orgedata")
         ok = open(base + ".a.orgedata", "rb").read() == open(base + ".b.orgedata", "rb").read()
         return name, ok, "the values differ"
     except RuntimeError as e: return name, False, str(e)
@@ -93,6 +93,20 @@ def some(*lists):
     return [tuple(x[(i + i // len(x) * j) % len(x)] for j, x in enumerate(lists)) for i in range(max(map(len, lists)))]
 
 
+def add_arrow(tag, t):
+    for codec, e in some([None, "lz4", "zstd"], [".arrow", ".arrows"]):
+        def ipc(p):
+            with (pa.ipc.new_file if e == ".arrow" else pa.ipc.new_stream)(p, t.schema, options=pa.ipc.IpcWriteOptions(compression=codec, emit_dictionary_deltas=False)) as w: w.write_table(t, max_chunksize=1700)
+        add(f"pyarrow_{tag}_{e[1:]}_{codec}", t, ipc, e)
+    add(f"pyarrow_{tag}_feather", t, lambda p: pa.feather.write_feather(t, p), ".feather")
+
+
+def polars_arrow(tag, t):
+    f = pl.from_arrow(t)
+    for codec in ("uncompressed", "lz4", "zstd"): add(f"polars_{tag}_ipc_{codec}", t, lambda p: f.write_ipc(p, compression=codec, record_batch_size=1300), ".arrow")
+    add(f"polars_{tag}_stream", t, lambda p: f.write_ipc_stream(p), ".arrows")
+
+
 con = duckdb.connect()
 for n, nulls in ((5000, 0), (5000, 0.2), (1, 0), (0, 0), (300, 1.0)):
     t, tag = numbers(n, nulls), f"{n}_{nulls}"
@@ -106,8 +120,9 @@ for n, nulls in ((5000, 0), (5000, 0.2), (1, 0), (0, 0), (300, 1.0)):
             add(f"pyarrow_{tag}_{name}_{v}", d, write(d, use_dictionary=False, column_encoding={c: e for c in d.column_names}, data_page_version=v))
     d = t.select(["ts_s", "ts_us", "ts_ns"]); add(f"pyarrow_{tag}_int96", d, write(d, use_deprecated_int96_timestamps=True))
     d = t.select(["dec9", "dec18", "dec30"]); add(f"pyarrow_{tag}_decimals", d, write(d, store_decimal_as_integer=True))
+    add_arrow(tag, t)
     # Types that not all of the libraries have.
-    d = t.drop_columns(["ts_s", "f16", "time_ms"]); f = pl.from_arrow(d); con.register(f"d{len(jobs)}", d); view = f"d{len(jobs)}"
+    d = t.drop_columns(["ts_s", "f16", "time_ms"]); polars_arrow(tag, d); f = pl.from_arrow(d); con.register(f"d{len(jobs)}", d); view = f"d{len(jobs)}"
     for codec, v in some(["uncompressed", "snappy", "gzip", "zstd", "lz4"], [1, 2]):
         add(f"polars_{tag}_{codec}_{v}", d, lambda p: f.write_parquet(p, compression=codec, row_group_size=1500, data_page_size=4000))
         add(f"duckdb_{tag}_{codec}_{v}", d, lambda p: con.execute(f"copy {view} to '{p}' (format parquet, codec '{'lz4_raw' if codec == 'lz4' else codec}', parquet_version 'V{v}', row_group_size 2048)"))
@@ -118,9 +133,16 @@ for n, nulls in ((3000, 0), (3000, 0.2), (1, 0), (40, 1.0)):
         add(f"pyarrow_{tag}_{codec}_{v}_{dic}", t, lambda p: pq.write_table(t, p, compression=codec, data_page_version=v, use_dictionary=dic, row_group_size=1100, data_page_size=3000, dictionary_pagesize_limit=20000))
     for e, v in itertools.product(("DELTA_BYTE_ARRAY", "DELTA_LENGTH_BYTE_ARRAY"), ("1.0", "2.0")):
         add(f"pyarrow_{tag}_{e}_{v}", plain, lambda p: pq.write_table(plain, p, use_dictionary=False, column_encoding={c: e for c in plain.column_names if c != "x"}, data_page_version=v, row_group_size=1100, data_page_size=3000))
+    add_arrow(tag, t); polars_arrow(tag, t)
     add(f"polars_{tag}", t, lambda p: pl.from_arrow(t).write_parquet(p, row_group_size=700))
     con.register(f"w{len(jobs)}", t); view = f"w{len(jobs)}"
     for v in ("V1", "V2"): add(f"duckdb_{tag}_{v}", t, lambda p: con.execute(f"copy {view} to '{p}' (format parquet, parquet_version '{v}', row_group_size 2048)"))
+# Members of structs are columns of their own; other nested columns can be left out.
+inner = pa.array([None if i % 7 == 0 else {"u": None if i % 5 == 0 else i, "in": {"v": i / 2}} for i in range(4000)], pa.struct([("u", pa.int32()), ("in", pa.struct([("v", pa.float64())]))]))
+flat = {"x": pa.array(range(4000)), "s.u": pa.array([None if i % 7 == 0 or i % 5 == 0 else i for i in range(4000)]), "s.in.v": pa.array([None if i % 7 == 0 else i / 2 for i in range(4000)]), "z": pa.array(range(4000))}
+deep = pa.table({"x": flat["x"], "l": pa.array([[i, None] if i % 3 else None for i in range(4000)]), "s": inner, "m": pa.array([[("k", i)] for i in range(4000)], pa.map_(pa.string(), pa.int64())), "ll": pa.array([[{"p": "q"}]] * 4000), "z": flat["z"]})
+add("nested", pa.table(flat), lambda p: pq.write_table(deep, p, row_group_size=900)); add("nested_v2", pa.table(flat), lambda p: pq.write_table(deep, p, data_page_version="2.0", data_page_size=500))
+add("nested_arrow", pa.table(flat), lambda p: pa.feather.write_feather(deep, p, chunksize=900), ".arrow")
 with ThreadPoolExecutor(4) as ex:
     for name, ok, note in ex.map(lambda j: same(*j), jobs): report("file " + name, ok, note)
 print(len(jobs), "files")
@@ -138,11 +160,12 @@ def write(name, d):
     with open(f"{T}{name}.csv", "w", newline="") as f:
         w = csv.writer(f); w.writerow(d.column_names)
         w.writerows(zip(*[["" if isinstance(v, float) and v != v else repr(np.float32(v).item()) if isinstance(v, float) else v for v in d[c].to_pylist()] for c in d.column_names]))
-write("train", t.slice(0, cut)); write("test", t.slice(cut)); write("mixed", t.slice(cut).select(["kind", "q", "c", "b", "a"])); write("short", t.slice(cut).select(["kind", "b"]))
+pa.feather.write_feather(t.slice(0, cut), T + "train.arrow", chunksize=1000); write("train", t.slice(0, cut)); write("test", t.slice(cut)); write("mixed", t.slice(cut).select(["kind", "q", "c", "b", "a"])); write("short", t.slice(cut).select(["kind", "b"]))
+for name in ("test", "mixed", "short"): pa.feather.write_feather(pq.read_table(f"{T}{name}.parquet"), f"{T}{name}.arrow")
 np.save(T + "X.npy", X[:cut]); np.save(T + "y.npy", y[:cut]); np.save(T + "w.npy", np.asarray(t["w"])[:cut]); np.save(T + "Xt.npy", X[cut:])
 o = ["objective=binary:logistic", "rounds=5", "max_depth=4", "nthread=4"]
 say = {}
-for e, more in (("parquet", []), ("csv", ["header=1"])):
+for e, more in (("parquet", []), ("arrow", []), ("csv", ["header=1"])):
     roles = ["label_column=price", "weight_column=w", *more]
     text = ["text_features=kind"] if more else []
     say[e] = orge("train", f"data={T}train.{e}", *roles, *text, "ignore=q", f"eval.data={T}test.{e}", *o, f"model_out={T}{e}.json")
@@ -155,9 +178,9 @@ for e, more in (("parquet", []), ("csv", ["header=1"])):
     if e == "csv": write("train", t.slice(0, cut).drop_columns(["kind"]))
     orge("train", f"data={T}train.{e}", *roles, "ignore=q" if more else "ignore=q,kind", "batch_mb=1", *o, f"model_out={T}b.{e}.json")
 load = lambda f: open(T + f, "rb").read()
-report("the same model from Parquet and CSV", load("parquet.json") == load("csv.json") and say["parquet"] == say["csv"], str(say))
-report("the same ranking model", load("q.parquet.json") == load("q.csv.json"))
+report("the same model from Parquet, Arrow and CSV", load("parquet.json") == load("csv.json") == load("arrow.json") and say["parquet"] == say["csv"] == say["arrow"], str(say))
+report("the same ranking model", load("q.parquet.json") == load("q.csv.json") == load("q.arrow.json"))
 orge("train", f"data={T}X.npy", f"label={T}y.npy", f"weight={T}w.npy", "feature_names=a,b,c", *o, f"model_out={T}npy.json")
-for e in ("parquet", "csv"):
+for e in ("parquet", "arrow", "csv"):
     report(f"the same model from .npy and {e}", load("npy.json") == load(f"n.{e}.json")); report(f"the same model from batches of {e}", load("npy.json") == load(f"b.{e}.json"))
 print(counts); sys.exit(counts["bad"] > 0)
