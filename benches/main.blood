@@ -36,6 +36,22 @@ priv fn binning(mut b: std.perf.Bencher) -> u64 needs { std.tasks.Tasks } fails 
     sum
 }
 
+priv fn cuts(mut b: std.perf.Bencher) -> u64 needs { std.tasks.Tasks } fails { orge.Error } {
+    let (m, sum) = (matrix()?, 0u64)
+    while b.step() {
+        let (c, _) = orge.bins.make_cuts(m, orge.data.Meta {}, [], 256)?
+        sum = sum.wrapping_add(c.values.len())
+    }
+    sum
+}
+
+priv fn quantize(mut b: std.perf.Bencher) -> u64 needs { std.tasks.Tasks } fails { orge.Error } {
+    let (m, sum) = (matrix()?, 0u64)
+    let (c, present) = orge.bins.make_cuts(m, orge.data.Meta {}, [], 256)?
+    while b.step() { sum = sum.wrapping_add(orge.bins.quantize(m, orge.data.Meta {}, c.clone(), present, 0.2, 256)?.bytes()) }
+    sum
+}
+
 // Rows of one node: all of them, or every `every`-th.
 priv fn rows(every: u64) -> Vec<orge.grow.Segment> { [orge.grow.Segment { rows: [(i * every).to_u32() for i in 0..ROWS / every], len: ROWS / every }] }
 
@@ -129,13 +145,15 @@ priv fn predict_one_row(mut b: std.perf.Bencher) -> u64 needs { std.tasks.Tasks 
 }
 
 
-const NAMES: [str; 9] = ["binning", "histogram_all_rows", "histogram_one_row_in_32", "histogram_subtraction", "split_search", "partition", "target_statistics", "predict_batch", "predict_one_row"]
+const NAMES: [str; 11] = ["binning", "cuts", "quantize", "histogram_all_rows", "histogram_one_row_in_32", "histogram_subtraction", "split_search", "partition", "target_statistics", "predict_batch", "predict_one_row"]
 
 priv fn measure(name: str) needs { std.tasks.Tasks, std.sys.Stdio } fails { orge.Error } {
     let b = std.perf.Bencher.new(name)
     // Keeps the results, and so the work, alive.
     let sum = match name {
         "binning" => binning(mut b)?
+        "cuts" => cuts(mut b)?
+        "quantize" => quantize(mut b)?
         "histogram_all_rows" => histogram_all_rows(mut b)?
         "histogram_one_row_in_32" => histogram_one_row_in_32(mut b)?
         "histogram_subtraction" => histogram_subtraction(mut b)?
