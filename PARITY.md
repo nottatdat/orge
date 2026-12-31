@@ -4,7 +4,7 @@ References: XGBoost 3.5.0 (CPU, one machine) and CatBoost 1.2.10 (categorical fe
 
 Status: **done** = a test exercises it; **partial** = works, with the stated difference; **not started**; **excluded** = outside the scope: one machine, no GPU.
 
-Tests: `T` tests/compare/training.py, `E` explain.py, `R` running.py, `B` batches.py, `C` capi.py (all compare with XGBoost itself);
+Tests: `T` tests/compare/training.py, `E` explain.py, `R` running.py, `B` batches.py, `C` capi.py (all compare with XGBoost itself); `D` files.py (compares files from pyarrow, polars and DuckDB with the same values from `.npy` and CSV);
 `F` fixtures_tests.blood, `P` property_tests.blood, `Z` fuzz_tests.blood, `U` other `*_tests.blood` (all run by `blood test`); `L` limit.py (compares with orge without the option).
 Unless noted, trees and margins equal XGBoost's exactly or within 1e-5 on the tested data.
 
@@ -22,7 +22,9 @@ Unless noted, trees and margins equal XGBoost's exactly or within 1e-5 on the te
 | feature names, types | done | T E C | |
 | feature weights | done | T | |
 | several label columns | done | T F | |
-| CSV reader | done | B P Z | no header line |
+| CSV reader | done | B P Z D | a header line and quotation marks with `header=1`; XGBoost has neither |
+| Parquet and Arrow files | done | D U Z | from the command line and Blood. XGBoost reads neither; its Python package takes Arrow data in memory. No lists, maps, Brotli, LZO or encryption |
+| columns by name, in any order | done | D | orge only |
 | LibSVM reader (weights, qid) | done | B P Z | |
 | `.npy` reader | done | T Z | orge only |
 | quantized matrix, built from batches | done | B P | |

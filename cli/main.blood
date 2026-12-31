@@ -14,11 +14,15 @@ commands
   importance  print feature importance (output=weight|gain|total_gain|cover|total_cover)
   help        print this text
 
-input: data=FILE (.npy, .csv, .orgedata, what XGBoost's save_binary wrote under any other name, otherwise LibSVM). With .npy or .csv, more arrays can follow as .npy files:
+input: data=FILE (.parquet, .arrow or .feather, .csv, .npy, .orgedata, what XGBoost's save_binary wrote under any other name, otherwise LibSVM). More arrays can follow as .npy files:
   label  weight  base_margin  group (group sizes)  qid  label_lower_bound  label_upper_bound  feature_weights
   feature_types=q,c,int,float,i  feature_names=a,b,c
   for .csv: label_column=N|none (default 0)  weight_column=N  delimiter=CHAR|tab
     text_features=4,7 lists features (counted from 0 without label and weight) that hold categories as text
+  for .parquet, .arrow and, with header=1, .csv: columns by name. Prediction finds the model's features by their names
+    label_column=NAME  weight_column=NAME  qid_column=NAME  ignore=NAME,NAME
+    texts are categories; in .csv, text_features=NAME,NAME lists them
+    dates are days since 1970, timestamps seconds since 1970, times of day seconds since midnight
   for LibSVM: one_based=1
 evaluation data for train: eval.data=FILE and the same keys after `eval.`; for more sets use eval.NAME.data=FILE
 

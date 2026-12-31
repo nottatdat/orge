@@ -11,6 +11,7 @@ One package, `orge`; one namespace per file group.
 |---|---|
 | `num`, `fmt`, `doc`, `io` | numeric helpers and mt19937; number formats; JSON and UBJSON; `.npy`, CSV and LibSVM files |
 | `dmatrix` | XGBoost's binary data files |
+| `table`, `parquet`, `arrow`, `unpack` | columns by name and their roles, stored numbers, texts as categories, reading in parallel; the two formats; Snappy and LZ4 |
 | `limit` | `max_categories`: which categories count, and their attribute in model files |
 | `data`, `codes` | `Matrix` (dense with NaN as missing, or CSR), `Meta` (labels, weights, groups, bounds); labels behind category codes |
 | `sketch`, `bins`, `batches` | weighted quantiles; the quantized matrix; building it from batches, in memory or in a mapped file |
@@ -64,6 +65,18 @@ Decisions:
 - **Loss-guided growth makes the children of up to 16 waiting nodes ahead** when it has several threads. They are entered into the tree in the usual
   order, so the tree is the same. Not with `colsample_bylevel` or `colsample_bynode`, whose random numbers follow the order in which nodes are made.
 - **Only columns that the tree uses get histograms** when fewer than three quarters of a block's columns are in use.
+
+## Data files with named columns
+Written from the formats' own descriptions, not from other readers.
+- **A file is read by columns.** Every column of a row group or record batch is one task, which reads its bytes, unpacks and decodes them to `f32`. After about 32 million
+  values the columns go into the row-major matrix in blocks, also in parallel. Columns that nobody asked for are not read.
+- **Texts get codes in the order of their first use, as in CSV files**, so the same table gives the same model from any format. With a dictionary, each entry is looked up once.
+- **Every encoding ends in one place.** Differences, split bytes and shared beginnings are turned into plain values first, so `table.numbers` is the only conversion, and Arrow uses it too.
+- **A query id is read as three parts of 22 bits**, because an `f32` cannot hold 64 bits.
+- **Quotation marks in CSV** are looked for only where a part of the text could start: a fast search finds the next mark, and most files have none.
+- **Files are not trusted.** Counts are checked against the bytes that are there. Three limits stop small files that claim to be huge: 256 cells per byte of the file, 1024 bytes per
+  compressed byte, and 256 bytes of different texts per byte, each with some room for small files.
+  A hostile file can thus still use some hundred times its size, which real files with long runs may need.
 
 ## Prediction
 One forest layout serves a single row and large batches. A node's likelier child follows it in memory, missing values are looked up as an infinity

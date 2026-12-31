@@ -72,10 +72,56 @@ blood build orge_cli.main --release -o orge
 ./orge predict model=model.ubj data=test.csv label_column=none out=predictions.npy
 ```
 
-Files that XGBoost's `DMatrix.save_binary` wrote are recognized under any name but `.npy`, `.csv` and `.orgedata`, and `./orge convert data=train.csv out=train.buffer`
+### Data files
+
+| File | Read as |
+|---|---|
+| `.parquet`, `.pq` | Parquet, with every encoding and Snappy, GZIP, ZSTD, LZ4_RAW or no compression |
+| `.arrow`, `.arrows`, `.feather`, `.ipc` | Arrow files (Feather version 2) and streams, with LZ4, ZSTD or no compression |
+| `.csv` | CSV without a header line; with `header=1` the first line names the columns, and cells may stand in quotation marks |
+| `.npy`, `.orgedata` | a NumPy array; orge's own format |
+| any other name | XGBoost's binary format, otherwise LibSVM text |
+
+In Parquet and Arrow files, and in CSV files with a header line, columns go by name:
+
+```sh
+./orge train data=train.parquet label_column=price weight_column=w ignore=id,comment eval.data=valid.parquet model_out=model.ubj
+./orge predict model=model.ubj data=new.parquet out=predictions.npy
+./orge train data=train.csv header=1 label_column=price text_features=city,kind model_out=model.ubj
+```
+
+The model keeps the names. Prediction and evaluation data can have the columns in any order and further ones besides; if one is missing, the error names it.
+`qid_column` names the query id for ranking; rows with the same id must follow each other.
+Values become numbers of 32 bits like all data in orge:
+
+- texts and dictionaries of texts are categories; an empty text is missing, like a null
+- booleans are 0 and 1, decimals their value
+- dates are days since 1970-01-01, times of day seconds since midnight, timestamps seconds since 1970-01-01. A number of 32 bits holds today's timestamps
+  only to about two minutes, so make features such as the hour or the age beforehand if they matter
+- a member of a struct is a column of its own, such as `address.city`
+- lists, maps, unions and binary data cannot be used; the error names the column, and `ignore` leaves it out
+
+Not supported: Brotli, LZO and the LZ4 of old Parquet files, encryption, Feather version 1.
+Parquet, Arrow and CSV files also work in batches (`batch_mb`, `cache`) if all features are numbers; Parquet and Arrow files then come in whole row groups.
+
+400,000 and 3,000,000 rows with 20 features and a label, on 4 cores of a computer that was also doing other work; milliseconds for the first read into one matrix of
+32-bit floats, and the highest memory use of the process in MB:
+
+| File | orge | | polars 2.2.0 | | pyarrow 27.0.0 | |
+|---|---|---|---|---|---|---|
+| Parquet from pyarrow, 400,000 rows | 26 | 88 | 25 | 226 | 211 | 248 |
+| Parquet from polars | 28 | 72 | 27 | 203 | 206 | 225 |
+| Parquet from DuckDB | 19 | 70 | 23 | 195 | 201 | 246 |
+| Arrow / `.npy` / CSV | 20 / 17 / 105 | 67 / 65 / 143 | | | | |
+| Parquet from pyarrow, 3,000,000 rows | 140 | 430 | 111 | 764 | 718 | 763 |
+| Parquet from polars | 150 | 368 | 126 | 627 | 754 | 792 |
+| Parquet from DuckDB | 116 | 387 | 97 | 632 | 736 | 868 |
+| Arrow / `.npy` / CSV | 112 / 150 / 675 | 364 / 461 / 1041 | | | | |
+
+Files that XGBoost's `DMatrix.save_binary` wrote are recognized under any name but those in the table, and `./orge convert data=train.csv out=train.buffer`
 writes one for XGBoost 3.1 or newer. `out=train.orgedata` writes orge's own format, which is half as large for dense data.
 
-The first CSV column is the label unless `label_column` says otherwise. `./orge help` lists all commands and options; every training
+Without `header=1`, the first CSV column is the label unless `label_column` says otherwise. `./orge help` lists all commands and options; every training
 parameter of XGBoost is accepted under its own name.
 
 Categorical data, with text in the columns 0 and 3:
@@ -126,7 +172,7 @@ let predictions = orge.predict.predict(model, test)?
 
 | | |
 |---|---|
-| `orge.data.Dataset`, `orge.data.Matrix`, `orge.io`, `orge.dmatrix` | data from arrays, NumPy, CSV and LibSVM files, and XGBoost's binary files; `set_strings` for text categories |
+| `orge.data.Dataset`, `orge.data.Matrix`, `orge.io`, `orge.dmatrix` | data from arrays, NumPy, CSV and LibSVM files, and XGBoost's binary files; `orge.table.File` for Parquet and Arrow, `orge.io.Header` for CSV with names; `set_strings` for text categories |
 | `orge.param.Params` | parameters by name |
 | `orge.fit.Run`, `orge.fit.cross_validate` | training round by round with evaluation and early stopping; cross-validation |
 | `orge.predict.predict`, `margins`, `Predictor` | batches; `Predictor` keeps the packed trees, for single rows with low latency and for repeated small batches |
@@ -210,7 +256,7 @@ The comparisons with the installed XGBoost and CatBoost need Python with `xgboos
 `scikit-learn` and `pandas` in `.venv-ref`, and some of them need datasets that `bench/fetch.py` downloads:
 
 ```sh
-python -m venv .venv-ref && .venv-ref/bin/pip install xgboost-cpu==3.5.0 catboost==1.2.10 lightgbm==4.7.0 scikit-learn pandas
+python -m venv .venv-ref && .venv-ref/bin/pip install xgboost-cpu==3.5.0 catboost==1.2.10 lightgbm==4.7.0 scikit-learn pandas pyarrow polars duckdb
 .venv-ref/bin/python bench/fetch.py NAME...
 .venv-ref/bin/python tests/check.py         # tests, comparisons, and checksums of models that must not change
 .venv-ref/bin/python bench/speed.py OLD NEW # two builds in turns, on an idle machine

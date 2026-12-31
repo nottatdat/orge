@@ -29,7 +29,7 @@ def main():
         if bad: return 1
     if not (o.fast or o.binary):
         r = run("blood", "test"); say("blood test", r.returncode == 0, r.stdout.strip().splitlines()[-1])
-        for f in ("training", "batches", "running", "explain", "catboost_exact", "capi", "limit"):
+        for f in ("training", "batches", "running", "explain", "catboost_exact", "capi", "limit", "files"):
             r = run(PY, f"tests/compare/{f}.py"); last = (r.stdout.strip().splitlines() or [""])[-1]; n = re.search(r"(?:bad|failed)\W+(\d+)", last)
             say(f"tests/compare/{f}.py", r.returncode == 0 and n is not None and n[1] == "0", last + (r.stderr[-300:] if r.returncode else ""))
     S = R + "/tests/sums.json"; old = json.load(open(S)) if os.path.exists(S) else {}; new = {}

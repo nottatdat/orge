@@ -2,9 +2,10 @@
 Needs pyarrow, polars and duckdb, which can be in a folder on PYTHONPATH. `files.py all` tries every combination."""
 import csv, decimal, itertools
 from concurrent.futures import ThreadPoolExecutor
-import pyarrow as pa, pyarrow.parquet as pq, pyarrow.feather, polars as pl, duckdb
 import common
 from common import *
+try: import pyarrow as pa, pyarrow.parquet as pq, pyarrow.feather, polars as pl, duckdb
+except ImportError as e: print(f"skipped, {e}: bad 0"); sys.exit()
 
 full = common.only == "all"
 r = np.random.default_rng(5)
