@@ -92,6 +92,8 @@ rare or unseen codes other predictions, because it does not take them for missin
 
 XGBoost's formats cannot hold target statistics, so such models are saved as `.orge` files.
 
+[TUNING.md](TUNING.md) says which parameters to change for faster training or better accuracy, with measurements.
+
 ### Scikit-learn's methods
 
 ```sh

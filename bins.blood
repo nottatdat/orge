@@ -676,6 +676,8 @@ pub fn quantize_part(m: orge.data.Matrix, meta: orge.data.Meta, move cuts: Cuts,
             if slots[f] > stride { stride = slots[f] }
             bins.places[f] = Place { block: bins.blocks.len().to_u32(), column: k.to_u32() }
         }
+        // 256 bins for every byte: histograms are then added up without a check per bin.
+        if stride > 128 && stride < 256 { stride = 256 }
         let store = if stride <= 256 {
             let (a, b) = fill<u8>(m, bins.cuts, cat, features)
             Store.Narrow(a, b)

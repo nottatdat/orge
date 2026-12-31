@@ -209,6 +209,61 @@ priv fn add_rows<T: orge.bins.Slot>(by_row: [T], width: u64, stride: u64, rows: 
     touched
 }
 
+// Adds a pair to one bin of a feature. `part` has 256 bins, so a byte is always one of them and needs no check.
+@inline(always)
+@overflow(wrap)
+priv fn add_pair(mut part: [f64], bin: u8, gh: simd<f64, 2>) {
+    let at = 2 * bin.to_u64()
+    std.simd.f64x2.store_slice(std.simd.f64x2.add(std.simd.f64x2.load_slice(part, at), gh), mut part, at)
+}
+
+// The same for eight neighbouring features with 256 bins each.
+@inline(always)
+priv fn add_eight(mut part: [f64], bins: [u8], gh: simd<f64, 2>) {
+    if part.len() != 4096 || bins.len() != 8 { return }
+    add_pair(mut part[0..512], bins[0], gh)
+    add_pair(mut part[512..1024], bins[1], gh)
+    add_pair(mut part[1024..1536], bins[2], gh)
+    add_pair(mut part[1536..2048], bins[3], gh)
+    add_pair(mut part[2048..2560], bins[4], gh)
+    add_pair(mut part[2560..3072], bins[5], gh)
+    add_pair(mut part[3072..3584], bins[6], gh)
+    add_pair(mut part[3584..4096], bins[7], gh)
+}
+
+// [[add_rows]] for bins of one byte and 256 bins per feature. Checking every bin against the end of the histogram would take most of the time.
+@overflow(wrap)
+priv fn add_bytes(by_row: [u8], width: u64, rows: [u32], gpair: [f32], mut out: [f64]) -> u64 {
+    let eights = width / 8 * 8
+    let touched: u64 = 0
+    let batch: [simd<f64, 2>; 32] = [std.simd.f64x2.splat(0.0); 32]
+    let i: u64 = 0
+    while i < rows.len() {
+        let n = if rows.len() - i < AHEAD { rows.len() - i } else { AHEAD }
+        for j in 0..n {
+            let r = rows[i + j].to_u64()
+            touched ^= by_row[r * width].to_u64() ^ by_row[r * width + width - 1].to_u64()
+            batch[j] = std.simd.f64x2.from_array([gpair[2 * r].to_f64(), gpair[2 * r + 1].to_f64()])
+        }
+        for j in 0..n {
+            let r = rows[i + j].to_u64()
+            let gh = batch[j]
+            let row = by_row[r * width..r * width + width]
+            let f: u64 = 0
+            while f < eights {
+                add_eight(mut out[512 * f..512 * f + 4096], row[f..f + 8], gh)
+                f += 8
+            }
+            while f < width {
+                add_pair(mut out[512 * f..512 * f + 512], row[f], gh)
+                f += 1
+            }
+        }
+        i += n
+    }
+    touched
+}
+
 // The same for some of the columns, or for bins in a file.
 @overflow(wrap)
 priv fn add_some<R: orge.bins.Reader>(by_row: R, width: u64, stride: u64, columns: [u32], rows: [u32], gpair: [f32], mut out: [f64]) -> u64 {
@@ -348,6 +403,7 @@ priv fn Build.add(mut t: Build, b: orge.bins.Bins, file: [u8], used: Used, rows:
     let x = b.blocks[t.block]
     let w = x.features.len()
     t.touched ^= match x.store {
+        .Narrow(bins, _) if used.all && x.stride == 256 => add_bytes(bins, w, rows, gpair, mut t.out)
         .Narrow(bins, _) => add_held<u8>(bins, w, x.stride, used, rows, gpair, mut t.out)
         .Medium(bins, _) => add_held<u16>(bins, w, x.stride, used, rows, gpair, mut t.out)
         .Wide(bins, _) => add_held<u32>(bins, w, x.stride, used, rows, gpair, mut t.out)
