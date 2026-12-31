@@ -1,0 +1,92 @@
+/// Exponentials and the logistic function of four numbers at once, for the losses that every row needs.
+namespace learn.exp
+
+const LN2_HIGH: f64 = 0.6931471803691238
+const LN2_LOW: f64 = 1.9082149292705877e-10
+// Adding this rounds to a whole number, which then stands in the low bits.
+const ROUND: f64 = 6755399441055744.0
+
+/// Up to this size the numbers of a block may go to [[exp4]] and [[logistic4]].
+pub const WIDEST: f64 = 700.0
+
+/// Whether four numbers are small enough. NaN is not.
+@inline
+pub fn fits(x: simd<f64, 4>) -> bool { std.simd.boolx4.all(std.simd.f64x4.abs(x) <= std.simd.f64x4.splat(WIDEST)) }
+
+/// `exp(x)` for numbers that [[fits]] accepts, with an error of about one unit in the last place.
+@inline
+pub fn exp4(x: simd<f64, 4>) -> simd<f64, 4> {
+    let t = std.simd.f64x4.fma(x, std.simd.f64x4.splat(1.4426950408889634), std.simd.f64x4.splat(ROUND))
+    let k = std.simd.f64x4.sub(t, std.simd.f64x4.splat(ROUND))
+    let r = std.simd.f64x4.fma(k, std.simd.f64x4.splat(-LN2_LOW), std.simd.f64x4.fma(k, std.simd.f64x4.splat(-LN2_HIGH), x))
+    // Taylor's series: |r| < 0.35, so the first term left out is below 1e-17.
+    let s = std.simd.f64x4.splat(1.0 / 6227020800.0)
+    for c in [1.0f64 / 479001600.0, 1.0 / 39916800.0, 1.0 / 3628800.0, 1.0 / 362880.0, 1.0 / 40320.0, 1.0 / 5040.0, 1.0 / 720.0, 1.0 / 120.0, 1.0 / 24.0, 1.0 / 6.0, 0.5, 1.0, 1.0] {
+        s = std.simd.f64x4.fma(s, r, std.simd.f64x4.splat(c))
+    }
+    // 2^k from its exponent bits.
+    let b = std.simd.f64x4.to_array(t)
+    let two = std.simd.f64x4.from_array([power(b[0]), power(b[1]), power(b[2]), power(b[3])])
+    std.simd.f64x4.mul(s, two)
+}
+
+@inline
+priv fn power(t: f64) -> f64 { std.f64.from_bits(std.u64.wrapping_add(std.f64.to_bits(t), 1023) << 52) }
+
+/// `log(1 + exp(x))`, `1 / (1 + exp(-x))` and `1 / (1 + exp(x))`, for numbers that [[fits]] accepts.
+@inline
+pub fn logistic4(x: simd<f64, 4>) -> (simd<f64, 4>, simd<f64, 4>, simd<f64, 4>) {
+    let (zero, one, half) = (std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(1.0), std.simd.f64x4.splat(0.5))
+    let e = exp4(std.simd.f64x4.neg(std.simd.f64x4.abs(x)))
+    let near = std.simd.f64x4.div(one, std.simd.f64x4.add(one, e))
+    let far = std.simd.f64x4.mul(e, near)
+    // log(1 + e) = log(1 + f) + (log 2 if halved) with f from -0.3 to 0.42, by the series of the inverse hyperbolic tangent.
+    let big = e > std.simd.f64x4.splat(0.41421356237309503)
+    let f = std.simd.f64x4.select(big, std.simd.f64x4.mul(half, std.simd.f64x4.sub(e, one)), e)
+    let s = std.simd.f64x4.div(f, std.simd.f64x4.add(std.simd.f64x4.splat(2.0), f))
+    let z = std.simd.f64x4.mul(s, s)
+    let a = std.simd.f64x4.splat(1.0 / 23.0)
+    for c in [1.0f64 / 21.0, 1.0 / 19.0, 1.0 / 17.0, 1.0 / 15.0, 1.0 / 13.0, 1.0 / 11.0, 1.0 / 9.0, 1.0 / 7.0, 0.2, 1.0 / 3.0] { a = std.simd.f64x4.fma(a, z, std.simd.f64x4.splat(c)) }
+    let twice = std.simd.f64x4.add(s, s)
+    let log = std.simd.f64x4.fma(std.simd.f64x4.mul(twice, z), a, twice)
+    let rest = std.simd.f64x4.select(big, std.simd.f64x4.splat(0.6931471805599453), zero)
+    let up = x > zero
+    (std.simd.f64x4.add(std.simd.f64x4.max(x, zero), std.simd.f64x4.add(rest, log)), std.simd.f64x4.select(up, near, far), std.simd.f64x4.select(up, far, near))
+}
+
+/// A loss that [[point4]] knows: log loss of two classes (`y` is 0 or 1), Poisson and gamma deviance with a logarithm as link.
+@derive(Copy, Eq)
+pub enum Loss { Logistic, Poisson, Gamma }
+
+/// The loss of four rows with the scores `v`, and its first and second derivative, for scores that [[fits]] accepts.
+@inline(always)
+pub fn point4(l: Loss, y: simd<f64, 4>, v: simd<f64, 4>) -> (simd<f64, 4>, simd<f64, 4>, simd<f64, 4>) {
+    if l == .Logistic {
+        let (log, p, rest) = logistic4(v)
+        return (std.simd.f64x4.sub(log, std.simd.f64x4.mul(y, v)), std.simd.f64x4.sub(p, y), std.simd.f64x4.mul(p, rest))
+    }
+    if l == .Poisson {
+        let m = exp4(v)
+        return (std.simd.f64x4.sub(m, std.simd.f64x4.mul(y, v)), std.simd.f64x4.sub(m, y), m)
+    }
+    let r = std.simd.f64x4.mul(y, exp4(std.simd.f64x4.neg(v)))
+    (std.simd.f64x4.add(v, r), std.simd.f64x4.sub(std.simd.f64x4.splat(1.0), r), r)
+}
+
+/// `exp(s - top)` for every element, where no element is above `top`. Returns the sum.
+pub fn below(s: [f64], top: f64, mut out: [f64]) -> f64 {
+    let (n, sum, i) = (s.len(), 0.0f64, 0u64)
+    while i < n {
+        let four: [f64; 4] = [0.0; 4]
+        let m = std.num.min(4, n - i)
+        for k in 0..m { four[k] = s[i + k] - top }
+        let v = std.simd.f64x4.from_array(four)
+        if fits(v) { four = std.simd.f64x4.to_array(exp4(v)) } else { for k in 0..m { four[k] = std.f64.exp(four[k]) } }
+        for k in 0..m {
+            out[i + k] = four[k]
+            sum += four[k]
+        }
+        i += 4
+    }
+    sum
+}

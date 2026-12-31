@@ -1,0 +1,237 @@
+/// Scores of predictions, under scikit-learn's scorer names. Higher is always better.
+namespace learn.metrics
+
+/// What a scorer needs to see.
+@derive(Copy, Eq)
+pub enum Need { Prediction, Probability, Decision }
+
+pub fn need(name: str) -> Need fails { orge.Error } {
+    match name {
+        "neg_log_loss" | "neg_brier_score" => .Probability
+        "roc_auc" | "average_precision" => .Decision
+        "r2" | "explained_variance" | "neg_mean_squared_error" | "neg_root_mean_squared_error" | "neg_mean_absolute_error" | "neg_median_absolute_error" | "neg_max_error"
+            | "neg_mean_squared_log_error" | "neg_mean_poisson_deviance" | "neg_mean_gamma_deviance" | "neg_mean_absolute_percentage_error" | "accuracy" | "balanced_accuracy" | "f1" | "f1_macro" | "f1_micro" | "f1_weighted"
+            | "precision" | "precision_macro" | "precision_micro" | "precision_weighted" | "recall" | "recall_macro" | "recall_micro" | "recall_weighted" => .Prediction
+        _ => fail orge.error("unknown scorer `$name`")
+    }
+}
+
+priv fn weight(w: [f64], i: u64) -> f64 { if w.len() == 0 { 1.0 } else { w[i] } }
+
+/// The Tweedie deviance of the prediction `f` for `y`; the power 0 is the squared error, 1 Poisson, 2 gamma.
+pub fn deviance(power: f64, y: f64, f: f64) -> f64 {
+    if power == 0.0 { return (y - f) * (y - f) }
+    if power == 1.0 { return 2.0 * ((if y > 0.0 { y * std.f64.ln(y / f) } else { 0.0 }) - y + f) }
+    if power == 2.0 { return 2.0 * (std.f64.ln(f / y) + y / f - 1.0) }
+    let own = if y > 0.0 || power < 2.0 { std.f64.pow(std.num.max(y, 0.0), 2.0 - power) } else { 0.0 }
+    2.0 * (own / ((1.0 - power) * (2.0 - power)) - y * std.f64.pow(f, 1.0 - power) / (1.0 - power) + std.f64.pow(f, 2.0 - power) / (2.0 - power))
+}
+
+/// Scores regression predictions; several targets count equally.
+pub fn regression(name: str, y: [f64], f: [f64], targets: u64, w: [f64]) -> f64 fails { orge.Error } {
+    let n = y.len() / targets
+    let sum: f64 = 0.0
+    for t in 0..targets {
+        let a: Vec<f64> = [y[i * targets + t] for i in 0..n]
+        let b: Vec<f64> = [f[i * targets + t] for i in 0..n]
+        sum += one(name, a, b, w)?
+    }
+    sum / targets.to_f64()
+}
+
+priv fn mean(n: u64, w: [f64], f: u64 -> f64) -> f64 {
+    let (sum, total) = (0.0f64, 0.0f64)
+    for i in 0..n {
+        sum += weight(w, i) * f(i)
+        total += weight(w, i)
+    }
+    sum / total
+}
+
+priv fn one(name: str, y: [f64], f: [f64], w: [f64]) -> f64 fails { orge.Error } {
+    let n = y.len()
+    match name {
+        "r2" | "explained_variance" => {
+            let centre = mean(n, w, { i => y[i] })
+            let shift = if name == "r2" { 0.0 } else { mean(n, w, { i => y[i] - f[i] }) }
+            let left = mean(n, w, { i => (y[i] - f[i] - shift) * (y[i] - f[i] - shift) })
+            let all = mean(n, w, { i => (y[i] - centre) * (y[i] - centre) })
+            if all == 0.0 { if left == 0.0 { 1.0 } else { 0.0 } } else { 1.0 - left / all }
+        }
+        "neg_mean_squared_error" => -mean(n, w, { i => (y[i] - f[i]) * (y[i] - f[i]) })
+        "neg_root_mean_squared_error" => -std.f64.sqrt(mean(n, w, { i => (y[i] - f[i]) * (y[i] - f[i]) }))
+        "neg_mean_absolute_error" => -mean(n, w, { i => (y[i] - f[i]).abs() })
+        "neg_mean_absolute_percentage_error" => -mean(n, w, { i => (y[i] - f[i]).abs() / std.num.max(y[i].abs(), std.f64.EPSILON) })
+        "neg_median_absolute_error" => {
+            let e: Vec<f64> = [(y[i] - f[i]).abs() for i in 0..n]
+            -learn.stats.quantile(e, w, 0.5)
+        }
+        "neg_max_error" => {
+            let top: f64 = 0.0
+            for i in 0..n { top = std.num.max(top, (y[i] - f[i]).abs()) }
+            -top
+        }
+        "neg_mean_squared_log_error" => -mean(n, w, { i =>
+            let e = std.f64.log1p(y[i]) - std.f64.log1p(f[i])
+            e * e
+        })
+        "neg_mean_poisson_deviance" | "neg_mean_gamma_deviance" => {
+            for v in f { if !(v > 0.0) { fail orge.error("the deviance needs positive predictions") } }
+            let power = if name == "neg_mean_poisson_deviance" { 1.0 } else { 2.0 }
+            -mean(n, w, { i => deviance(power, y[i], f[i]) })
+        }
+        _ => fail orge.error("`$name` is not a score for regression")
+    }
+}
+
+/// Scores class predictions. `y` and `f` hold class numbers out of `k`.
+pub fn classification(name: str, y: [u32], f: [u32], k: u64, w: [f64]) -> f64 fails { orge.Error } {
+    let n = y.len()
+    if name == "accuracy" { return mean(n, w, { i => if y[i] == f[i] { 1.0 } else { 0.0 } }) }
+    let (hit, real, said) = (Vec.filled<f64>(k, 0.0), Vec.filled<f64>(k, 0.0), Vec.filled<f64>(k, 0.0))
+    for i in 0..n {
+        real[y[i].to_u64()] += weight(w, i)
+        said[f[i].to_u64()] += weight(w, i)
+        if y[i] == f[i] { hit[y[i].to_u64()] += weight(w, i) }
+    }
+    if name == "balanced_accuracy" {
+        let (sum, count) = (0.0f64, 0.0f64)
+        for c in 0..k { if real[c] > 0.0 {
+            sum += hit[c] / real[c]
+            count += 1.0
+        } }
+        return sum / count
+    }
+    let at = name.find("_") ?? name.len()
+    let (kind, average) = (name[0..at].clone(), if at < name.len() { name[at + 1..].clone() } else { "binary" })
+    score_average(average, hit, real, said, kind)?
+}
+
+priv fn rate(kind: str, h: f64, r: f64, s: f64) -> f64 {
+    let below = if kind == "recall" { r } else if kind == "precision" { s } else { (r + s) / 2.0 }
+    if below > 0.0 { h / below } else { 0.0 }
+}
+
+priv fn score_average(average: str, hit: [f64], real: [f64], said: [f64], kind: str) -> f64 fails { orge.Error } {
+    let k = hit.len()
+    match average {
+        "binary" => {
+            if k != 2 { fail orge.error("`$kind` needs two classes; use ${kind}_macro, _micro or _weighted") }
+            rate(kind, hit[1], real[1], said[1])
+        }
+        "micro" => rate(kind, learn.la.sum(hit), learn.la.sum(real), learn.la.sum(said))
+        "macro" => {
+            let (sum, count) = (0.0f64, 0.0f64)
+            for c in 0..k { if real[c] + said[c] > 0.0 {
+                sum += rate(kind, hit[c], real[c], said[c])
+                count += 1.0
+            } }
+            sum / count
+        }
+        _ => {
+            let sum: f64 = 0.0
+            for c in 0..k { sum += real[c] * rate(kind, hit[c], real[c], said[c]) }
+            sum / learn.la.sum(real)
+        }
+    }
+}
+
+/// Scores class probabilities, `k` per row.
+pub fn probability(name: str, y: [u32], prob: [f64], k: u64, w: [f64]) -> f64 fails { orge.Error } {
+    let n = y.len()
+    match name {
+        "neg_log_loss" => {
+            let floor = std.f64.EPSILON
+            mean(n, w, { i =>
+                let p = std.num.clamp(prob[i * k + y[i].to_u64()], floor, 1.0 - floor)
+                std.f64.ln(p)
+            })
+        }
+        "neg_brier_score" => -mean(n, w, { i =>
+            let s: f64 = 0.0
+            for c in 0..k {
+                let e = prob[i * k + c] - if y[i] == c { 1.0 } else { 0.0 }
+                s += e * e
+            }
+            if k == 2 { s / 2.0 } else { s }
+        })
+        _ => fail orge.error("`$name` is not a score for probabilities")
+    }
+}
+
+/// The area under the ROC curve, or the average precision, of scores for the second of two classes.
+pub fn ranking(name: str, y: [u32], s: [f64], w: [f64]) -> f64 fails { orge.Error } {
+    let n = y.len()
+    if s.len() != n { fail orge.error("`$name` needs two classes") }
+    let order: Vec<u64> = [i for i in 0..n]
+    order.sort_by { a, b => if s[a] > s[b] { .Less } else if s[a] < s[b] { .Greater } else { .Equal } }
+    let (good, bad, area, precision) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    let i: u64 = 0
+    while i < n {
+        let (g, b) = (0.0f64, 0.0f64)
+        let v = s[order[i]]
+        while i < n && s[order[i]] == v {
+            if y[order[i]] == 1 { g += weight(w, order[i]) } else { b += weight(w, order[i]) }
+            i += 1
+        }
+        area += b * (good + g / 2.0)
+        good += g
+        bad += b
+        if good + bad > 0.0 { precision += g * good / (good + bad) }
+    }
+    if good == 0.0 || (bad == 0.0 && name == "roc_auc") { fail orge.error("`$name` needs rows of both classes") }
+    if name == "roc_auc" { area / (good * bad) } else { precision / good }
+}
+
+/// Scores a model on data by a scorer's name.
+pub fn score(m: learn.model.Model, d: learn.data.Data, name: str) -> f64 needs { learn.Work } fails { orge.Error } {
+    let values = match need(name)? {
+        .Prediction => m.predict(d.x)?.values
+        .Probability => m.predict(d.x, "proba")?.values
+        .Decision => {
+            let f = m.predict(d.x, "decision") catch { _ => m.predict(d.x, "proba")? }
+            f.values
+        }
+    }
+    judge(name, m.classes, d.y, d.targets, d.weights, values)?
+}
+
+/// Scores the predictions, probabilities or decision values that [[need]] says for every row.
+pub fn judge(name: str, all: Vec<Vec<f64>>, labels: [f64], targets: u64, w: [f64], f: [f64]) -> f64 fails { orge.Error } {
+    let what = need(name)?
+    if all.len() == 0 {
+        if what != .Prediction { fail orge.error("`$name` needs a classifier") }
+        return regression(name, labels, f, targets, w)?
+    }
+    if all.len() != 1 {
+        if name != "accuracy" { fail orge.error("`$name` takes one target only") }
+        return mean(labels.len() / targets, w, { i =>
+            let same = true
+            for t in 0..targets { if f[i * targets + t] != labels[i * targets + t] { same = false } }
+            if same { 1.0 } else { 0.0 }
+        })
+    }
+    let classes = all[0]
+    let k = classes.len()
+    let y: Vec<u32> = []
+    for v in labels { y.push(code(classes, v)?) }
+    match what {
+        .Prediction => {
+            let own: Vec<u32> = []
+            for v in f { own.push(code(classes, v)?) }
+            classification(name, y, own, k, w)?
+        }
+        .Probability => probability(name, y, f, k, w)?
+        .Decision => {
+            if k != 2 { fail orge.error("`$name` needs two classes") }
+            let step = f.len() / y.len()
+            ranking(name, y, [f[i * step + step - 1] for i in 0..y.len()], w)?
+        }
+    }
+}
+
+priv fn code(classes: Vec<f64>, v: f64) -> u32 fails { orge.Error } {
+    let k = std.slice.partition_point(classes, { c => c < v })
+    if k == classes.len() || classes[k] != v { fail orge.error("the label $v did not occur in training") }
+    k.to_u32()
+}

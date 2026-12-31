@@ -1,0 +1,1013 @@
+/// Dense linear algebra on `f64`: the kernels under all linear models.
+/// Square matrices are stored row by row. Work is cut into pieces that never depend on the number of threads, so results do not either.
+namespace learn.la
+
+/// The operations on whole matrices. The models call them through this service, so that a program can put another library in place of our own kernels ([[Math.Own]]).
+/// Call them from one thread only, never from a piece of parallel work.
+pub service Math {
+    /// `X'X` for a matrix with `n` rows, after subtracting `offset` from every row and multiplying row `i` by `scale[i]`. Either may be empty.
+    fn gram(x: [f64], n: u64, p: u64, offset: [f64], scale: [f64]) -> Vec<f64>
+    /// `X X'` for a matrix with `n` rows.
+    fn outer_gram(x: [f64], n: u64, p: u64) -> Vec<f64>
+    /// `A B'` for `ra` rows of `a` and `rb` rows of `b`, all of `n` values.
+    fn row_products(a: [f64], ra: u64, b: [f64], rb: u64, n: u64) -> Vec<f64>
+    /// `X w + b` for `k` rows of `w`: `k` numbers per row of `x`.
+    fn times(x: [f64], n: u64, p: u64, w: [f64], b: [f64], k: u64) -> Vec<f64>
+    /// `X' r` for `k` numbers of `r` per row of `x`: `k` rows of one number per column.
+    fn times_transposed(x: [f64], n: u64, p: u64, r: [f64], k: u64) -> Vec<f64>
+    /// See [[cholesky]].
+    fn cholesky(mut a: [f64], n: u64) -> bool
+    /// See [[eigen]].
+    fn eigen(move a: Vec<f64>, n: u64, vectors: bool) -> Eigen
+    /// See [[svd]].
+    fn svd(move columns: Vec<f64>, n: u64, p: u64) -> Svd
+}
+
+/// Our own kernels: nothing else needed, and results that do not depend on the number of threads.
+pub layer Math.Own: Math needs { std.tasks.Tasks } {
+    fn gram(x: [f64], n: u64, p: u64, offset: [f64], scale: [f64]) -> Vec<f64> { learn.la.gram(x, n, p, offset, scale) }
+    fn outer_gram(x: [f64], n: u64, p: u64) -> Vec<f64> { learn.la.outer_gram(x, n, p) }
+    fn row_products(a: [f64], ra: u64, b: [f64], rb: u64, n: u64) -> Vec<f64> { learn.la.row_products(a, ra, b, rb, n) }
+    fn times(x: [f64], n: u64, p: u64, w: [f64], b: [f64], k: u64) -> Vec<f64> { learn.la.times(x, n, p, w, b, k) }
+    fn times_transposed(x: [f64], n: u64, p: u64, r: [f64], k: u64) -> Vec<f64> { learn.la.times_transposed(x, n, p, r, k) }
+    fn cholesky(mut a: [f64], n: u64) -> bool { learn.la.cholesky(mut a, n) }
+    fn eigen(move a: Vec<f64>, n: u64, vectors: bool) -> Eigen { learn.la.eigen(a, n, vectors) }
+    fn svd(move columns: Vec<f64>, n: u64, p: u64) -> Svd { learn.la.svd(columns, n, p) }
+}
+
+/// The sum of `a[i] * b[i]`.
+pub fn dot(a: [f64], b: [f64]) -> f64 {
+    let n = a.len()
+    let b = b[0..n]
+    let z = std.simd.f64x4.splat(0.0)
+    let (s0, s1, s2, s3) = (z, z, z, z)
+    let i: u64 = 0
+    while i + 16 <= n {
+        s0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i), std.simd.f64x4.load_slice(b, i), s0)
+        s1 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i + 4), std.simd.f64x4.load_slice(b, i + 4), s1)
+        s2 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i + 8), std.simd.f64x4.load_slice(b, i + 8), s2)
+        s3 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i + 12), std.simd.f64x4.load_slice(b, i + 12), s3)
+        i += 16
+    }
+    while i + 4 <= n {
+        s0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i), std.simd.f64x4.load_slice(b, i), s0)
+        i += 4
+    }
+    let s = std.simd.f64x4.reduce_add(std.simd.f64x4.add(std.simd.f64x4.add(s0, s1), std.simd.f64x4.add(s2, s3)))
+    while i < n {
+        s += a[i] * b[i]
+        i += 1
+    }
+    s
+}
+
+/// `y += a * x`.
+pub fn axpy(mut y: [f64], a: f64, x: [f64]) {
+    let n = y.len()
+    let x = x[0..n]
+    let v = std.simd.f64x4.splat(a)
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(v, std.simd.f64x4.load_slice(x, i), std.simd.f64x4.load_slice(y, i)), mut y, i)
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(v, std.simd.f64x4.load_slice(x, i + 4), std.simd.f64x4.load_slice(y, i + 4)), mut y, i + 4)
+        i += 8
+    }
+    while i < n {
+        y[i] = std.f64.fma(a, x[i], y[i])
+        i += 1
+    }
+}
+
+// `y += a * x + b * z`.
+priv fn axpy2(mut y: [f64], a: f64, x: [f64], b: f64, z: [f64]) {
+    let n = y.len()
+    let (x, z, av, bv) = (x[0..n], z[0..n], std.simd.f64x4.splat(a), std.simd.f64x4.splat(b))
+    let i: u64 = 0
+    while i + 4 <= n {
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(bv, std.simd.f64x4.load_slice(z, i), std.simd.f64x4.fma(av, std.simd.f64x4.load_slice(x, i), std.simd.f64x4.load_slice(y, i))), mut y, i)
+        i += 4
+    }
+    while i < n {
+        y[i] = std.f64.fma(b, z[i], std.f64.fma(a, x[i], y[i]))
+        i += 1
+    }
+}
+
+/// Whether there is no NaN and no infinite value.
+pub fn finite(x: [f64]) -> bool {
+    // v * 0 is 0 for finite values and NaN for the others, and a sum with a NaN stays NaN.
+    let z = std.simd.f64x4.splat(0.0)
+    let (s0, s1, s2, s3) = (z, z, z, z)
+    let i: u64 = 0
+    while i + 16 <= x.len() {
+        s0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x, i), z, s0)
+        s1 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x, i + 4), z, s1)
+        s2 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x, i + 8), z, s2)
+        s3 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x, i + 12), z, s3)
+        i += 16
+    }
+    let s = std.simd.f64x4.reduce_add(std.simd.f64x4.add(std.simd.f64x4.add(s0, s1), std.simd.f64x4.add(s2, s3)))
+    for v in x[i..] { s += v * 0.0 }
+    s == 0.0
+}
+
+pub fn scale(mut x: [f64], a: f64) { for i in 0..x.len() { x[i] = x[i] * a } }
+
+pub fn sum(x: [f64]) -> f64 {
+    let s: f64 = 0.0
+    for v in x { s += v }
+    s
+}
+
+pub fn norm2(x: [f64]) -> f64 { std.f64.sqrt(dot(x, x)) }
+
+pub fn norm1(x: [f64]) -> f64 {
+    let s: f64 = 0.0
+    for v in x { s += v.abs() }
+    s
+}
+
+pub fn norm_inf(x: [f64]) -> f64 {
+    let s: f64 = 0.0
+    for v in x { if v.abs() > s || v.is_nan() { s = v.abs() } }
+    s
+}
+
+/// Adds copies of `xs` to the end of `v`.
+pub fn append(mut v: Vec<f64>, xs: [f64]) { v.append_copy(std.slice.to_vec(xs)) }
+
+/// Runs `f` for `0..n`, in parallel if `big`, and gives the results in order.
+pub fn tasks<U: std.Portable>(n: u64, big: bool, f: u64 -> U from {}) -> Vec<U> needs { std.tasks.Tasks } {
+    if big && n > 1 && std.tasks.Tasks.width() > 1 {
+        let ids: Vec<u64> = [i for i in 0..n]
+        return std.tasks.par_map_dynamic(ids, 1, f)
+    }
+    let out: Vec<U> = Vec.with_capacity(n)
+    for i in 0..n { out.push(f(i)) }
+    out
+}
+
+/// The largest absolute value, not looking at NaN.
+pub fn largest(x: [f64]) -> f64 {
+    let (n, i) = (x.len(), 0u64)
+    let (a, b) = (std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(0.0))
+    while i + 8 <= n {
+        let (u, v) = (std.simd.f64x4.abs(std.simd.f64x4.load_slice(x, i)), std.simd.f64x4.abs(std.simd.f64x4.load_slice(x, i + 4)))
+        a = std.simd.f64x4.select(u > a, u, a)
+        b = std.simd.f64x4.select(v > b, v, b)
+        i += 8
+    }
+    let top = std.num.max(std.simd.f64x4.reduce_max(a), std.simd.f64x4.reduce_max(b))
+    for v in x[i..n] { if v.abs() > top { top = v.abs() } }
+    top
+}
+
+/// Runs `f` on pieces of `len` elements of `items`, in parallel if `big`.
+pub fn pieces(mut items: [f64], len: u64, big: bool, f: (u64, mut [f64]) -> () from {}) needs { std.tasks.Tasks } {
+    if big && items.len() > len && std.tasks.Tasks.width() > 1 {
+        std.tasks.par_for_chunks_mut(mut items, len, f)
+        return
+    }
+    let (i, n) = (0u64, items.len())
+    while i * len < n {
+        f(i, mut items[i * len..std.num.min(n, (i + 1) * len)])
+        i += 1
+    }
+}
+
+// ---- Many rows with one vector ----
+
+/// Rows of a piece of work.
+pub const PART: u64 = 2048
+
+// The sum of `x[i] * w[i]`, added up in the same order as in [[dots4]].
+@inline
+priv fn dot_like(x: [f64], w: [f64]) -> f64 {
+    let n = x.len()
+    let w = w[0..n]
+    let (s, t) = (std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(0.0))
+    let i: u64 = 0
+    while i + 8 <= n {
+        s = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x, i), std.simd.f64x4.load_slice(w, i), s)
+        t = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x, i + 4), std.simd.f64x4.load_slice(w, i + 4), t)
+        i += 8
+    }
+    if i + 4 <= n {
+        s = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x, i), std.simd.f64x4.load_slice(w, i), s)
+        i += 4
+    }
+    let sum = std.simd.f64x4.reduce_add(std.simd.f64x4.add(s, t))
+    while i < n {
+        sum += x[i] * w[i]
+        i += 1
+    }
+    sum
+}
+
+// The products of four rows, stored one after another, with `w`.
+@inline
+priv fn dots4(x: [f64], stride: u64, w: [f64]) -> [f64; 4] {
+    let n = w.len()
+    let (x0, x1, x2, x3) = (x[0..n], x[stride..stride + n], x[2 * stride..2 * stride + n], x[3 * stride..3 * stride + n])
+    let z = std.simd.f64x4.splat(0.0)
+    let (s0, s1, s2, s3) = (z, z, z, z)
+    let (t0, t1, t2, t3) = (z, z, z, z)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let (v, u) = (std.simd.f64x4.load_slice(w, i), std.simd.f64x4.load_slice(w, i + 4))
+        s0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x0, i), v, s0)
+        t0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x0, i + 4), u, t0)
+        s1 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x1, i), v, s1)
+        t1 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x1, i + 4), u, t1)
+        s2 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x2, i), v, s2)
+        t2 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x2, i + 4), u, t2)
+        s3 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x3, i), v, s3)
+        t3 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x3, i + 4), u, t3)
+        i += 8
+    }
+    if i + 4 <= n {
+        let v = std.simd.f64x4.load_slice(w, i)
+        s0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x0, i), v, s0)
+        s1 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x1, i), v, s1)
+        s2 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x2, i), v, s2)
+        s3 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x3, i), v, s3)
+        i += 4
+    }
+    let out = [
+        std.simd.f64x4.reduce_add(std.simd.f64x4.add(s0, t0)), std.simd.f64x4.reduce_add(std.simd.f64x4.add(s1, t1)),
+        std.simd.f64x4.reduce_add(std.simd.f64x4.add(s2, t2)), std.simd.f64x4.reduce_add(std.simd.f64x4.add(s3, t3)),
+    ]
+    while i < n {
+        out[0] += x0[i] * w[i]
+        out[1] += x1[i] * w[i]
+        out[2] += x2[i] * w[i]
+        out[3] += x3[i] * w[i]
+        i += 1
+    }
+    out
+}
+
+/// `X w + b` for `k` rows of `w`: `k` numbers per row of `x`. The result of a row does not depend on the rows around it.
+pub fn times(x: [f64], n: u64, p: u64, w: [f64], b: [f64], k: u64) -> Vec<f64> needs { std.tasks.Tasks } {
+    let out = Vec.filled<f64>(n * k, 0.0)
+    if n * k == 0 { return out }
+    pieces(mut out, PART * k, n * p * k > 200_000) { t, mut part =>
+        let (own, m) = (x[t * PART * p..], part.len() / k)
+        let i: u64 = 0
+        while i + 4 <= m {
+            for j in 0..k {
+                let s = dots4(own[i * p..(i + 4) * p], p, w[j * p..(j + 1) * p])
+                for r in 0..4 { part[(i + r) * k + j] = s[r] + b[j] }
+            }
+            i += 4
+        }
+        while i < m {
+            for j in 0..k { part[i * k + j] = dot_like(own[i * p..(i + 1) * p], w[j * p..(j + 1) * p]) + b[j] }
+            i += 1
+        }
+    }
+    out
+}
+
+/// `X' r` for `k` numbers of `r` per row of `x`: `k` rows of one number per column.
+pub fn times_transposed(x: [f64], n: u64, p: u64, r: [f64], k: u64) -> Vec<f64> needs { std.tasks.Tasks } {
+    // At most 16 parts, by the number of rows alone.
+    let size = std.num.max(PART, (n + 15) / 16)
+    let parts = tasks((n + size - 1) / size, n * p * k > 200_000, { t =>
+        let sums = Vec.filled<f64>(k * p, 0.0)
+        let (from, to) = (t * size, std.num.min(n, (t + 1) * size))
+        for j in 0..k { add_rows(x[from * p..to * p], r[from * k..to * k], k, j, mut sums[j * p..(j + 1) * p]) }
+        sums
+    })
+    let out = Vec.filled<f64>(k * p, 0.0)
+    for part in parts { axpy(mut out, 1.0, part) }
+    out
+}
+
+// `sums += a[i * k + j] * (row i of x)` over all rows.
+priv fn add_rows(x: [f64], a: [f64], k: u64, j: u64, mut sums: [f64]) {
+    let (n, p) = (a.len() / k, sums.len())
+    let i: u64 = 0
+    while i + 4 <= n {
+        let (x0, x1, x2, x3) = (x[i * p..(i + 1) * p], x[(i + 1) * p..(i + 2) * p], x[(i + 2) * p..(i + 3) * p], x[(i + 3) * p..(i + 4) * p])
+        let (a0, a1, a2, a3) = (a[i * k + j], a[(i + 1) * k + j], a[(i + 2) * k + j], a[(i + 3) * k + j])
+        let (v0, v1, v2, v3) = (std.simd.f64x4.splat(a0), std.simd.f64x4.splat(a1), std.simd.f64x4.splat(a2), std.simd.f64x4.splat(a3))
+        let c: u64 = 0
+        while c + 4 <= p {
+            let s = std.simd.f64x4.fma(v3, std.simd.f64x4.load_slice(x3, c), std.simd.f64x4.fma(v2, std.simd.f64x4.load_slice(x2, c), std.simd.f64x4.fma(v1, std.simd.f64x4.load_slice(x1, c), std.simd.f64x4.fma(v0, std.simd.f64x4.load_slice(x0, c), std.simd.f64x4.load_slice(sums, c)))))
+            std.simd.f64x4.store_slice(s, mut sums, c)
+            c += 4
+        }
+        while c < p {
+            sums[c] = std.f64.fma(a3, x3[c], std.f64.fma(a2, x2[c], std.f64.fma(a1, x1[c], std.f64.fma(a0, x0[c], sums[c]))))
+            c += 1
+        }
+        i += 4
+    }
+    while i < n {
+        axpy(mut sums, a[i * k + j], x[i * p..(i + 1) * p])
+        i += 1
+    }
+}
+
+// ---- Products of many vectors with many vectors ----
+
+/// `out[4 * r + c]` becomes the dot product of vector `r` of `a` with vector `c` of `b`. Vectors have `n` values and start `la`, `lb` apart.
+@inline
+priv fn dots34(a: [f64], la: u64, b: [f64], lb: u64, n: u64, mut out: [f64; 12]) {
+    let (a0, a1, a2) = (a[0..n], a[la..la + n], a[2 * la..2 * la + n])
+    let (b0, b1, b2, b3) = (b[0..n], b[lb..lb + n], b[2 * lb..2 * lb + n], b[3 * lb..3 * lb + n])
+    let z = std.simd.f64x4.splat(0.0)
+    let (s00, s01, s02, s03) = (z, z, z, z)
+    let (s10, s11, s12, s13) = (z, z, z, z)
+    let (s20, s21, s22, s23) = (z, z, z, z)
+    let k: u64 = 0
+    while k + 4 <= n {
+        let (x0, x1, x2) = (std.simd.f64x4.load_slice(a0, k), std.simd.f64x4.load_slice(a1, k), std.simd.f64x4.load_slice(a2, k))
+        let y0 = std.simd.f64x4.load_slice(b0, k)
+        s00 = std.simd.f64x4.fma(x0, y0, s00)
+        s10 = std.simd.f64x4.fma(x1, y0, s10)
+        s20 = std.simd.f64x4.fma(x2, y0, s20)
+        let y1 = std.simd.f64x4.load_slice(b1, k)
+        s01 = std.simd.f64x4.fma(x0, y1, s01)
+        s11 = std.simd.f64x4.fma(x1, y1, s11)
+        s21 = std.simd.f64x4.fma(x2, y1, s21)
+        let y2 = std.simd.f64x4.load_slice(b2, k)
+        s02 = std.simd.f64x4.fma(x0, y2, s02)
+        s12 = std.simd.f64x4.fma(x1, y2, s12)
+        s22 = std.simd.f64x4.fma(x2, y2, s22)
+        let y3 = std.simd.f64x4.load_slice(b3, k)
+        s03 = std.simd.f64x4.fma(x0, y3, s03)
+        s13 = std.simd.f64x4.fma(x1, y3, s13)
+        s23 = std.simd.f64x4.fma(x2, y3, s23)
+        k += 4
+    }
+    let i: u64 = 0
+    for v in [s00, s01, s02, s03, s10, s11, s12, s13, s20, s21, s22, s23] {
+        out[i] = std.simd.f64x4.reduce_add(v)
+        i += 1
+    }
+    while k < n {
+        for r in 0..3 { for c in 0..4 { out[4 * r + c] += a[r * la + k] * b[c * lb + k] } }
+        k += 1
+    }
+}
+
+/// `out[r * lo + c] += s * (vector r of a) . (vector c of b)` for `ra` by `rb` vectors of `n` values.
+priv fn add_dots(a: [f64], la: u64, ra: u64, b: [f64], lb: u64, rb: u64, n: u64, s: f64, mut out: [f64], lo: u64) {
+    if n == 0 { return }
+    let block: [f64; 12] = [0.0; 12]
+    let c0: u64 = 0
+    // The vectors of `b` in work fill about half of the L2 cache.
+    let wide = std.num.max(4u64, 32768 / n / 4 * 4)
+    while c0 < rb {
+        let c1 = std.num.min(rb, c0 + wide)
+        let r: u64 = 0
+        while r + 3 <= ra {
+            let c = c0
+            while c + 4 <= c1 {
+                dots34(a[r * la..], la, b[c * lb..], lb, n, mut block)
+                for i in 0..3 { for j in 0..4 { out[(r + i) * lo + c + j] += s * block[4 * i + j] } }
+                c += 4
+            }
+            while c < c1 {
+                for i in 0..3 { out[(r + i) * lo + c] += s * dot(a[(r + i) * la..(r + i) * la + n], b[c * lb..c * lb + n]) }
+                c += 1
+            }
+            r += 3
+        }
+        while r < ra {
+            for c in c0..c1 { out[r * lo + c] += s * dot(a[r * la..r * la + n], b[c * lb..c * lb + n]) }
+            r += 1
+        }
+        c0 = c1
+    }
+}
+
+// Rows per tile: a block of rows, stored column by column, the form in which products of columns are fast.
+const TILE: u64 = 256
+const STRIP: u64 = 24
+
+/// `X'X` for a matrix with `n` rows, after subtracting `offset` from every row and multiplying row `i` by `scale[i]`. Either may be empty.
+pub fn gram(x: [f64], n: u64, p: u64, offset: [f64], scale: [f64]) -> Vec<f64> needs { std.tasks.Tasks } {
+    let g = Vec.filled<f64>(p * p, 0.0)
+    if n * p == 0 { return g }
+    let big = n * p * p > 500_000
+    if p <= 256 {
+        // Narrow: at most 16 parts of the rows, by the shape alone, each with its own sums. A tile stays in the cache until it is used up.
+        let size = std.num.max(4 * TILE, (n + 15) / 16 + TILE - 1) / TILE * TILE
+        let parts = tasks((n + size - 1) / size, big, { t =>
+            let sums = Vec.filled<f64>(p * p, 0.0)
+            let tile = Vec.filled<f64>(TILE * p, 0.0)
+            let (r, end) = (t * size, std.num.min(n, (t + 1) * size))
+            while r < end {
+                let m = std.num.min(TILE, end - r)
+                turn(x[r * p..(r + m) * p], m, p, offset, if scale.len() == 0 { scale } else { scale[r..r + m] }, mut tile)
+                for s in 0..(p + STRIP - 1) / STRIP { strip(tile, m, p, s, mut sums[s * STRIP * p..std.num.min(p, (s + 1) * STRIP) * p]) }
+                r += TILE
+            }
+            sums
+        })
+        for part in parts { axpy(mut g, 1.0, part) }
+    } else {
+        // Wide: all tiles first, then parts of the result.
+        let tiles = Vec.filled<f64>(n * p, 0.0)
+        pieces(mut tiles, TILE * p, n * p > 100_000) { t, mut out =>
+            let (r, m) = (t * TILE, out.len() / p)
+            turn(x[r * p..(r + m) * p], m, p, offset, if scale.len() == 0 { scale } else { scale[r..r + m] }, mut out)
+        }
+        pieces(mut g, STRIP * p, big) { s, mut out =>
+            let r: u64 = 0
+            while r < n {
+                let m = std.num.min(TILE, n - r)
+                strip(tiles[r * p..(r + m) * p], m, p, s, mut out)
+                r += TILE
+            }
+        }
+    }
+    mirror(mut g, p)
+    g
+}
+
+// Adds the products of the columns of strip `s` with all columns from there on.
+priv fn strip(tile: [f64], n: u64, p: u64, s: u64, mut out: [f64]) {
+    let first = s * STRIP
+    let x = tile[first * n..]
+    add_dots(x, n, out.len() / p, x, n, p - first, n, 1.0, mut out[first..], p)
+}
+
+/// Writes rows of `p` values to `out`, with `offset` subtracted from every row and row `i` multiplied by `scale[i]`. Either may be empty.
+pub fn moved(x: [f64], p: u64, offset: [f64], scale: [f64], mut out: [f64]) needs { std.tasks.Tasks } {
+    pieces(mut out, TILE * p, x.len() > 100_000) { t, mut part =>
+        for i in 0..part.len() / p {
+            let r = t * TILE + i
+            let row = x[r * p..(r + 1) * p]
+            let s = if scale.len() == 0 { 1.0 } else { scale[r] }
+            if offset.len() == 0 { for j in 0..p { part[i * p + j] = s * row[j] } } else { for j in 0..p { part[i * p + j] = s * (row[j] - offset[j]) } }
+        }
+    }
+}
+
+/// Copies the values above the diagonal of a square matrix to the places below it.
+pub fn mirror(mut g: [f64], p: u64) { for i in 0..p { for j in 0..i { g[i * p + j] = g[j * p + i] } } }
+
+/// The products of all pairs of rows of a matrix with `n` rows, stored row by row: `X X'`.
+pub fn outer_gram(x: [f64], n: u64, p: u64) -> Vec<f64> needs { std.tasks.Tasks } {
+    let g = Vec.filled<f64>(n * n, 0.0)
+    if n == 0 { return g }
+    pieces(mut g, STRIP * n, n * n * p > 500_000) { s, mut out =>
+        let first = s * STRIP
+        let at: u64 = 0
+        while at < p {
+            let len = std.num.min(TILE, p - at)
+            add_dots(x[first * p + at..], p, out.len() / n, x[first * p + at..], p, n - first, len, 1.0, mut out[first..], n)
+            at += len
+        }
+    }
+    mirror(mut g, n)
+    g
+}
+
+/// The scalar products of `ra` rows of `a` with `rb` rows of `b`, all of `n` values: `A B'`.
+pub fn row_products(a: [f64], ra: u64, b: [f64], rb: u64, n: u64) -> Vec<f64> needs { std.tasks.Tasks } {
+    let g = Vec.filled<f64>(ra * rb, 0.0)
+    if ra * rb == 0 { return g }
+    pieces(mut g, STRIP * rb, ra * rb * n > 500_000) { s, mut out =>
+        let at: u64 = 0
+        while at < n {
+            let len = std.num.min(TILE, n - at)
+            add_dots(a[s * STRIP * n + at..], n, out.len() / rb, b[at..], n, rb, len, 1.0, mut out, rb)
+            at += len
+        }
+    }
+    g
+}
+
+// ---- Cholesky ----
+
+const PANEL: u64 = 48
+
+/// Replaces the lower triangle of a symmetric matrix by its Cholesky factor. False if the matrix is not positive definite.
+pub fn cholesky(mut a: [f64], n: u64) -> bool needs { std.tasks.Tasks } {
+    let j0: u64 = 0
+    while j0 < n {
+        let j1 = std.num.min(n, j0 + PANEL)
+        // The finished columns are subtracted from this panel, row by row, then the panel is factored.
+        let top: Vec<f64> = std.slice.to_vec(a[j0 * n..j1 * n])
+        if j0 > 0 {
+            pieces(mut a[j0 * n..n * n], STRIP * n, (n - j0) * j0 * PANEL > 500_000) { _i, mut rows =>
+                let k = rows.len() / n
+                let left: Vec<f64> = Vec.with_capacity(k * j0)
+                for r in 0..k { append(mut left, rows[r * n..r * n + j0]) }
+                add_dots(left, j0, k, top, n, j1 - j0, j0, -1.0, mut rows[j0..], n)
+            }
+        }
+        for j in j0..j1 {
+            let d = a[j * n + j] - dot(a[j * n + j0..j * n + j], a[j * n + j0..j * n + j])
+            if !(d > 0.0) || d.is_infinite() { return false }
+            a[j * n + j] = std.f64.sqrt(d)
+            for i in j + 1..j1 { a[i * n + j] = (a[i * n + j] - dot(a[i * n + j0..i * n + j], a[j * n + j0..j * n + j])) / a[j * n + j] }
+        }
+        if j1 < n {
+            let l: Vec<f64> = std.slice.to_vec(a[j0 * n..j1 * n])
+            pieces(mut a[j1 * n..n * n], STRIP * n, (n - j1) * PANEL * PANEL > 500_000) { _i, mut rows =>
+                for r in 0..rows.len() / n {
+                    for j in j0..j1 {
+                        let k = j - j0
+                        rows[r * n + j] = (rows[r * n + j] - dot(rows[r * n + j0..r * n + j], l[k * n + j0..k * n + j])) / l[k * n + j]
+                    }
+                }
+            }
+        }
+        j0 = j1
+    }
+    true
+}
+
+/// Solves `L L' x = b` in place, with the factor from [[cholesky]].
+pub fn cholesky_solve(l: [f64], n: u64, mut b: [f64]) {
+    solve_lower(l, n, mut b)
+    solve_upper(l, n, mut b)
+}
+
+/// Solves `L x = b` in place.
+pub fn solve_lower(l: [f64], n: u64, mut b: [f64]) { for i in 0..n { b[i] = (b[i] - dot(l[i * n..i * n + i], b[0..i])) / l[i * n + i] } }
+
+/// Solves `L' x = b` in place.
+pub fn solve_upper(l: [f64], n: u64, mut b: [f64]) {
+    let i = n
+    while i > 0 {
+        i -= 1
+        b[i] = b[i] / l[i * n + i]
+        let x = b[i]
+        axpy(mut b[0..i], -x, l[i * n..i * n + i])
+    }
+}
+
+/// `out = A v` for a square matrix.
+pub fn square_times(a: [f64], n: u64, v: [f64], mut out: [f64]) { for i in 0..n { out[i] = dot(a[i * n..(i + 1) * n], v[0..n]) } }
+
+/// An estimate of the condition number of `L L'`, from a few steps of the power method on the matrix and on its inverse.
+pub fn condition(a: [f64], l: [f64], n: u64) -> f64 {
+    growth(a, l, n, false) * growth(a, l, n, true)
+}
+
+// How much the matrix, or its inverse, stretches a vector after some steps of the power method.
+priv fn growth(a: [f64], l: [f64], n: u64, inverse: bool) -> f64 {
+    let v: Vec<f64> = [1.0 + (i % 7).to_f64() / 7.0 for i in 0..n]
+    let u = Vec.filled<f64>(n, 0.0)
+    let size: f64 = 0.0
+    for _k in 0..12 {
+        let s = norm2(v)
+        if !(s > 0.0) { return size }
+        scale(mut v, 1.0 / s)
+        if inverse { cholesky_solve(l, n, mut v) } else {
+            square_times(a, n, v, mut u)
+            std.mem.swap(mut u, mut v)
+        }
+        size = norm2(v)
+    }
+    size
+}
+
+// ---- Eigenvalues ----
+
+/// Eigenvalues in ascending order, and the eigenvectors, one per row.
+pub struct Eigen { values: Vec<f64>, vectors: Vec<f64> }
+
+/// The eigenvalues of a symmetric matrix: Householder's reduction to a tridiagonal matrix, then implicit QL steps.
+/// Without `vectors`, that member stays empty.
+pub fn eigen(move a: Vec<f64>, n: u64, vectors: bool) -> Eigen needs { std.tasks.Tasks } {
+    let (d, e) = (Vec.filled<f64>(n, 0.0), Vec.filled<f64>(n, 0.0))
+    if n == 0 { return Eigen { values: [], vectors: [] } }
+    // Reflections from the last row up. Row i keeps its vector in a[i, 0..i], scaled so that H = I - v v' / h.
+    let h = Vec.filled<f64>(n, 0.0)
+    let p = Vec.filled<f64>(n, 0.0)
+    let i = n - 1
+    while i > 0 {
+        let v: Vec<f64> = std.slice.to_vec(a[i * n..i * n + i])
+        let top = norm_inf(v[0..i - 1])
+        if i == 1 || top == 0.0 {
+            e[i] = v[i - 1]
+            h[i] = 0.0
+        } else {
+            let s = 1.0 / std.num.max(top, v[i - 1].abs())
+            scale(mut v, s)
+            let len = dot(v, v)
+            let g = if v[i - 1] >= 0.0 { -std.f64.sqrt(len) } else { std.f64.sqrt(len) }
+            e[i] = g / s
+            len -= v[i - 1] * g
+            v[i - 1] = v[i - 1] - g
+            h[i] = len
+            // p = A v / h, from the full rows: the matrix is kept symmetric.
+            pieces(mut p[0..i], 64, i * i > 200_000) { t, mut out =>
+                let k: u64 = 0
+                while k < out.len() {
+                    let from = (t * 64 + k) * n
+                    let four = if k + 4 <= out.len() { dots4(a[from..], n, v) } else { [dot(a[from..from + i], v), 0.0, 0.0, 0.0] }
+                    for j in 0..if k + 4 <= out.len() { 4u64 } else { 1u64 } {
+                        out[k] = four[j] / len
+                        k += 1
+                    }
+                }
+            }
+            let half = dot(p[0..i], v) / (2.0 * len)
+            axpy(mut p[0..i], -half, v)
+            pieces(mut a[0..i * n], 32 * n, i * i > 200_000) { t, mut rows =>
+                for k in 0..rows.len() / n {
+                    let r = t * 32 + k
+                    axpy2(mut rows[k * n..k * n + i], -v[r], p[0..i], -p[r], v)
+                }
+            }
+        }
+        for k in 0..i { a[i * n + k] = v[k] }
+        i -= 1
+    }
+    for k in 0..n { d[k] = a[k * n + k] }
+    // The product of the reflections, one row per basis vector of the tridiagonal matrix.
+    let width = if vectors { n } else { 0u64 }
+    let q = Vec.filled<f64>(width * n, 0.0)
+    for k in 0..width { q[k * n + k] = 1.0 }
+    let from: u64 = 1
+    while from < width {
+        let to = std.num.min(n, from + REFLECTIONS)
+        let k = to - from
+        let (v, tau) = (Vec.filled<f64>(k * to, 0.0), Vec.filled<f64>(k, 0.0))
+        for j in 0..k { if h[from + j] != 0.0 {
+            tau[j] = 1.0 / h[from + j]
+            for c in 0..from + j { v[j * to + c] = a[(from + j) * n + c] }
+        } }
+        // The rows from `to` on are still those of the identity, which these reflections leave alone.
+        reflect(mut q[0..to * n], n, 0, v, tau)
+        from = to
+    }
+    for k in 1..n { e[k - 1] = e[k] }
+    e[n - 1] = 0.0
+    let tiles = Tiles.of(q, n, width)
+    ql(mut d, mut e, mut tiles, n, width)
+    let order: Vec<u64> = [k for k in 0..n]
+    order.sort_by { x, y => if d[x] < d[y] { .Less } else if d[x] > d[y] { .Greater } else { .Equal } }
+    Eigen { values: [d[k] for k in order], vectors: tiles.rows_in(order) }
+}
+
+const REFLECTIONS: u64 = 32
+
+// Multiplies rows of `n` values from the right by reflections, all at once: H1 H2 .. = I - V' T V with a triangular matrix T.
+// The vectors are the rows of `v`, for the columns from `first` on, and `tau` has the factor of each.
+priv fn reflect(mut rows: [f64], n: u64, first: u64, v: Vec<f64>, tau: Vec<f64>) needs { std.tasks.Tasks } {
+    let k = tau.len()
+    let m = v.len() / k
+    let t = Vec.filled<f64>(k * k, 0.0)
+    for j in 0..k {
+        let own: Vec<f64> = [dot(v[i * m..(i + 1) * m], v[j * m..(j + 1) * m]) for i in 0..j]
+        for i in 0..j {
+            let sum: f64 = 0.0
+            for l in i..j { sum += t[i * k + l] * own[l] }
+            t[i * k + j] = -sum * tau[j]
+        }
+        t[j * k + j] = tau[j]
+    }
+    let across = transpose(v, k, m)
+    let count = rows.len() / n
+    pieces(mut rows, STRIP * n, count * m * k > 500_000) { _s, mut part =>
+        let count = part.len() / n
+        let w = Vec.filled<f64>(count * k, 0.0)
+        add_dots(part[first..], n, count, v, m, k, m, 1.0, mut w, k)
+        let u = Vec.filled<f64>(count * k, 0.0)
+        for r in 0..count { for i in 0..k { axpy(mut u[r * k..(r + 1) * k], w[r * k + i], t[i * k..(i + 1) * k]) } }
+        add_dots(u, k, count, across, k, m, k, -1.0, mut part[first..], n)
+    }
+}
+
+// A rotation of the rows `i` and `i + 1`: (x, y) -> (c x - s y, s x + c y).
+@derive(Copy)
+priv struct Turn { i: u64, c: f64, s: f64 }
+
+// The width of the blocks of columns that are rotated by themselves.
+const COLUMNS: u64 = 64
+
+// A matrix block of columns after block of columns, all rows of each, so that many rotations can stay in the cache.
+priv struct Tiles { rows: u64, cols: u64, values: Vec<f64> }
+
+priv fn Tiles.of(q: [f64], rows: u64, cols: u64) -> Tiles {
+    let blocks = (cols + COLUMNS - 1) / COLUMNS
+    let values = Vec.filled<f64>(blocks * COLUMNS * rows, 0.0)
+    for b in 0..blocks { for k in 0..rows { for c in b * COLUMNS..std.num.min(cols, (b + 1) * COLUMNS) { values[(b * rows + k) * COLUMNS + c - b * COLUMNS] = q[k * cols + c] } } }
+    Tiles { rows, cols, values }
+}
+
+// The matrix with its rows in this order.
+priv fn Tiles.rows_in(t: Tiles, order: Vec<u64>) -> Vec<f64> {
+    let out = Vec.filled<f64>(t.rows * t.cols, 0.0)
+    for b in 0..(t.cols + COLUMNS - 1) / COLUMNS { for k in 0..t.rows { for c in b * COLUMNS..std.num.min(t.cols, (b + 1) * COLUMNS) { out[k * t.cols + c] = t.values[(b * t.rows + order[k]) * COLUMNS + c - b * COLUMNS] } } }
+    out
+}
+
+priv fn Tiles.turn(mut t: Tiles, turns: Vec<Turn>) needs { std.tasks.Tasks } {
+    if turns.len() == 0 || t.cols == 0 { return }
+    pieces(mut t.values, t.rows * COLUMNS, turns.len() * t.cols > 100_000) { _b, mut tile =>
+        let k: u64 = 0
+        while k < turns.len() {
+            let x = turns[k]
+            // Rotations follow each other upwards or downwards: two at once load and store the row between them once.
+            if k + 1 < turns.len() && turns[k + 1].i + 1 == x.i {
+                rotate2(mut tile[(x.i - 1) * COLUMNS..(x.i + 2) * COLUMNS], 2, x, turns[k + 1])
+                k += 2
+            } else if k + 1 < turns.len() && turns[k + 1].i == x.i + 1 {
+                rotate2(mut tile[x.i * COLUMNS..(x.i + 3) * COLUMNS], 0, x, turns[k + 1])
+                k += 2
+            } else {
+                rotate(mut tile[x.i * COLUMNS..(x.i + 2) * COLUMNS], x)
+                k += 1
+            }
+        }
+    }
+}
+
+// Implicit QL steps with shifts on the diagonal `d` and the off-diagonal `e`. The rows of `q` are rotated along, many steps at a time.
+priv fn ql(mut d: [f64], mut e: [f64], mut q: Tiles, n: u64, width: u64) needs { std.tasks.Tasks } {
+    let turns: Vec<Turn> = []
+    for l in 0..n {
+        let round: u64 = 0
+        loop {
+            let m = l
+            while m + 1 < n && e[m].abs() > std.f64.EPSILON * (d[m].abs() + d[m + 1].abs()) { m += 1 }
+            if m == l || round == 60 { break }
+            round += 1
+            let g = (d[l + 1] - d[l]) / (2.0 * e[l])
+            let r = std.f64.hypot(g, 1.0)
+            g = d[m] - d[l] + e[l] / (g + if g >= 0.0 { r } else { -r })
+            let (s, c, p) = (1.0f64, 1.0f64, 0.0f64)
+            let i = m
+            let early = false
+            while i > l {
+                i -= 1
+                let f = s * e[i]
+                let b = c * e[i]
+                r = std.f64.hypot(f, g)
+                e[i + 1] = r
+                if r == 0.0 {
+                    d[i + 1] -= p
+                    e[m] = 0.0
+                    early = true
+                    break
+                }
+                s = f / r
+                c = g / r
+                g = d[i + 1] - p
+                r = (d[i] - g) * s + 2.0 * c * b
+                p = s * r
+                d[i + 1] = g + p
+                g = c * r - b
+                if width > 0 { turns.push(Turn { i, c, s }) }
+            }
+            if !early {
+                d[l] -= p
+                e[l] = g
+                e[m] = 0.0
+            }
+            if turns.len() >= 32 * n {
+                q.turn(turns)
+                turns.clear()
+            }
+        }
+    }
+    q.turn(turns)
+}
+
+priv fn rotate(mut rows: [f64], t: Turn) {
+    let (c, s) = (std.simd.f64x4.splat(t.c), std.simd.f64x4.splat(t.s))
+    let k: u64 = 0
+    while k < COLUMNS {
+        let (x, y) = (std.simd.f64x4.load_slice(rows, k), std.simd.f64x4.load_slice(rows, COLUMNS + k))
+        std.simd.f64x4.store_slice(std.simd.f64x4.sub(std.simd.f64x4.mul(c, x), std.simd.f64x4.mul(s, y)), mut rows, k)
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(s, x, std.simd.f64x4.mul(c, y)), mut rows, COLUMNS + k)
+        k += 4
+    }
+}
+
+// `t` for the middle one of three rows and the outer one that starts at row `far`, 2 or 0, then `u` for the middle and the other outer one.
+priv fn rotate2(mut rows: [f64], far: u64, t: Turn, u: Turn) {
+    // Seen from below, a rotation has the opposite sign.
+    let sign = if far == 2 { 1.0f64 } else { -1.0f64 }
+    let (c, s, cu, su) = (std.simd.f64x4.splat(t.c), std.simd.f64x4.splat(sign * t.s), std.simd.f64x4.splat(u.c), std.simd.f64x4.splat(sign * u.s))
+    let (last, first, k) = (far * COLUMNS, (2 - far) * COLUMNS, 0u64)
+    while k < COLUMNS {
+        let (w, x, y) = (std.simd.f64x4.load_slice(rows, first + k), std.simd.f64x4.load_slice(rows, COLUMNS + k), std.simd.f64x4.load_slice(rows, last + k))
+        let mid = std.simd.f64x4.sub(std.simd.f64x4.mul(c, x), std.simd.f64x4.mul(s, y))
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(s, x, std.simd.f64x4.mul(c, y)), mut rows, last + k)
+        std.simd.f64x4.store_slice(std.simd.f64x4.sub(std.simd.f64x4.mul(cu, w), std.simd.f64x4.mul(su, mid)), mut rows, first + k)
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(su, w, std.simd.f64x4.mul(cu, mid)), mut rows, COLUMNS + k)
+        k += 4
+    }
+}
+
+// ---- Singular values ----
+
+/// `X = U' diag(values) V` with `k` singular values in descending order; `u` has `k` rows of `n`, `v` has `k` rows of `p`.
+pub struct Svd { k: u64, values: Vec<f64>, u: Vec<f64>, v: Vec<f64> }
+
+/// The singular values of a matrix given as `p` columns of `n` values: a QR factorization, Householder's reduction of `R` to two diagonals,
+/// then implicit QR steps with shifts (Golub and Kahan).
+pub fn svd(move columns: Vec<f64>, n: u64, p: u64) -> Svd needs { std.tasks.Tasks } {
+    if n < p {
+        // The transposed problem has more rows than columns.
+        let t = svd(transpose(columns, p, n), p, n)
+        return Svd { k: t.k, values: t.values, u: t.v, v: t.u }
+    }
+    if p == 0 { return Svd { k: 0, values: [], u: [], v: [] } }
+    let (r, tau) = (Vec.filled<f64>(p * p, 0.0), Vec.filled<f64>(p, 0.0))
+    // Householder QR. Column j keeps its reflection below the diagonal.
+    for j in 0..p {
+        let x = columns[j * n + j]
+        let below = norm2(columns[j * n + j + 1..(j + 1) * n])
+        if below != 0.0 {
+            let beta = if x >= 0.0 { -std.f64.hypot(x, below) } else { std.f64.hypot(x, below) }
+            tau[j] = (beta - x) / beta
+            scale(mut columns[j * n + j + 1..(j + 1) * n], 1.0 / (x - beta))
+            columns[j * n + j] = beta
+        }
+        for i in 0..j + 1 { r[i * p + j] = columns[j * n + i] }
+        if tau[j] == 0.0 || j + 1 == p { continue }
+        let v: Vec<f64> = std.slice.to_vec(columns[j * n + j..(j + 1) * n])
+        v[0] = 1.0
+        let t = tau[j]
+        pieces(mut columns[(j + 1) * n..p * n], n, (n - j) * (p - j) > 200_000) { _k, mut c =>
+            let f = t * dot(c[j..n], v)
+            axpy(mut c[j..n], -f, v)
+        }
+    }
+    // R = U B V' with reflections from both sides; B has the diagonal `d` and `e` above it.
+    let (d, e) = (Vec.filled<f64>(p, 0.0), Vec.filled<f64>(p, 0.0))
+    let (left, right) = (Vec.filled<f64>(p * p, 0.0), Vec.filled<f64>(p * p, 0.0))
+    let (tl, tr) = (Vec.filled<f64>(p, 0.0), Vec.filled<f64>(p, 0.0))
+    for k in 0..p {
+        let u: Vec<f64> = [r[i * p + k] for i in k..p]
+        let (value, t) = reflection(mut u)
+        d[k] = value
+        tl[k] = t
+        let _ = std.slice.copy_from(mut left[k * p + k..(k + 1) * p], u)
+        if k + 1 == p { break }
+        // Row k first, because it gives the reflection from the right. Every other row then gets both in one go.
+        let (m, big) = (p - k - 1, (p - k) * (p - k) > 40_000)
+        let w = Vec.filled<f64>(m, 0.0)
+        pieces(mut w, 128, big) { s, mut out => for i in k..p { axpy(mut out, t * u[i - k], r[i * p + k + 1 + s * 128..i * p + k + 1 + s * 128 + out.len()]) } }
+        axpy(mut r[k * p + k + 1..(k + 1) * p], -1.0, w)
+        let v: Vec<f64> = std.slice.to_vec(r[k * p + k + 1..(k + 1) * p])
+        let (above, f) = reflection(mut v)
+        e[k] = above
+        tr[k] = f
+        let _ = std.slice.copy_from(mut right[k * p + k + 1..(k + 1) * p], v)
+        pieces(mut r[(k + 1) * p..p * p], 32 * p, big) { s, mut rows =>
+            for i in 0..rows.len() / p {
+                let (from, to) = (i * p + k + 1, (i + 1) * p)
+                axpy(mut rows[from..to], -u[s * 32 + i + 1], w)
+                let x = f * dot(rows[from..to], v)
+                axpy(mut rows[from..to], -x, v)
+            }
+        }
+    }
+    let (us, vs) = (Tiles.of(unwound(left, p, tl), p, p), Tiles.of(unwound(right, p, tr), p, p))
+    qr(mut d, mut e, mut us, mut vs)
+    let order: Vec<u64> = [k for k in 0..p]
+    order.sort_by { x, y => if d[x].abs() > d[y].abs() { .Less } else if d[x].abs() < d[y].abs() { .Greater } else { .Equal } }
+    let (w, v) = (us.rows_in(order), vs.rows_in(order))
+    for i in 0..p { if d[order[i]] < 0.0 { scale(mut v[i * p..(i + 1) * p], -1.0) } }
+    // The left vectors, padded to length n, with the reflections of the QR factorization.
+    let u = Vec.filled<f64>(p * n, 0.0)
+    for i in 0..p { let _ = std.slice.copy_from(mut u[i * n..i * n + p], w[i * p..(i + 1) * p]) }
+    unwind(mut u, n, columns, n, tau, true)
+    Svd { k: p, values: [d[k].abs() for k in order], u, v }
+}
+
+// Turns `x` into the vector of a reflection that keeps only the first value, and returns that value and the factor. The vector starts with 1.
+priv fn reflection(mut x: [f64]) -> (f64, f64) {
+    let (n, first) = (x.len(), x[0])
+    let rest = norm2(x[1..n])
+    x[0] = 1.0
+    if rest == 0.0 { return (first, 0.0) }
+    let value = if first >= 0.0 { -std.f64.hypot(first, rest) } else { std.f64.hypot(first, rest) }
+    scale(mut x[1..n], 1.0 / (first - value))
+    (value, (value - first) / value)
+}
+
+// The rows of the product of all reflections, the last one first. Row k of `v` has the vector of reflection k.
+priv fn unwound(v: Vec<f64>, p: u64, tau: Vec<f64>) -> Vec<f64> needs { std.tasks.Tasks } {
+    let out = Vec.filled<f64>(p * p, 0.0)
+    for i in 0..p { out[i * p + i] = 1.0 }
+    unwind(mut out, p, v, p, tau, false)
+    out
+}
+
+// Multiplies rows of `n` values from the right by reflections, the last one first. The vectors are rows of `v`, `stride` apart. Those that
+// are `packed` have a 1 at their own place that is not stored, and something else before it.
+priv fn unwind(mut rows: [f64], n: u64, v: Vec<f64>, stride: u64, tau: Vec<f64>, packed: bool) needs { std.tasks.Tasks } {
+    let (to, end) = (tau.len(), rows.len())
+    while to > 0 {
+        let from = if to > REFLECTIONS { to - REFLECTIONS } else { 0u64 }
+        let (k, m) = (to - from, n - from)
+        let (some, factors) = (Vec.filled<f64>(k * m, 0.0), Vec.filled<f64>(k, 0.0))
+        for j in 0..k {
+            let own = to - 1 - j
+            factors[j] = tau[own]
+            for c in own..n { some[j * m + c - from] = v[own * stride + c] }
+            if packed { some[j * m + own - from] = 1.0 }
+        }
+        // Rows of the identity before `from` do not change.
+        reflect(mut rows[if packed { 0 } else { from * n }..end], n, from, some, factors)
+        to = from
+    }
+}
+
+// Implicit QR steps on the matrix with the diagonal `d` and `e` above it. The rows of `us` and `vs` are rotated along.
+priv fn qr(mut d: [f64], mut e: [f64], mut us: Tiles, mut vs: Tiles) needs { std.tasks.Tasks } {
+    let n = d.len()
+    let (norm, turns_u, turns_v): (f64, Vec<Turn>, Vec<Turn>) = (std.num.max(norm_inf(d), norm_inf(e)), [], [])
+    let (m, steps) = (n - 1, 0u64)
+    while m > 0 {
+        // The last part l..m without a zero above the diagonal.
+        let l = m
+        while l > 0 && e[l - 1].abs() > std.f64.EPSILON * std.num.max(d[l - 1].abs() + d[l].abs(), 0.01 * norm) { l -= 1 }
+        if l > 0 { e[l - 1] = 0.0 }
+        if l == m || steps == 60 * n {
+            m -= 1
+            continue
+        }
+        steps += 1
+        // The shift is the smaller singular value of the last two rows, and 0 if there is a 0 on the diagonal.
+        let (a, b, g) = (d[m - 1].abs(), d[m].abs(), e[m - 1])
+        let shift = 2.0 * a * b / (std.f64.hypot(a + b, g) + std.f64.hypot(a - b, g))
+        for i in l..m { if d[i].abs() <= std.f64.EPSILON * norm { shift = 0.0 } }
+        let f = d[l]
+        if shift != 0.0 { f = (d[l].abs() - shift) * ((if d[l] > 0.0 { 1.0 } else { -1.0 }) + shift / d[l]) }
+        g = e[l]
+        for k in l..m {
+            let (c, s, r) = zeroing(f, g)
+            if k > l { e[k - 1] = r }
+            f = c * d[k] + s * e[k]
+            e[k] = c * e[k] - s * d[k]
+            g = s * d[k + 1]
+            d[k + 1] = c * d[k + 1]
+            turns_v.push(Turn { i: k, c, s: -s })
+            let (c, s, r) = zeroing(f, g)
+            d[k] = r
+            f = c * e[k] + s * d[k + 1]
+            d[k + 1] = c * d[k + 1] - s * e[k]
+            if k + 1 < m {
+                g = s * e[k + 1]
+                e[k + 1] = c * e[k + 1]
+            }
+            turns_u.push(Turn { i: k, c, s: -s })
+        }
+        e[m - 1] = f
+        if turns_u.len() >= 32 * n {
+            us.turn(turns_u)
+            vs.turn(turns_v)
+            turns_u.clear()
+            turns_v.clear()
+        }
+    }
+    us.turn(turns_u)
+    vs.turn(turns_v)
+}
+
+// The rotation that turns (f, g) into (r, 0).
+priv fn zeroing(f: f64, g: f64) -> (f64, f64, f64) {
+    if g == 0.0 { return (1.0, 0.0, f) }
+    let r = std.f64.hypot(f, g)
+    (f / r, g / r, r)
+}
+
+/// Turns `rows` rows of `cols` values into columns, or the reverse.
+pub fn transpose(a: [f64], rows: u64, cols: u64) -> Vec<f64> {
+    let out = Vec.filled<f64>(rows * cols, 0.0)
+    turn(a, rows, cols, [], [], mut out)
+    out
+}
+
+// Writes `scale[r] * (x[r][c] - offset[c])` to `out[c * rows + r]`. Either of `offset` and `scale` may be empty.
+priv fn turn(x: [f64], rows: u64, cols: u64, offset: [f64], scale: [f64], mut out: [f64]) {
+    let r: u64 = 0
+    // Eight rows at a time fill whole cache lines of the result. Columns can be a power of two apart, where the cache holds only a few of them.
+    while r + 8 <= rows {
+        let (x0, x1, x2, x3) = (x[r * cols..(r + 1) * cols], x[(r + 1) * cols..(r + 2) * cols], x[(r + 2) * cols..(r + 3) * cols], x[(r + 3) * cols..(r + 4) * cols])
+        let (x4, x5, x6, x7) = (x[(r + 4) * cols..(r + 5) * cols], x[(r + 5) * cols..(r + 6) * cols], x[(r + 6) * cols..(r + 7) * cols], x[(r + 7) * cols..(r + 8) * cols])
+        let one = std.simd.f64x4.splat(1.0)
+        let (s0, s1) = if scale.len() == 0 { (one, one) } else { (std.simd.f64x4.load_slice(scale, r), std.simd.f64x4.load_slice(scale, r + 4)) }
+        for c in 0..cols {
+            let v0 = std.simd.f64x4.from_array([x0[c], x1[c], x2[c], x3[c]])
+            let v1 = std.simd.f64x4.from_array([x4[c], x5[c], x6[c], x7[c]])
+            let o = std.simd.f64x4.splat(if offset.len() == 0 { 0.0 } else { offset[c] })
+            std.simd.f64x4.store_slice(std.simd.f64x4.mul(s0, std.simd.f64x4.sub(v0, o)), mut out, c * rows + r)
+            std.simd.f64x4.store_slice(std.simd.f64x4.mul(s1, std.simd.f64x4.sub(v1, o)), mut out, c * rows + r + 4)
+        }
+        r += 8
+    }
+    while r < rows {
+        let s = if scale.len() == 0 { 1.0 } else { scale[r] }
+        for c in 0..cols { out[c * rows + r] = s * (x[r * cols + c] - if offset.len() == 0 { 0.0 } else { offset[c] }) }
+        r += 1
+    }
+}
+
+pub fn square_sum(x: [f64]) -> f64 { dot(x, x) }

@@ -1,0 +1,144 @@
+/// Tables from CSV and LibSVM text.
+namespace learn.table
+
+/// How to read CSV text. Columns are given by their name in the header or by their number from 0.
+pub struct Layout {
+    delimiter: str = ","
+    /// The column with the target, or several separated by commas. Empty for none.
+    label: str = ""
+    weight: str = ""
+    /// Columns to leave out, separated by commas.
+    ignore: str = ""
+    /// `yes`, `no`, or `auto`: there is a header if a cell of the first line is neither a number nor empty, apart from the target.
+    header: str = "auto"
+}
+
+priv fn cell(text: str) -> Option<f64> {
+    let t = text.trim()
+    if t.len() == 0 || t == "nan" || t == "NaN" || t == "NA" { return .Some(std.f64.NAN) }
+    let v = std.num.parse_f64(t) catch { _ => return .None }
+    .Some(v)
+}
+
+priv fn place(names: Vec<str>, name: str) -> Option<u64> {
+    for i in 0..names.len() { if names[i] == name { return .Some(i) } }
+    .None
+}
+
+priv fn find(names: Vec<str>, cols: u64, which: str) -> u64 fails { orge.Error } {
+    for j in 0..names.len() { if names[j] == which { return j } }
+    let j = std.num.parse_u64(which) catch { _ => cols }
+    if j >= cols { fail orge.error("there is no column `$which`") }
+    j
+}
+
+/// Reads CSV text without quotation marks. Empty cells are missing values. A single target that has other text than numbers holds class names, which become
+/// `class_names` in ascending order, and `y` numbers them. Without a target, `y` is all 0.
+pub fn read_csv(data: str, l: Layout) -> learn.data.Data from {} fails { orge.Error } {
+    if l.delimiter.len() != 1 { fail orge.error("the delimiter must be one character") }
+    let all = data.split("\n")
+    let lines: Vec<u64> = [i for i in 0..all.len() if all[i].trim().len() > 0]
+    if lines.len() == 0 { fail orge.error("the file has no lines") }
+    let first: Vec<str> = [c.trim().clone() for c in all[lines[0]].split(l.delimiter)]
+    let cols = first.len()
+    let header = l.header == "yes"
+    if l.header == "auto" {
+        let targets = l.label.split(",")
+        for j in 0..cols {
+            let is_target = false
+            for t in targets { if t == "$j" { is_target = true } }
+            if !is_target { if cell(first[j]) is .None { header = true } }
+        }
+    } else if l.header != "yes" && l.header != "no" { fail orge.error("header must be yes, no or auto") }
+    let names: Vec<str> = if header { first.clone() } else { [] }
+    for i in 0..names.len() { for j in 0..i { if names[i] == names[j] { fail orge.error("the header names the column `${names[i]}` twice") } } }
+    // What every column is: a feature, left out, the weight, or target t as 3 + t.
+    let role = Vec.filled<u64>(cols, 0u64)
+    for s in l.ignore.split(",") { if s.len() > 0 { role[find(names, cols, s)?] = 1 } }
+    if l.weight.len() > 0 { role[find(names, cols, l.weight)?] = 2 }
+    let targets: u64 = 0
+    for s in l.label.split(",") { if s.len() > 0 {
+        let j = find(names, cols, s)?
+        if role[j] != 0 { fail orge.error("the column `$s` cannot be a target as well") }
+        role[j] = 3 + targets
+        targets += 1
+    } }
+    let width: u64 = 0
+    for r in role { if r == 0 { width += 1 } }
+    if width == 0 { fail orge.error("no column is left for the features") }
+    let from: u64 = if header { 1 } else { 0 }
+    let n = lines.len() - from
+    if n == 0 { fail orge.error("the file has no rows below the header") }
+    let (x, y, weights): (Vec<f64>, Vec<f64>, Vec<f64>) = (Vec.with_capacity(n * width), Vec.filled<f64>(n * std.num.max(1, targets), 0.0), [])
+    let texts: Vec<str> = []
+    let words = false
+    for i in 0..n {
+        let cells = all[lines[from + i]].split(l.delimiter)
+        if cells.len() != cols { fail orge.error("line ${lines[from + i] + 1} has ${cells.len()} cells, the first has $cols") }
+        for j in 0..cols {
+            if role[j] == 1 { continue }
+            let v = cell(cells[j])
+            if role[j] >= 3 {
+                if targets == 1 { texts.push(cells[j].trim().clone()) }
+                if v is .Some(z) {
+                    y[i * targets + role[j] - 3] = z
+                    continue
+                }
+                if targets == 1 {
+                    words = true
+                    continue
+                }
+            }
+            let z = v ?? fail orge.error("line ${lines[from + i] + 1}, column ${j + 1}: `${cells[j]}` is not a number")
+            if role[j] == 2 { weights.push(z) } else { x.push(z) }
+        }
+    }
+    let class_names: Vec<str> = []
+    if words {
+        let sorted = texts.clone()
+        sorted.sort()
+        for t in sorted { if class_names.len() == 0 { class_names.push(t.clone()) } else if class_names[class_names.len() - 1] != t { class_names.push(t.clone()) } }
+        for i in 0..n { y[i] = std.slice.partition_point(class_names, { c => c < texts[i] }).to_f64() }
+    }
+    let feature_names: Vec<str> = if header { [names[j].clone() for j in 0..cols if role[j] == 0] } else { [] }
+    learn.data.Data { x: learn.data.Matrix.dense(x, n, width)?, y, targets: std.num.max(1, targets), weights, feature_names, class_names }
+}
+
+/// Reads LibSVM text with orge's reader, which keeps numbers in single precision. Entries that are not stored are 0.
+pub fn read_libsvm(data: Vec<u8>, cols: u64, one_based: bool) -> learn.data.Data from {} fails { orge.Error } {
+    let d = orge.io.parse_libsvm(data, cols, one_based)?
+    let (n, indptr, indices, values): (u64, Vec<u64>, Vec<u32>, Vec<f64>) = (d.x.rows(), [0], [], [])
+    for r in 0..n {
+        let own = d.x.row_values(r)
+        for c in d.x.row_indices(r) { indices.push(c) }
+        for v in own { values.push(v.to_f64()) }
+        indptr.push(indices.len())
+    }
+    let y: Vec<f64> = [v.to_f64() for v in d.meta.labels]
+    learn.data.Data { x: learn.data.Matrix.csr(indptr, indices, values, d.x.cols())?, y, weights: [v.to_f64() for v in d.meta.weights] }
+}
+
+/// Brings the columns and class numbers of `d` into the order that the model was trained with. If both have names, these decide, and every name must be there.
+pub fn matched(m: learn.model.Model, move d: learn.data.Data) -> learn.data.Data fails { orge.Error } {
+    if m.feature_names.len() > 0 && d.feature_names.len() > 0 {
+        let order: Vec<u32> = []
+        for name in m.feature_names {
+            let at = place(d.feature_names, name) ?? fail orge.error("the data has no column `$name`, which the model was trained with")
+            order.push(at.to_u32())
+        }
+        for name in d.feature_names { if place(m.feature_names, name) is .None { fail orge.error("the model was trained without the column `$name`; name it in ignore= or label=") } }
+        d.x.keep_columns(order)
+        d.feature_names = m.feature_names.clone()
+    }
+    if d.x.cols() != m.features { fail orge.error("the data has ${d.x.cols()} features, but the model was trained with ${m.features}") }
+    if d.class_names.len() > 0 {
+        let of: Vec<f64> = []
+        for name in d.class_names { of.push(match place(m.class_names, name) {
+            .Some(c) => c.to_f64()
+            .None => fail orge.error("the model does not know the class `$name`")
+        }) }
+        for i in 0..d.y.len() { d.y[i] = of[d.y[i].to_u64()] }
+        d.class_names = m.class_names.clone()
+    }
+    d
+}

@@ -1,0 +1,906 @@
+/// Generalized linear models: logistic regression for two or more classes, Poisson, gamma and Tweedie regression.
+///
+/// All of them minimize `sum_i s_i loss(y_i, x_i w + b) + l2 / 2 |w|^2 + l1 |w|_1`, where the weights `s` add up to 1.
+/// Coefficients are kept as a row per output, then the intercepts.
+namespace learn.glm
+
+@derive(Copy, Eq)
+pub enum Family {
+    /// `y` is 0 or 1.
+    Binomial
+    /// `y` is a class number.
+    Multinomial
+    /// Tweedie deviance of a power with the logarithm as link; 1 is Poisson, 2 is gamma.
+    Log(f64)
+    /// Tweedie deviance of a power whose prediction is the score itself; 0 is the squared error.
+    Same(f64)
+}
+
+pub struct Glm {
+    x: view learn.data.Matrix
+    y: Vec<f64>
+    /// Weights with the sum 1.
+    s: Vec<f64>
+    family: Family
+    outputs: u64
+    intercept: bool
+    l1: f64
+    l2: f64
+}
+
+pub struct Found { coef: Vec<f64>, steps: u64, warnings: Vec<str> = [] }
+
+// ---- Losses ----
+
+/// `log(1 + exp(x))`.
+pub fn softplus(x: f64) -> f64 { if x > 0.0 { x + std.f64.log1p(std.f64.exp(-x)) } else { std.f64.log1p(std.f64.exp(x)) } }
+
+priv struct Point { loss: f64, slope: f64, bend: f64 }
+
+// Loss, first and second derivative by the score. The second is the expected one where the true one could be negative.
+priv fn point(f: Family, y: f64, v: f64) -> Point {
+    match f {
+        .Binomial | .Multinomial => {
+            let p = learn.model.sigmoid(v)
+            Point { loss: softplus(v) - y * v, slope: p - y, bend: p * learn.model.sigmoid(-v) }
+        }
+        .Log(p) => {
+            if p == 1.0 {
+                let m = std.f64.exp(v)
+                return Point { loss: m - y * v, slope: m - y, bend: m }
+            }
+            if p == 2.0 {
+                let r = y * std.f64.exp(-v)
+                return Point { loss: v + r, slope: 1.0 - r, bend: r }
+            }
+            if p == 0.0 {
+                let m = std.f64.exp(v)
+                return Point { loss: (m - y) * (m - y) / 2.0, slope: m * (m - y), bend: m * m }
+            }
+            let (a, b) = (std.f64.exp((2.0 - p) * v), y * std.f64.exp((1.0 - p) * v))
+            let bend = (2.0 - p) * a - (1.0 - p) * b
+            Point { loss: a / (2.0 - p) - b / (1.0 - p), slope: a - b, bend: if p > 1.0 && p < 2.0 { bend } else { a } }
+        }
+        .Same(p) => {
+            if p == 0.0 { return Point { loss: (v - y) * (v - y) / 2.0, slope: v - y, bend: 1.0 } }
+            if !(v > 0.0) { return Point { loss: std.f64.INFINITY, slope: 0.0, bend: 0.0 } }
+            if p == 1.0 { return Point { loss: v - (if y == 0.0 { 0.0 } else { y * std.f64.ln(v) }), slope: 1.0 - y / v, bend: 1.0 / v } }
+            if p == 2.0 { return Point { loss: std.f64.ln(v) + y / v, slope: (v - y) / (v * v), bend: 1.0 / (v * v) } }
+            let a = std.f64.pow(v, -p)
+            Point { loss: a * v * v / (2.0 - p) - y * a * v / (1.0 - p), slope: a * (v - y), bend: a }
+        }
+    }
+}
+
+/// Loss and derivatives at given scores. For classes, `bend` holds the probabilities, and the slopes are not weighted by them.
+priv struct Local { loss: f64, slope: Vec<f64>, bend: Vec<f64> }
+
+const PART: u64 = 2048
+
+// `slope` and `bend` include the weight of the row, except that `bend` holds plain probabilities for several classes.
+priv fn Glm.local(q: Glm, eta: [f64], derivatives: bool = true) -> Local needs { learn.Work } {
+    let (n, k) = (q.y.len(), q.outputs)
+    let parts = learn.la.tasks((n + PART - 1) / PART, n * k > 20_000, { t =>
+        let (from, to) = (t * PART, std.num.min(n, (t + 1) * PART))
+        let size = if derivatives { (to - from) * k } else { 0 }
+        let out = Local { loss: 0.0, slope: Vec.filled<f64>(size, 0.0), bend: Vec.filled<f64>(size, 0.0) }
+        let p = Vec.filled<f64>(k, 0.0)
+        let done = if k == 1 { q.fours(eta, from, to, mut out) } else { from }
+        for i in done..to {
+            if k == 1 {
+                let r = point(q.family, q.y[i], eta[i])
+                if q.s[i] != 0.0 { out.loss += q.s[i] * r.loss }
+                if derivatives {
+                    out.slope[i - from] = q.s[i] * r.slope
+                    out.bend[i - from] = q.s[i] * r.bend
+                }
+                continue
+            }
+            let row = eta[i * k..(i + 1) * k]
+            let own = q.y[i].to_u64()
+            let top = row[0]
+            for v in row { top = std.num.max(top, v) }
+            let sum: f64 = 0.0
+            for c in 0..k {
+                p[c] = std.f64.exp(row[c] - top)
+                sum += p[c]
+            }
+            out.loss += q.s[i] * (std.f64.ln(sum) + top - row[own])
+            if derivatives { for c in 0..k {
+                let v = p[c] / sum
+                out.bend[(i - from) * k + c] = v
+                out.slope[(i - from) * k + c] = q.s[i] * (v - if c == own { 1.0 } else { 0.0 })
+            } }
+        }
+        out
+    })
+    let out = Local { loss: 0.0, slope: [], bend: [] }
+    for p in parts {
+        out.loss += p.loss
+        out.slope.append_copy(p.slope)
+        out.bend.append_copy(p.bend)
+    }
+    out
+}
+
+// The same for rows from `from` on, four at a time, for the common losses. Returns the first row that it leaves.
+priv fn Glm.fours(q: Glm, eta: [f64], from: u64, to: u64, mut out: Local) -> u64 {
+    let kind: learn.exp.Loss = match q.family {
+        .Binomial => .Logistic
+        .Log(p) => if p == 1.0 { .Poisson } else if p == 2.0 { .Gamma } else { return from }
+        _ => return from
+    }
+    let sum = std.simd.f64x4.splat(0.0)
+    let i = from
+    while i + 4 <= to {
+        let (v, y, s) = (std.simd.f64x4.load_slice(eta, i), std.simd.f64x4.load_slice(q.y, i), std.simd.f64x4.load_slice(q.s, i))
+        if !learn.exp.fits(v) { break }
+        let (loss, slope, bend) = learn.exp.point4(kind, y, v)
+        sum = std.simd.f64x4.fma(s, loss, sum)
+        if out.slope.len() != 0 {
+            std.simd.f64x4.store_slice(std.simd.f64x4.mul(s, slope), mut out.slope, i - from)
+            std.simd.f64x4.store_slice(std.simd.f64x4.mul(s, bend), mut out.bend, i - from)
+        }
+        i += 4
+    }
+    out.loss += std.simd.f64x4.reduce_add(sum)
+    i
+}
+
+priv fn Glm.size(q: Glm) -> u64 { q.outputs * (q.x.cols() + if q.intercept { 1 } else { 0 }) }
+
+priv fn Glm.scores(q: Glm, w: [f64]) -> Vec<f64> needs { learn.Work } {
+    let kp = q.outputs * q.x.cols()
+    q.x.scores(w[0..kp], if q.intercept { std.slice.to_vec(w[kp..kp + q.outputs]) } else { Vec.filled<f64>(q.outputs, 0.0) }, q.outputs)
+}
+
+priv fn Glm.penalty(q: Glm, w: [f64]) -> f64 {
+    let c = w[0..q.outputs * q.x.cols()]
+    let out: f64 = 0.0
+    if q.l2 != 0.0 { out += q.l2 / 2.0 * learn.la.dot(c, c) }
+    if q.l1 != 0.0 { out += q.l1 * learn.la.norm1(c) }
+    out
+}
+
+// The gradient of everything smooth.
+priv fn Glm.gradient(q: Glm, w: [f64], slope: [f64]) -> Vec<f64> needs { learn.Work } {
+    let (p, k) = (q.x.cols(), q.outputs)
+    let g = q.x.transposed_times(slope, k)
+    if q.l2 != 0.0 { learn.la.axpy(mut g, q.l2, w[0..k * p]) }
+    if q.intercept { for c in 0..k {
+        let sum: f64 = 0.0
+        for i in 0..q.y.len() { sum += slope[i * k + c] }
+        g.push(sum)
+    } }
+    g
+}
+
+// The largest entry of the shortest subgradient: zero at the minimum.
+priv fn Glm.distance(q: Glm, w: [f64], g: [f64]) -> f64 {
+    if q.l1 == 0.0 { return learn.la.norm_inf(g) }
+    let out: f64 = 0.0
+    for i in 0..g.len() {
+        let v = if i >= q.outputs * q.x.cols() { g[i] } else if w[i] > 0.0 { g[i] + q.l1 } else if w[i] < 0.0 { g[i] - q.l1 } else { learn.sag.soft(g[i], q.l1) }
+        if v.abs() > out || v.is_nan() { out = v.abs() }
+    }
+    out
+}
+
+/// The objective at `w`.
+pub fn Glm.objective(q: Glm, w: [f64]) -> f64 needs { learn.Work } { q.local(q.scores(w), false).loss + q.penalty(w) }
+
+/// The gradient of everything smooth at `w`.
+pub fn Glm.slope(q: Glm, w: [f64]) -> Vec<f64> needs { learn.Work } { q.gradient(w, q.local(q.scores(w)).slope) }
+
+/// The largest entry of the shortest subgradient at `w`.
+pub fn Glm.optimality(q: Glm, w: [f64]) -> f64 needs { learn.Work } { q.distance(w, q.slope(w)) }
+
+// ---- L-BFGS ----
+
+const MEMORY: u64 = 10
+
+/// Limited-memory BFGS with a line search that satisfies the strong Wolfe conditions, and SciPy's stopping rules.
+priv fn Glm.lbfgs(q: Glm, move w: Vec<f64>, tol: f64, max_iter: u64) -> Found needs { learn.Work } {
+    let n = w.len()
+    let (f, g) = q.both(w)
+    let (steps, changes, rho): (Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<f64>) = ([], [], [])
+    let iter: u64 = 0
+    if learn.la.norm_inf(g) <= tol { return Found { coef: w, steps: 0 } }
+    while iter < max_iter {
+        // The two loops of the inverse Hessian product.
+        let d: Vec<f64> = [-v for v in g]
+        let m = steps.len()
+        let a = Vec.filled<f64>(m, 0.0)
+        for r in 0..m {
+            let i = m - 1 - r
+            a[i] = rho[i] * learn.la.dot(steps[i], d)
+            learn.la.axpy(mut d, -a[i], changes[i])
+        }
+        if m > 0 { learn.la.scale(mut d, 1.0 / (rho[m - 1] * learn.la.dot(changes[m - 1], changes[m - 1]))) }
+        for i in 0..m {
+            let b = rho[i] * learn.la.dot(changes[i], d)
+            learn.la.axpy(mut d, a[i] - b, steps[i])
+        }
+        let slope = learn.la.dot(g, d)
+        if !(slope < 0.0) {
+            if m == 0 { return stuck(w, iter, max_iter, "ABNORMAL: ") }
+            steps = []
+            changes = []
+            rho = []
+            continue
+        }
+        let step = if m == 0 { std.num.min(1.0, 1.0 / learn.la.norm2(g)) } else { 1.0 }
+        let .Some((t, f1, g1)) = q.search(w, d, f, slope, step) else {
+            if m == 0 { return stuck(w, iter, max_iter, "ABNORMAL: ") }
+            steps = []
+            changes = []
+            rho = []
+            continue
+        }
+        let s: Vec<f64> = [t * v for v in d]
+        let y: Vec<f64> = [g1[i] - g[i] for i in 0..n]
+        learn.la.axpy(mut w, 1.0, s)
+        let sy = learn.la.dot(s, y)
+        if sy > std.f64.EPSILON * learn.la.dot(y, y) {
+            if steps.len() == MEMORY {
+                let _ = steps.try_remove(0)
+                let _ = changes.try_remove(0)
+                let _ = rho.try_remove(0)
+            }
+            steps.push(s)
+            changes.push(y)
+            rho.push(1.0 / sy)
+        }
+        let old = f
+        f = f1
+        g = g1
+        iter += 1
+        if learn.la.norm_inf(g) <= tol { return Found { coef: w, steps: iter } }
+        if old - f <= 64.0 * std.f64.EPSILON * std.num.max(std.num.max(old.abs(), f.abs()), 1.0) { return Found { coef: w, steps: iter } }
+    }
+    stuck(w, iter, max_iter, "STOP: TOTAL NO. OF ITERATIONS REACHED LIMIT")
+}
+
+priv fn stuck(w: Vec<f64>, iter: u64, max_iter: u64, why: str) -> Found {
+    Found { coef: w.clone(), steps: iter, warnings: ["lbfgs failed to converge after $iter iteration(s) (status=1): $why. Increase the number of iterations (max_iter=$max_iter) or scale the data to improve the convergence."] }
+}
+
+priv fn Glm.both(q: Glm, w: [f64]) -> (f64, Vec<f64>) needs { learn.Work } {
+    let l = q.local(q.scores(w))
+    (l.loss + q.penalty(w), q.gradient(w, l.slope))
+}
+
+// A step along `d` with a sufficient decrease and a slope of at most 0.9 of the first one.
+priv fn Glm.search(q: Glm, w: [f64], d: [f64], f0: f64, slope0: f64, move t: f64) -> Option<(f64, f64, Vec<f64>)> needs { learn.Work } {
+    let (low, f_low, slope_low) = (0.0f64, f0, slope0)
+    let (high, f_high, slope_high) = (std.f64.INFINITY, 0.0f64, 0.0f64)
+    let best: Option<(f64, f64, Vec<f64>)> = .None
+    for _i in 0..50 {
+        let v: Vec<f64> = std.slice.to_vec(w)
+        learn.la.axpy(mut v, t, d)
+        let (f, g) = q.both(v)
+        let slope = learn.la.dot(g, d)
+        // Near the minimum the loss cannot resolve the decrease; the slope can.
+        let fine = f <= f0 + 1.0e-4 * t * slope0 || (f <= f0 + 1.0e-15 * f0.abs() && slope.abs() <= 0.9 * slope0.abs())
+        if !f.is_finite() || !slope.is_finite() || !fine || f > f_low + 1.0e-15 * f0.abs() {
+            high = t
+            f_high = f
+            slope_high = slope
+        } else {
+            if slope.abs() <= -0.9 * slope0 { return .Some((t, f, g)) }
+            if slope > 0.0 {
+                high = t
+                f_high = f
+                slope_high = slope
+            } else {
+                low = t
+                f_low = f
+                slope_low = slope
+            }
+            best = .Some((t, f, g))
+        }
+        if high.is_infinite() {
+            t = 4.0 * t
+            continue
+        }
+        // The minimum of the cubic through both ends, kept away from them.
+        let width = high - low
+        if width <= 1.0e-14 * high { break }
+        let next = low + width / 2.0
+        if f_high.is_finite() && slope_high.is_finite() {
+            let a = slope_low + slope_high - 3.0 * (f_high - f_low) / width
+            let r = a * a - slope_low * slope_high
+            if r >= 0.0 {
+                let e = std.f64.sqrt(r)
+                let c = high - width * (slope_high + e - a) / (slope_high - slope_low + 2.0 * e)
+                if c.is_finite() { next = std.num.clamp(c, low + 0.1 * width, high - 0.1 * width) }
+            }
+        } else { next = low + 0.1 * width }
+        t = next
+    }
+    best
+}
+
+// ---- Newton ----
+
+@derive(Copy, Eq)
+priv enum Inner { Gradients, Cholesky, Gram, Columns }
+
+/// Newton's method. The quadratic model is minimized by conjugate gradients, a Cholesky decomposition, or coordinate descent, which also takes the
+/// absolute values of the coefficients into account. Stops as scikit-learn's Newton solvers do.
+priv fn Glm.newton(q: Glm, move w: Vec<f64>, inner: Inner, tol: f64, max_iter: u64) -> Found needs { learn.Work } fails { orge.Error } {
+    let (p, k) = (q.x.cols(), q.outputs)
+    let eta = q.scores(w)
+    let now = q.local(eta)
+    let f = now.loss + q.penalty(w)
+    if !f.is_finite() { fail orge.error("the loss is not finite at the starting point") }
+    let columns: Option<learn.data.Columns> = if inner == .Columns { .Some(q.x.columns()) } else { .None }
+    let g = q.gradient(w, now.slope)
+    let far = q.distance(w, g)
+    let steps: u64 = 0
+    while steps < max_iter {
+        if far == 0.0 { break }
+        let made: Option<Vec<f64>> = match inner {
+            .Gradients => .Some(q.by_gradients(now, g))
+            .Cholesky => q.by_cholesky(now, g)?
+            .Gram => .Some(q.by_gram(now, g, w, far)?)
+            .Columns => .Some(q.by_columns(now, g, w, far, columns ?? fail orge.error("no columns")))
+        }
+        let slope: f64 = 0.0
+        let d: Vec<f64> = []
+        if move made is .Some(v) {
+            d = v
+            slope = learn.la.dot(g, d)
+            if q.l1 != 0.0 { for i in 0..k * p { slope += q.l1 * ((w[i] + d[i]).abs() - w[i].abs()) } }
+        }
+        if d.len() == 0 || !(slope <= 0.0) {
+            if q.l1 != 0.0 { return Found { coef: w, steps, warnings: ["the Newton solver did not converge: no descent direction"] } }
+            let r = q.lbfgs(w, tol, max_iter - steps - 1)
+            r.steps += steps
+            r.warnings.push("The inner solver of the NewtonSolver stumbled upon a singular or very ill-conditioned Hessian matrix at iteration #${steps + 1}. It resorts to lbfgs instead.")
+            return r
+        }
+        steps += 1
+        let move_by = q.scores(d)
+        let t: f64 = 1.0
+        let accepted = false
+        for _try in 0..30 {
+            let v = w.clone()
+            learn.la.axpy(mut v, t, d)
+            let e = eta.clone()
+            learn.la.axpy(mut e, t, move_by)
+            let l = q.local(e)
+            let f1 = l.loss + q.penalty(v)
+            let good = f1 <= f + 0.00048828125 * t * slope
+            let g1: Vec<f64> = []
+            if !good && f1 <= f + 1.0e-14 * std.num.max(f.abs(), 1.0) {
+                // Below the resolution of the loss: the gradient decides.
+                g1 = q.gradient(v, l.slope)
+                good = q.distance(v, g1) < far
+            }
+            if good {
+                g = if g1.len() == 0 { q.gradient(v, l.slope) } else { g1 }
+                w = v
+                eta = e
+                now = l
+                f = f1
+                far = q.distance(w, g)
+                accepted = true
+                break
+            }
+            t = t / 2.0
+        }
+        if !accepted {
+            // No progress is possible in this arithmetic.
+            if far <= tol || slope.abs() <= 1.0e-13 * std.num.max(f.abs(), 1.0) { break }
+            if q.l1 != 0.0 { return Found { coef: w, steps, warnings: ["the line search of the Newton solver did not converge"] } }
+            let r = q.lbfgs(w, tol, std.num.max(max_iter - steps, 1))
+            r.steps += steps
+            r.warnings.push("The line search of the Newton solver did not converge at iteration #$steps. It resorts to lbfgs instead.")
+            return r
+        }
+        if far <= tol && -slope / 2.0 <= tol { return Found { coef: w, steps } }
+    }
+    let out = Found { coef: w, steps }
+    if far > tol && steps >= max_iter { out.warnings.push(if inner == .Gradients { "newton-cg failed to converge at loss = $f. Increase the number of iterations." } else { "Newton solver did not converge after $steps iterations." }) }
+    out
+}
+
+// The Hessian times `d`.
+priv fn Glm.bend_times(q: Glm, now: Local, d: [f64]) -> Vec<f64> needs { learn.Work } {
+    let (n, k) = (q.y.len(), q.outputs)
+    let v = q.scores(d)
+    if k == 1 { for i in 0..n { v[i] = v[i] * now.bend[i] } } else {
+        for i in 0..n {
+            let mean = learn.la.dot(v[i * k..(i + 1) * k], now.bend[i * k..(i + 1) * k])
+            for c in 0..k { v[i * k + c] = q.s[i] * now.bend[i * k + c] * (v[i * k + c] - mean) }
+        }
+    }
+    q.gradient(d, v)
+}
+
+// Conjugate gradients until the residual is small compared with the gradient, or the curvature vanishes.
+priv fn Glm.by_gradients(q: Glm, now: Local, g: Vec<f64>) -> Vec<f64> needs { learn.Work } {
+    let d = Vec.filled<f64>(g.len(), 0.0)
+    let r: Vec<f64> = [-v for v in g]
+    let dir = r.clone()
+    let size = learn.la.norm1(g)
+    let goal = std.num.min(0.5, std.f64.sqrt(size)) * size
+    let rr = learn.la.dot(r, r)
+    for i in 0..std.num.max(200, 20 * g.len()) {
+        if learn.la.norm1(r) <= goal { break }
+        let h = q.bend_times(now, dir)
+        let curve = learn.la.dot(dir, h)
+        if curve <= 3.0 * std.f64.EPSILON * learn.la.dot(dir, dir) {
+            if i == 0 { return r }
+            break
+        }
+        let a = rr / curve
+        learn.la.axpy(mut d, a, dir)
+        learn.la.axpy(mut r, -a, h)
+        let next = learn.la.dot(r, r)
+        let b = next / rr
+        rr = next
+        for j in 0..r.len() { dir[j] = r[j] + b * dir[j] }
+    }
+    d
+}
+
+// All second derivatives without the penalty, in coordinates where the columns are shifted by `centre`.
+priv fn Glm.hessian(q: Glm, now: Local, centre: [f64]) -> Vec<f64> needs { learn.Work } fails { orge.Error } {
+    let (n, p, k) = (q.y.len(), q.x.cols(), q.outputs)
+    let m = q.size()
+    let h = Vec.filled<f64>(m * m, 0.0)
+    let w = Vec.filled<f64>(n, 0.0)
+    for a in 0..k { for b in a..k {
+        for i in 0..n { w[i] = if k == 1 { now.bend[i] } else if a == b { q.s[i] * now.bend[i * k + a] * (1.0 - now.bend[i * k + a]) } else { q.s[i] * now.bend[i * k + a] * now.bend[i * k + b] } }
+        let total = learn.la.sum(w)
+        if !(total > 0.0) { continue }
+        let sign = if a == b { 1.0 } else { -1.0 }
+        let c = learn.centred.make(q.x, [], 0, w, q.intercept)?
+        let part = c.gram()
+        let mean: Vec<f64> = if q.intercept { [c.offset[j] - centre[j] for j in 0..p] } else { [] }
+        for i in 0..p { for j in 0..p {
+            let v = sign * (part[i * p + j] + if q.intercept { total * mean[i] * mean[j] } else { 0.0 })
+            h[(a * p + i) * m + b * p + j] = v
+            h[(b * p + j) * m + a * p + i] = v
+        } }
+        if !q.intercept { continue }
+        for i in 0..p {
+            let v = sign * total * mean[i]
+            h[(a * p + i) * m + k * p + b] = v
+            h[(b * p + i) * m + k * p + a] = v
+            h[(k * p + b) * m + a * p + i] = v
+            h[(k * p + a) * m + b * p + i] = v
+        }
+        h[(k * p + a) * m + k * p + b] = sign * total
+        h[(k * p + b) * m + k * p + a] = sign * total
+    } }
+    h
+}
+
+priv fn Glm.by_cholesky(q: Glm, now: Local, g: Vec<f64>) -> Option<Vec<f64>> needs { learn.Work } fails { orge.Error } {
+    let (p, k) = (q.x.cols(), q.outputs)
+    if k == 1 {
+        // The centred matrix takes care of the intercept.
+        let total = learn.la.sum(now.bend)
+        if !(total > 0.0) { return .None }
+        let c = learn.centred.make(q.x, [], 0, now.bend, q.intercept)?
+        let h = c.gram()
+        for i in 0..p { h[i * p + i] += q.l2 }
+        let d: Vec<f64> = [-g[j] + if q.intercept { c.offset[j] * g[p] } else { 0.0 } for j in 0..p]
+        let whole = h.clone()
+        if !learn.la.Math.cholesky(mut h, p) || learn.la.condition(whole, h, p) > 1.0e13 { return .None }
+        learn.la.cholesky_solve(h, p, mut d)
+        if q.intercept { d.push(-g[p] / total - learn.la.dot(c.offset, d)) }
+        return .Some(d)
+    }
+    let m = q.size()
+    let h = q.hessian(now, Vec.filled<f64>(p, 0.0))?
+    for i in 0..k * p { h[i * m + i] += q.l2 }
+    // The same change of all classes changes nothing. A penalty on it leaves the solution without such a part.
+    for j in if q.l2 > 0.0 { p } else { 0 }..p + if q.intercept { 1 } else { 0 } {
+        let own: Vec<u64> = [if j < p { a * p + j } else { k * p + a } for a in 0..k]
+        let size: f64 = 0.0
+        for a in own { size += h[a * m + a] / k.to_f64() }
+        for a in own { for b in own { h[a * m + b] += size } }
+    }
+    let whole = h.clone()
+    if !learn.la.Math.cholesky(mut h, m) || learn.la.condition(whole, h, m) > 1.0e13 { return .None }
+    let d: Vec<f64> = [-v for v in g]
+    learn.la.cholesky_solve(h, m, mut d)
+    .Some(d)
+}
+
+// How exactly the quadratic model is minimized: more so the closer the minimum is.
+priv fn aim(far: f64) -> f64 { far * std.num.min(0.1, std.f64.sqrt(far)) }
+
+const PASSES: u64 = 1000
+
+priv fn Glm.by_gram(q: Glm, now: Local, g: Vec<f64>, w: Vec<f64>, far: f64) -> Vec<f64> needs { learn.Work } fails { orge.Error } {
+    let (p, k, m) = (q.x.cols(), q.outputs, q.size())
+    let centre = if q.intercept { q.x.means(q.s) } else { [] }
+    let h = q.hessian(now, centre)?
+    for i in 0..k * p { h[i * m + i] += q.l2 }
+    let slope = g.clone()
+    if q.intercept { for c in 0..k { learn.la.axpy(mut slope[c * p..(c + 1) * p], -g[k * p + c], centre) } }
+    let d = Vec.filled<f64>(m, 0.0)
+    let goal = aim(far)
+    let all = true
+    for _pass in 0..PASSES {
+        let worst: f64 = 0.0
+        for i in 0..m {
+            let bend = h[i * m + i]
+            let by = if i < k * p { q.l1 } else { 0.0 }
+            let own = if i < k * p { w[i] + d[i] } else { 0.0 }
+            if !(bend > 0.0) || (!all && own == 0.0 && by != 0.0) { continue }
+            let next = learn.sag.soft(own * bend - slope[i], by) / bend
+            let change = next - own
+            if change == 0.0 { continue }
+            worst = std.num.max(worst, change.abs() * bend)
+            d[i] = d[i] + change
+            learn.la.axpy(mut slope, change, h[i * m..(i + 1) * m])
+        }
+        if worst <= goal {
+            if all { break }
+            all = true
+        } else { all = false }
+    }
+    if q.intercept { for c in 0..k { d[k * p + c] = d[k * p + c] - learn.la.dot(centre, d[c * p..(c + 1) * p]) } }
+    d
+}
+
+// The same without the matrix of second derivatives: the change of the scores is kept instead. For few rows and many columns.
+priv fn Glm.by_columns(q: Glm, now: Local, g: Vec<f64>, w: Vec<f64>, far: f64, x: learn.data.Columns) -> Vec<f64> needs { learn.Work } {
+    let (n, p, k) = (q.y.len(), q.x.cols(), q.outputs)
+    let bends = learn.la.tasks(p, x.values.len() * k > 100_000, { j =>
+        let out = Vec.filled<f64>(k, 0.0)
+        x.each(j, { i, v => for c in 0..k { out[c] = out[c] + v * v * q.bend_of(now, i, c) } })
+        out
+    })
+    // The changes of the scores and, for several classes, their means under the probabilities.
+    let u = Vec.filled<f64>(n * k, 0.0)
+    let mean = Vec.filled<f64>(if k == 1 { 0 } else { n }, 0.0)
+    let d = Vec.filled<f64>(q.size(), 0.0)
+    let b_bend = Vec.filled<f64>(k, 0.0)
+    if q.intercept { for c in 0..k { for i in 0..n { b_bend[c] = b_bend[c] + q.bend_of(now, i, c) } } }
+    let goal = aim(far)
+    let all = true
+    for _pass in 0..PASSES {
+        let worst: f64 = 0.0
+        for j in 0..p { for c in 0..k {
+            let at = c * p + j
+            let own = w[at] + d[at]
+            let bend = bends[j][c] + q.l2
+            if !(bend > 0.0) || (!all && own == 0.0 && q.l1 != 0.0) { continue }
+            let slope = g[at] + q.l2 * d[at]
+            x.each(j, { i, v => slope += v * q.pull(now, u, mean, i, c) })
+            let next = learn.sag.soft(own * bend - slope, q.l1) / bend
+            let change = next - own
+            if change == 0.0 { continue }
+            worst = std.num.max(worst, change.abs() * bend)
+            d[at] = d[at] + change
+            x.each(j, { i, v =>
+                u[i * k + c] = u[i * k + c] + change * v
+                if k > 1 { mean[i] = mean[i] + now.bend[i * k + c] * change * v }
+            })
+        } }
+        if q.intercept { for c in 0..k {
+            if !(b_bend[c] > 0.0) { continue }
+            let slope = g[k * p + c]
+            for i in 0..n { slope += q.pull(now, u, mean, i, c) }
+            let change = -slope / b_bend[c]
+            worst = std.num.max(worst, slope.abs())
+            d[k * p + c] = d[k * p + c] + change
+            for i in 0..n {
+                u[i * k + c] = u[i * k + c] + change
+                if k > 1 { mean[i] = mean[i] + now.bend[i * k + c] * change }
+            }
+        } }
+        if worst <= goal {
+            if all { break }
+            all = true
+        } else { all = false }
+    }
+    d
+}
+
+@inline
+priv fn Glm.bend_of(q: Glm, now: Local, i: u64, c: u64) -> f64 { if q.outputs == 1 { now.bend[i] } else { q.s[i] * now.bend[i * q.outputs + c] * (1.0 - now.bend[i * q.outputs + c]) } }
+
+// What the changes `u` add to the slope of row `i` for class `c`.
+@inline
+priv fn Glm.pull(q: Glm, now: Local, u: [f64], mean: [f64], i: u64, c: u64) -> f64 {
+    let k = q.outputs
+    if k == 1 { now.bend[i] * u[i] } else { q.s[i] * now.bend[i * k + c] * (u[i * k + c] - mean[i]) }
+}
+
+// ---- Solvers by name ----
+
+/// Minimizes with the solver of scikit-learn's name, starting from `init` or from zero.
+pub fn Glm.solve(q: Glm, solver: str, init: [f64], tol: f64, max_iter: u64, seed: u64) -> Found needs { learn.Work } fails { orge.Error } {
+    if init.len() != 0 && init.len() != q.size() { fail orge.error("Initialization coef is of shape (${init.len()},), expected shape (${q.size()},)") }
+    let w: Vec<f64> = if init.len() != 0 { std.slice.to_vec(init) } else { Vec.filled<f64>(q.size(), 0.0) }
+    let out = match solver {
+        "lbfgs" => q.lbfgs(w, tol, max_iter)
+        "newton-cg" => q.newton(w, .Gradients, tol, max_iter)?
+        "newton-cholesky" => q.newton(w, .Cholesky, tol, max_iter)?
+        "newton-cd-gram" => q.newton(w, .Gram, tol, max_iter)?
+        "newton-cd" => q.newton(w, .Columns, tol, max_iter)?
+        _ => {
+            let r = learn.sag.solve(learn.sag.Problem {
+                x: q.x, offset: [], y: q.y.clone(), classes: q.outputs, weights: q.s.clone(), loss: if q.family == .Binomial { .Logistic } else { .Multinomial },
+                intercept: q.intercept, alpha: q.l2, beta: q.l1, saga: solver == "saga", tol, max_iter, seed,
+            }, w)?
+            Found { coef: r.coef, steps: r.steps, warnings: if r.converged { [] } else { [learn.sag.NOT_CONVERGED.clone()] } }
+        }
+    }
+    // Only differences between the classes matter where nothing is penalized.
+    if q.outputs > 1 {
+        let (p, k) = (q.x.cols(), q.outputs)
+        if q.l1 == 0.0 && q.l2 == 0.0 { for j in 0..p { centre(mut out.coef, [c * p + j for c in 0..k]) } }
+        if q.intercept { centre(mut out.coef, [k * p + c for c in 0..k]) }
+    }
+    out
+}
+
+priv fn centre(mut w: Vec<f64>, at: Vec<u64>) {
+    let mean: f64 = 0.0
+    for i in at { mean += w[i] / at.len().to_f64() }
+    for i in at { w[i] = w[i] - mean }
+}
+
+// ---- Logistic regression ----
+
+priv fn pick(p: learn.param.Params, l1_ratio: f64, d: learn.data.Data) -> str fails { orge.Error } {
+    let s = p.choice("solver", "auto lbfgs liblinear newton-cg newton-cholesky newton-cd newton-cd-gram sag saga")?
+    if s == "auto" { return if l1_ratio == 0.0 { "lbfgs" } else if d.x.rows() >= d.x.cols() { "newton-cd-gram" } else { "newton-cd" } }
+    if l1_ratio > 0.0 && (s == "lbfgs" || s == "newton-cg" || s == "newton-cholesky" || s == "sag") {
+        fail orge.error("Solver '$s' supports only 'l2' penalties with l1_ratio=0, got l1_ratio=$l1_ratio.")
+    }
+    if l1_ratio > 0.0 && l1_ratio < 1.0 && s == "liblinear" {
+        fail orge.error("Only solvers 'newton-cd', 'newton-cd-gram' and 'saga' support elasticnet penalty with 0 < l1_ratio < 1, got solver=$s.")
+    }
+    s
+}
+
+priv struct Classes { classes: Vec<f64>, y: Vec<f64>, weights: Vec<f64>, total: f64 }
+
+priv fn classes_of(p: learn.param.Params, d: learn.data.Data, solver: str) -> Classes fails { orge.Error } {
+    d.x.require_finite()?
+    if d.targets != 1 { fail orge.error("${p.estimator} takes one target") }
+    d.require_positive_weights()?
+    let (codes, classes) = learn.data.encode(d.y, 1, 0)
+    if classes.len() < 2 { fail orge.error("This solver needs samples of at least 2 classes in the data, but the data contains only one class: ${classes[0]}") }
+    if solver == "liblinear" && classes.len() > 2 {
+        fail orge.error("The 'liblinear' solver does not support multiclass classification (n_classes >= 3). Either use another solver or wrap the estimator in a OneVsRestClassifier to keep applying a one-versus-rest scheme.")
+    }
+    let w = learn.data.class_weighted(p, d, true)?
+    if w.len() == 0 { w = d.full_weights() }
+    let total = learn.la.sum(w)
+    if !(total > 0.0) { fail orge.error("the weights add up to zero") }
+    Classes { classes, y: [c.to_f64() for c in codes], weights: w, total }
+}
+
+/// Solves for one penalty. `alpha` weighs the penalty against the sum of the losses.
+priv fn fit_one(x: learn.data.Matrix, c: Classes, solver: str, intercept: bool, alpha: f64, l1_ratio: f64, init: [f64], tol: f64, max_iter: u64, seed: u64) -> Found needs { learn.Work } fails { orge.Error } {
+    let k = if c.classes.len() == 2 { 1 } else { c.classes.len() }
+    let strength = alpha / c.total
+    let (l1, l2) = (strength * l1_ratio, strength * (1.0 - l1_ratio))
+    let family: Family = if k == 1 { .Binomial } else { .Multinomial }
+    let s: Vec<f64> = [w / c.total for w in c.weights]
+    if solver != "liblinear" { return Glm { x, y: c.y.clone(), s, family, outputs: k, intercept, l1, l2 }.solve(solver, init, tol, max_iter, seed)? }
+    // This solver penalizes the intercept like a coefficient of a column of ones.
+    let wide = if intercept { x.with_ones() } else { x.same() }
+    let r = Glm { x: wide, y: c.y.clone(), s, family, outputs: 1, intercept: false, l1, l2 }.solve(if wide.rows() >= wide.cols() { "newton-cd-gram" } else { "newton-cd" }, init, tol, max_iter, seed)?
+    if r.steps >= max_iter && r.warnings.len() != 0 { r.warnings = ["Liblinear failed to converge, increase the number of iterations."] }
+    r
+}
+
+priv fn split(w: Vec<f64>, k: u64, p: u64, intercept: bool) -> learn.model.Linear {
+    learn.model.Linear {
+        outputs: k, coef: std.slice.to_vec(w[0..k * p]), intercept: if intercept { std.slice.to_vec(w[k * p..k * (p + 1)]) } else { Vec.filled<f64>(k, 0.0) },
+        link: if k == 1 { .Sigmoid } else { .Softmax },
+    }
+}
+
+pub fn logistic(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    let alpha = p.num("alpha", 0.0)?
+    let l1_ratio = p.num("l1_ratio", 0.0, 1.0)?
+    if alpha == 0.0 { l1_ratio = 0.0 }
+    if alpha.is_infinite() { fail orge.error("alpha must be finite") }
+    let solver = pick(p, l1_ratio, d)?
+    if alpha == 0.0 && solver == "liblinear" { fail orge.error("Using alpha=0 (C=np.inf) is not supported for the liblinear solver.") }
+    let c = classes_of(p, d, solver)?
+    let intercept = p.flag("fit_intercept")?
+    let r = fit_one(d.x, c, solver, intercept, alpha, l1_ratio, d.init, p.num("tol", 0.0)?, p.count("max_iter")?, p.count("random_state")?)?
+    let k = if c.classes.len() == 2 { 1 } else { c.classes.len() }
+    let m = learn.model.Model.new(p, d, .Linear(split(r.coef, k, d.x.cols(), intercept)))
+    m.classes = [c.classes]
+    m.warnings = r.warnings
+    m.put("n_iter_", [1], [r.steps.to_f64()])
+    m.put_number("solver_$solver", 0.0)
+    m
+}
+
+/// `count` numbers from `10^from` to `10^to` in equal ratios.
+pub fn powers(from: f64, to: f64, count: u64) -> Vec<f64> {
+    [std.f64.pow(10.0, from + if count == 1 { 0.0 } else { (to - from) * i.to_f64() / (count - 1).to_f64() }) for i in 0..count]
+}
+
+pub fn logistic_cv(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    let ratios = p.nums("l1_ratios")?
+    if ratios.len() == 0 { fail orge.error("l1_ratios must be an array-like of numbers between 0 and 1") }
+    let check: f64 = 0.0
+    for r in ratios {
+        if !(r >= 0.0 && r <= 1.0) { fail orge.error("l1_ratios must be an array-like of numbers between 0 and 1; got l1_ratios=${p.text("l1_ratios")}") }
+        if r > 0.0 && (check == 0.0 || r < check) { check = r }
+    }
+    // A whole number is a count, a list or a number with a point is the penalties themselves.
+    let alphas: Vec<f64> = []
+    if try_count(p.text("alphas")) is .Some(n) {
+        if n < 1 { fail orge.error("alphas must be at least 1") }
+        alphas = powers(4.0, -4.0, n)
+    } else { alphas = p.nums("alphas")? }
+    if alphas.len() == 0 { fail orge.error("alphas is empty") }
+    let solver = pick(p, check, d)?
+    for a in alphas {
+        if !(a >= 0.0) || a.is_infinite() { fail orge.error("alphas must be finite and not negative") }
+        if a == 0.0 && solver == "liblinear" { fail orge.error("Using alpha=0 (C=np.inf) is not supported for the liblinear solver.") }
+    }
+    let c = classes_of(p, d, solver)?
+    let intercept = p.flag("fit_intercept")?
+    let (tol, max_iter, seed) = (p.num("tol", 0.0)?, p.count("max_iter")?, p.count("random_state")?)
+    let scoring = if p.is_none("scoring") { "accuracy" } else { p.text("scoring") }
+    let (k, q) = (if c.classes.len() == 2 { 1 } else { c.classes.len() }, d.x.cols())
+    let size = k * (q + if intercept { 1 } else { 0 })
+    let folds = learn.folds.make(p.text("cv"), d, true)?
+    let (nf, nr, na) = (folds.len(), ratios.len(), alphas.len())
+    let (scores, steps) = (Vec.filled<f64>(nf * nr * na, 0.0), Vec.filled<f64>(nf * nr * na, 0.0))
+    let paths: Vec<Vec<f64>> = []
+    let warnings: Vec<str> = []
+    let weighted = d.weights.len() != 0 || !p.is_none("class_weight")
+    let full = d.around(d.x.same())
+    full.folds = []
+    full.init = []
+    if weighted { full.weights = c.weights.clone() }
+    let one = learn.param.Params.of("LogisticRegression")?
+    for f in 0..nf {
+        let (train, held) = (full.select(folds[f].train), full.select(folds[f].held))
+        let w: Vec<f64> = [c.weights[r.to_u64()] for r in folds[f].train]
+        let part = Classes { classes: c.classes.clone(), y: [c.y[r.to_u64()] for r in folds[f].train], total: learn.la.sum(w), weights: w }
+        if !(part.total > 0.0) { fail orge.error("the weights of a fold add up to zero") }
+        for r in 0..nr {
+            let last: Vec<f64> = []
+            for a in 0..na {
+                let found = fit_one(train.x, part, solver, intercept, alphas[a], ratios[r], last, tol, max_iter, seed)?
+                let m = learn.model.Model.new(one, train, .Linear(split(found.coef, k, q, intercept)))
+                m.classes = [c.classes.clone()]
+                let at = (f * nr + r) * na + a
+                scores[at] = learn.metrics.score(m, held, scoring)?
+                steps[at] = found.steps.to_f64()
+                last = found.coef.clone()
+                paths.push(found.coef)
+                for s in found.warnings { if warnings.len() == 0 { warnings.push(s.clone()) } }
+            }
+        }
+    }
+    // The best mean score decides; with refit off, every fold decides on its own and the coefficients are averaged.
+    let refit = p.flag("refit")?
+    let start = Vec.filled<f64>(size, 0.0)
+    let (alpha, ratio) = (0.0f64, 0.0f64)
+    let groups = if refit { 1 } else { nf }
+    for g in 0..groups {
+        let best: (f64, u64, u64) = (-std.f64.INFINITY, 0, 0)
+        for a in 0..na { for r in 0..nr {
+            let sum: f64 = 0.0
+            for f in 0..nf { if refit || f == g { sum += scores[(f * nr + r) * na + a] } }
+            if sum > best.0 { best = (sum, a, r) }
+        } }
+        for f in 0..nf { if refit || f == g { learn.la.axpy(mut start, 1.0 / nf.to_f64(), paths[(f * nr + best.2) * na + best.1]) } }
+        alpha += alphas[best.1] / groups.to_f64()
+        ratio += ratios[best.2] / groups.to_f64()
+    }
+    if refit {
+        let r = fit_one(d.x, c, solver, intercept, alpha, ratio, start, tol, max_iter, seed)?
+        start = r.coef
+        if warnings.len() == 0 { warnings = r.warnings }
+    }
+    let m = learn.model.Model.new(p, d, .Linear(split(start, k, q, intercept)))
+    m.classes = [c.classes]
+    m.warnings = warnings
+    m.put("alphas_", [na], alphas)
+    m.put("l1_ratios_", [nr], ratios)
+    m.put_number("alpha_", alpha)
+    m.put_number("l1_ratio_", ratio)
+    m.put("scores_", [nf, nr, na], scores)
+    m.put("n_iter_", [nf, nr, na], steps)
+    // Every class has its intercept at the end of its row here.
+    let dof = size / k
+    let all: Vec<f64> = []
+    for w in paths { for c in 0..k {
+        learn.la.append(mut all, w[c * q..(c + 1) * q])
+        if intercept { all.push(w[k * q + c]) }
+    } }
+    m.put("coefs_paths_", [nf, nr, na, k, dof], all)
+    m.put_number("solver_$solver", 0.0)
+    m
+}
+
+priv fn try_count(s: str) -> Option<u64> { .Some(std.num.parse_u64(s) catch { _ => return .None }) }
+
+// ---- Regression ----
+
+priv fn family_of(p: learn.param.Params) -> Family fails { orge.Error } {
+    match p.estimator {
+        "PoissonRegressor" => .Log(1.0)
+        "GammaRegressor" => .Log(2.0)
+        _ => {
+            let power = p.num("power")?
+            if power.is_infinite() || (power > 0.0 && power < 1.0) { fail orge.error("no Tweedie distribution has the power $power") }
+            match p.choice("link", "auto identity log")? {
+                "identity" => .Same(power)
+                "log" => .Log(power)
+                _ => if power <= 0.0 { .Same(power) } else { .Log(power) }
+            }
+        }
+    }
+}
+
+priv fn check_targets(f: Family, y: [f64]) fails { orge.Error } {
+    let power = match f { .Log(p) => p, .Same(p) => p, _ => 0.0 }
+    let name = match f {
+        .Same(p) => if p == 0.0 { "HalfSquaredError" } else { "HalfTweedieLossIdentity" }
+        .Log(p) => if p == 1.0 { "HalfPoissonLoss" } else if p == 2.0 { "HalfGammaLoss" } else { "HalfTweedieLoss" }
+        _ => ""
+    }
+    for v in y { if (power >= 1.0 && v < 0.0) || (power >= 2.0 && v == 0.0) { fail orge.error("Some value(s) of y are out of the valid range of the loss '$name'.") } }
+}
+
+pub fn regression(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    let family = family_of(p)?
+    let (alpha, l1_ratio) = (p.num("alpha", 0.0)?, p.num("l1_ratio", 0.0, 1.0)?)
+    if alpha.is_infinite() { fail orge.error("alpha must be finite") }
+    let solver = p.choice("solver", "auto lbfgs newton-cg newton-cholesky newton-cd newton-cd-gram")?
+    if solver == "auto" { solver = if l1_ratio == 0.0 { "lbfgs" } else if d.x.rows() >= d.x.cols() { "newton-cd-gram" } else { "newton-cd" } }
+    if l1_ratio > 0.0 && solver != "newton-cd" && solver != "newton-cd-gram" { fail orge.error("The solver '$solver' does not support l1_ratio > 0; got l1_ratio=$l1_ratio.") }
+    d.x.require_finite()?
+    d.require_positive_weights()?
+    if d.targets != 1 { fail orge.error("${p.estimator} takes one target") }
+    check_targets(family, d.y)?
+    let w = d.full_weights()
+    let total = learn.la.sum(w)
+    if !(total > 0.0) { fail orge.error("the weights add up to zero") }
+    let intercept = p.flag("fit_intercept")?
+    let q = Glm { x: d.x, y: d.y.clone(), s: [v / total for v in w], family, outputs: 1, intercept, l1: alpha * l1_ratio, l2: alpha * (1.0 - l1_ratio) }
+    let init = d.init.clone()
+    if init.len() == 0 {
+        init = Vec.filled<f64>(q.size(), 0.0)
+        let mean = learn.la.dot(q.s, q.y)
+        if intercept { init[q.x.cols()] = if family is .Log(_) { std.f64.ln(mean) } else { mean } }
+    }
+    let r = q.solve(solver, init, p.num("tol", 0.0)?, p.count("max_iter")?, 0)?
+    let c = split(r.coef, 1, d.x.cols(), intercept)
+    c.link = if family is .Log(_) { .Exp } else { .Identity }
+    let m = learn.model.Model.new(p, d, .Linear(c))
+    m.warnings = r.warnings
+    m.put_number("n_iter_", r.steps.to_f64())
+    m.put_number("solver_$solver", 0.0)
+    m
+}
+
+/// The share of the deviance that the model explains: scikit-learn's `score` for these regressors.
+pub fn explained(m: learn.model.Model, d: learn.data.Data) -> f64 needs { learn.Work } fails { orge.Error } {
+    let family = family_of(m.params)?
+    check_targets(family, d.y)?
+    let power = match family { .Log(p) => p, .Same(p) => p, _ => 0.0 }
+    let f = m.predict(d.x)?.values
+    let w = d.full_weights()
+    let mean = learn.la.dot(w, d.y) / learn.la.sum(w)
+    let (left, all) = (0.0f64, 0.0f64)
+    for i in 0..f.len() {
+        left += w[i] * learn.metrics.deviance(power, d.y[i], f[i])
+        all += w[i] * learn.metrics.deviance(power, d.y[i], mean)
+    }
+    1.0 - left / all
+}

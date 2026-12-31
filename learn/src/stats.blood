@@ -1,0 +1,52 @@
+/// Order statistics.
+namespace learn.stats
+
+/// The positions of `x` in ascending order of their values; equal values keep their order.
+pub fn order(x: [f64]) -> Vec<u32> {
+    let out: Vec<u32> = [i.to_u32() for i in 0..x.len()]
+    out.sort_by { a, b => if x[a.to_u64()] < x[b.to_u64()] { .Less } else if x[a.to_u64()] > x[b.to_u64()] { .Greater } else { .Equal } }
+    out
+}
+
+/// The `q` quantile. Without weights it lies between two values in proportion, as NumPy's does. With weights it is the smallest value whose
+/// share of the weight reaches `q`; if the share is exactly `q`, the mean of that value and the next.
+pub fn quantile(x: [f64], w: [f64], q: f64) -> f64 {
+    let n = x.len()
+    if n == 0 { return std.f64.NAN }
+    if w.len() == 0 {
+        let s: Vec<f64> = std.slice.to_vec(x)
+        std.slice.sort_f64(mut s)
+        let at = q * (n - 1).to_f64()
+        let i = std.num.min(at.floor().to_u64(), n - 1)
+        if i + 1 >= n { return s[n - 1] }
+        return s[i] + (at - i.to_f64()) * (s[i + 1] - s[i])
+    }
+    let o = order(x)
+    let total = learn.la.sum(w)
+    let sum: f64 = 0.0
+    for i in 0..n {
+        let r = o[i].to_u64()
+        sum += w[r]
+        if w[r] == 0.0 { continue }
+        if sum > q * total { return x[r] }
+        if sum == q * total {
+            for j in i + 1..n { if w[o[j].to_u64()] > 0.0 { return (x[r] + x[o[j].to_u64()]) / 2.0 } }
+            return x[r]
+        }
+    }
+    x[o[n - 1].to_u64()]
+}
+
+pub fn median(x: [f64]) -> f64 { quantile(x, [], 0.5) }
+
+/// The smallest value with at least the share `q` of the weight up to it, as in scikit-learn's trees and boosting.
+pub fn first_quantile(x: [f64], w: [f64], q: f64) -> f64 {
+    let (o, sum) = (order(x), 0.0f64)
+    let total: f64 = if w.len() == 0 { x.len().to_f64() } else { learn.la.sum(w) }
+    for i in o {
+        let own = if w.len() == 0 { 1.0 } else { w[i.to_u64()] }
+        sum += own
+        if own > 0.0 && sum >= q * total { return x[i.to_u64()] }
+    }
+    if x.len() == 0 { std.f64.NAN } else { x[o[x.len() - 1].to_u64()] }
+}

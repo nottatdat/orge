@@ -1,0 +1,104 @@
+namespace learn.least_tests
+
+fn problem(n: u64, p: u64, targets: u64, seed: u32) -> learn.data.Data fails { orge.Error } {
+    let rng = orge.num.Mt19937.new(seed)
+    let x: Vec<f64> = [rng.unit_f64() * 4.0 - 2.0 + (i % p).to_f64() for i in 0..n * p]
+    let y: Vec<f64> = [rng.unit_f64() * 3.0 + x[i / targets * p] * 2.0 - x[i / targets * p + 1] for i in 0..n * targets]
+    learn.data.Data { x: learn.data.Matrix.dense(x, n, p)?, y, targets }
+}
+
+fn close(a: [f64], b: [f64], by: f64) {
+    assert(a.len() == b.len())
+    for i in 0..a.len() { assert((a[i] - b[i]).abs() <= by * (1.0 + b[i].abs())) }
+}
+
+fn coef(m: learn.model.Model) -> Vec<f64> fails { orge.Error } {
+    let out = m.numbers("coef_")?
+    out.append_copy(m.numbers("intercept_")?)
+    out
+}
+
+test "ridge solvers agree and the gradient is zero" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+        for (n, q) in [(30u64, 5u64), (8u64, 12u64)] {
+            let d = problem(n, q, 2, 1)?
+            d.weights = [1.0 + (i % 3).to_f64() for i in 0..n]
+            let p = learn.param.Params.of("Ridge")?
+            p.set("alpha", "0.7")?
+            p.set("solver", "cholesky")?
+            let first = coef(learn.fit(p, d)?)?
+            for t in 0..2 {
+                let g = Vec.filled<f64>(q + 1, 0.0)
+                for i in 0..n {
+                    let e = d.weights[i] * (learn.la.dot(d.x.row(i), first[t * q..(t + 1) * q]) + first[2 * q + t] - d.y[i * 2 + t])
+                    learn.la.axpy(mut g[0..q], e, d.x.row(i))
+                    g[q] += e
+                }
+                learn.la.axpy(mut g[0..q], 0.7, first[t * q..(t + 1) * q])
+                assert(learn.la.norm_inf(g) < 1.0e-9)
+            }
+            p.set("tol", "1e-14")?
+            p.set("max_iter", "20000")?
+            for s in ["svd", "lsqr", "sparse_cg", "sag", "saga"] {
+                p.set("solver", s)?
+                close(coef(learn.fit(p, d)?)?, first, 1.0e-7)
+            }
+        }
+    } }
+}
+
+test "a weight of two is a repeated row" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(1), learn.la.Math.Own } {
+        let d = problem(20, 4, 1, 3)?
+        let rows: Vec<u32> = [i.to_u32() for i in 0..20]
+        for i in 0..5 { rows.push(i.to_u32()) }
+        let twice = d.select(rows)
+        let heavy = d.around(d.x.same())
+        heavy.weights = [if i < 5 { 2.0 } else { 1.0 } for i in 0..20]
+        for name in ["Ridge", "LinearRegression", "RidgeClassifier"] {
+            let p = learn.param.Params.of(name)?
+            if name == "RidgeClassifier" {
+                heavy.y = [if v > 1.0 { 1.0 } else { 0.0 } for v in d.y]
+                twice.y = [if v > 1.0 { 1.0 } else { 0.0 } for v in twice.y]
+            }
+            close(coef(learn.fit(p, heavy)?)?, coef(learn.fit(p, twice)?)?, 1.0e-10)
+        }
+    } }
+}
+
+test "leave-one-out scores equal refitting without each row" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+        for (n, q) in [(15u64, 4u64), (6u64, 9u64)] {
+            let d = problem(n, q, 1, 5)?
+            d.weights = [1.0 + (i % 2).to_f64() for i in 0..n]
+            let p = learn.param.Params.of("RidgeCV")?
+            p.set("alphas", "0.5")?
+            p.set("store_cv_results", "True")?
+            p.set("scoring", "neg_mean_squared_error")?
+            let kept = learn.fit(p, d)?.numbers("cv_results_")?
+            let one = learn.param.Params.of("Ridge")?
+            one.set("alpha", "0.5")?
+            for i in 0..n {
+                let rest: Vec<u32> = [r.to_u32() for r in 0..n if r != i]
+                let f = learn.fit(one, d.select(rest))?.predict(d.x.select([i.to_u32()]))?
+                close(f.values, [kept[i]], 1.0e-9)
+            }
+        }
+    } }
+}
+
+test "invalid data are refused" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(1), learn.la.Math.Own } {
+        let p = learn.param.Params.of("Ridge")?
+        let d = problem(6, 2, 1, 7)?
+        d.y = [1.0, 2.0]
+        assert(try { learn.fit(p, d)?; false } catch { _ => true })
+        d = problem(6, 2, 1, 7)?
+        d.y[3] = std.f64.NAN
+        assert(try { learn.fit(p, d)?; false } catch { _ => true })
+        d = problem(6, 2, 1, 7)?
+        let m = learn.fit(p, d)?
+        assert(try { m.predict(problem(6, 3, 1, 7)?.x)?; false } catch { _ => true })
+        assert(try { p.set("alhpa", "1")?; false } catch { _ => true })
+    } }
+}

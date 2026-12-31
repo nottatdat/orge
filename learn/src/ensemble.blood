@@ -1,0 +1,272 @@
+/// Bagging and AdaBoost over decision trees and extra-trees.
+namespace learn.ensemble
+
+// The tree estimator inside, with the data in its form.
+priv struct Base { p: learn.param.Params, x: learn.grow.Features, t: learn.grow.Target, classes: Vec<Vec<f64>>, best: bool, alpha: f64, factors: Vec<f64>, seed: u64 }
+
+priv fn base(p: learn.param.Params, d: learn.data.Data, usual: str) -> Base needs { std.tasks.Tasks } fails { orge.Error } {
+    let q = p.inner(usual)?
+    match q.estimator {
+        "DecisionTreeClassifier" | "ExtraTreeClassifier" | "DecisionTreeRegressor" | "ExtraTreeRegressor" => {}
+        _ => fail orge.error("${p.estimator} works with trees only, not with ${q.estimator}")
+    }
+    if q.has("class_weight") != p.estimator.ends_with("Classifier") { fail orge.error("${p.estimator} cannot use ${q.estimator}") }
+    d.require_positive_weights()?
+    if d.weights.len() > 0 { if learn.la.sum(d.weights) <= 0.0 { fail orge.error("all weights are zero") } }
+    let best = q.choice("splitter", "best random")? == "best"
+    let x = learn.forest.features(q, d, best)?
+    let (t, classes) = learn.forest.target(d, q.has("class_weight"))
+    let factors: Vec<f64> = []
+    if q.has("class_weight") { if !q.is_none("class_weight") {
+        let plain = d.around(d.x.same())
+        plain.weights = []
+        factors = learn.data.class_weighted(q, plain)?
+    } }
+    Base { p: q, x, t, classes, best, alpha: q.num("ccp_alpha", 0.0)?, factors, seed: p.count("random_state")? }
+}
+
+// Grows tree `i` with these row weights, on the given columns or all.
+priv fn Base.tree(b: Base, d: learn.data.Data, w: Vec<f64>, columns: Option<Vec<u32>>, i: u64) -> learn.tree.Tree fails { orge.Error } {
+    let weights = w.clone()
+    if b.factors.len() > 0 { for r in 0..weights.len() { weights[r] = weights[r] * b.factors[r] } }
+    let seed = learn.forest.seed_of(learn.forest.tree_seed(b.seed, i), 0)
+    let total = learn.la.sum(weights)
+    let t = learn.tree.Tree { width: 0 }
+    if columns is .Some(c) {
+        let x = b.x.select(c)
+        t = learn.grow.grow(x, b.t, learn.forest.settings(b.p, d, x, b.classes, b.best, total)?, weights, seed)?
+        for k in 0..t.nodes.len() { if t.nodes[k].kind != .Leaf { t.nodes[k].feature = c[t.nodes[k].feature.to_u64()] } }
+    } else { t = learn.grow.grow(b.x, b.t, learn.forest.settings(b.p, d, b.x, b.classes, b.best, total)?, weights, seed)? }
+    if b.alpha > 0.0 { t.pruned(b.alpha) } else { t }
+}
+
+priv fn Base.model(b: Base, p: learn.param.Params, d: learn.data.Data, move trees: Vec<learn.tree.Tree>, move weights: Vec<f64>, how: learn.forest.How) -> learn.model.Model {
+    let m = learn.model.Model.new(p, d, .Trees(learn.forest.Trees { trees, weights, how, categories: learn.forest.known(b.x) }))
+    m.classes = b.classes.clone()
+    m
+}
+
+// ---- Bagging ----
+
+// How the bags are drawn.
+priv struct Bags { rows: u64, cols: u64, boot: bool, boot_cols: bool, k: u64, k_cols: u64, w: Vec<f64>, seed: u64 }
+
+priv fn bags(p: learn.param.Params, d: learn.data.Data, mut warnings: Vec<str>) -> Bags fails { orge.Error } {
+    let (n, cols, boot) = (d.x.rows(), d.x.cols(), p.flag("bootstrap")?)
+    if d.weights.len() > 0 && !boot { warnings.push("When fitting ${p.estimator} with sample_weight it is recommended to use bootstrap=True, got False.") }
+    let k = learn.forest.draws(p, n, d.weights, mut warnings)?
+    if !boot && k > n { fail orge.error("Effective max_samples=$k must be <= n_samples=$n to be able to sample without replacement.") }
+    if !boot && d.weights.len() > 0 {
+        let some: u64 = 0
+        for w in d.weights { if w > 0.0 { some += 1 } }
+        if some < k { fail orge.error("Fewer non-zero weights than samples to draw") }
+    }
+    let k_cols = if p.is_share("max_features") { std.num.max(1, (p.num("max_features", 0.0, 1.0)? * cols.to_f64()).to_u64()) } else { p.count("max_features", 1)? }
+    if k_cols > cols { fail orge.error("max_features must be <= n_features") }
+    Bags { rows: n, cols, boot, boot_cols: p.flag("bootstrap_features")?, k, k_cols, w: d.weights.clone(), seed: p.count("random_state")? }
+}
+
+// The columns and rows of bag `i`.
+priv fn Bags.draw(b: Bags, i: u64) -> (Vec<u32>, Vec<u32>) {
+    let rng = orge.num.Mt19937.new(learn.forest.seed_of(b.seed, 2 * i))
+    let columns = if b.boot_cols { learn.forest.bootstrap(mut rng, b.cols, b.k_cols, []) } else { without(mut rng, b.cols, b.k_cols, []) }
+    (columns, if b.boot { learn.forest.bootstrap(mut rng, b.rows, b.k, b.w) } else { without(mut rng, b.rows, b.k, b.w) })
+}
+
+// Draws `k` of `n` without replacement, one after the other with chances in proportion to the weights (Efraimidis and Spirakis).
+priv fn without(mut rng: orge.num.Mt19937, n: u64, k: u64, w: [f64]) -> Vec<u32> {
+    let ids: Vec<u32> = [i.to_u32() for i in 0..n]
+    if w.len() == 0 {
+        for i in 0..k { ids.swap(i, i + rng.below_eq(n - 1 - i)) }
+        ids.truncate(k)
+        return ids
+    }
+    let late: Vec<f64> = [if v > 0.0 { -std.f64.ln(1.0 - rng.unit_f64()) / v } else { std.f64.INFINITY } for v in w]
+    let o = learn.stats.order(late)
+    o.truncate(k)
+    o
+}
+
+/// The rows that every bag draws.
+pub fn samples(p: learn.param.Params, d: learn.data.Data) -> Vec<Vec<f64>> fails { orge.Error } {
+    let ignored: Vec<str> = []
+    let b = bags(p, d, mut ignored)?
+    [[r.to_f64() for r in b.draw(i).1] for i in 0..p.count("n_estimators", 1)?]
+}
+
+/// `BaggingClassifier` and `BaggingRegressor`. The trees of `old` stay, and only the missing ones are grown.
+pub fn bagging(p: learn.param.Params, d: learn.data.Data, old: Option<learn.model.Model>) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    let classifier = p.estimator == "BaggingClassifier"
+    if classifier && d.targets != 1 { fail orge.error("BaggingClassifier takes one target") }
+    let warnings: Vec<str> = []
+    let b = base(p, d, if classifier { "DecisionTreeClassifier" } else { "DecisionTreeRegressor" })?
+    let g = bags(p, d, mut warnings)?
+    let (count, oob) = (p.count("n_estimators", 1)?, p.flag("oob_score")?)
+    if oob && !g.boot { fail orge.error("Out of bag estimation only available if bootstrap=True") }
+    let trees: Vec<learn.tree.Tree> = []
+    let columns: Vec<f64> = []
+    if old is .Some(o) {
+        if oob { fail orge.error("Out of bag estimate only available if warm_start=False") }
+        if o.features != g.cols || o.classes != b.classes || o.targets != d.targets { fail orge.error("the data does not fit the model to continue") }
+        if o.body is .Trees(t) { trees = t.trees.clone() }
+        columns = o.numbers("estimators_features_")?
+    }
+    let done = trees.len()
+    if done > count { fail orge.error("n_estimators=$count must be larger or equal to len(estimators_)=$done when warm_start==True") }
+    if done == count { warnings.push("Warm-start fitting without increasing n_estimators does not fit new trees.") }
+    let made = learn.la.tasks(count - done, true, { k => bag(b, g, d, done + k) })
+    for t in move made { match move t {
+        .Ok(v) => trees.push(v)
+        .Err(e) => fail e
+    } }
+    let held = learn.forest.Held.of(if oob { g.rows } else { 0 }, trees[0].width)
+    for i in done..count {
+        let (c, r) = g.draw(i)
+        for v in c { columns.push(v.to_f64()) }
+        if !oob { continue }
+        let seen = Vec.filled<bool>(g.rows, false)
+        for v in r { seen[v.to_u64()] = true }
+        let (row, t) = (Vec.filled<f32>(g.cols, 0.0f32), learn.forest.Trees { trees: [], categories: learn.forest.known(b.x) })
+        for v in 0..g.rows { if !seen[v] {
+            t.fill(d.x, v, mut row)
+            let (at, w) = (trees[i].leaf(row), trees[i].width)
+            held.add(v, trees[i].value[at * w..(at + 1) * w])
+        } }
+    }
+    let m = b.model(p, d, move trees, [], .Mean)
+    m.warnings = warnings
+    if oob { held.put(mut m, d.y, b.t.codes)? }
+    m.put("estimators_features_", [count, columns.len() / count], columns)
+    m
+}
+
+priv fn bag(b: Base, g: Bags, d: learn.data.Data, i: u64) -> Result<learn.tree.Tree, orge.Error> {
+    let (columns, rows) = g.draw(i)
+    let w = Vec.filled<f64>(g.rows, 0.0)
+    for r in rows { w[r.to_u64()] = w[r.to_u64()] + 1.0 }
+    let whole = !g.boot_cols && g.k_cols == g.cols
+    let t = b.tree(d, w, if whole { .None } else { .Some(columns) }, i) catch { e => return .Err(e) }
+    .Ok(t)
+}
+
+// ---- AdaBoost ----
+
+// Weights that add up to 1 and are not too small, except for rows without a weight.
+priv fn settled(mut w: Vec<f64>, given: Vec<f64>) {
+    for i in 0..w.len() { w[i] = if given[i] == 0.0 { 0.0 } else { std.num.max(w[i], std.f64.EPSILON) } }
+}
+
+// What a round of boosting leaves behind.
+priv struct Rounds { trees: Vec<learn.tree.Tree>, weights: Vec<f64>, errors: Vec<f64>, warnings: Vec<str> }
+
+// The predictions of a tree for all rows of the training data.
+priv fn predictions(b: Base, d: learn.data.Data, t: learn.tree.Tree) -> Vec<f64> needs { learn.Work } fails { orge.Error } {
+    let one = learn.model.Model.new(b.p, d, .Trees(learn.forest.Trees { trees: [t.clone()], categories: learn.forest.known(b.x) }))
+    one.classes = b.classes.clone()
+    one.predict(d.x)?.values.clone()
+}
+
+/// `AdaBoostClassifier`: the SAMME algorithm. Rows that a tree gets wrong weigh more for the next one.
+pub fn ada_classifier(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    if d.targets != 1 { fail orge.error("AdaBoostClassifier takes one target") }
+    let q = p.clone()
+    // Without another wish, trees have one split.
+    if q.is_none("estimator") && !q.has("estimator__max_depth") { q.set("estimator__max_depth", "1")? }
+    let b = base(q, d, "DecisionTreeClassifier")?
+    let (count, rate, classes) = (p.count("n_estimators", 1)?, p.num("learning_rate", 0.0)?, b.classes[0].len().to_f64())
+    let given = d.full_weights()
+    let w = given.clone()
+    let whole = learn.la.sum(w)
+    learn.la.scale(mut w, 1.0 / whole)
+    let r = Rounds { trees: [], weights: [], errors: [], warnings: [] }
+    for i in 0..count {
+        settled(mut w, given)
+        let t = b.tree(d, w, .None, i)?
+        let f = predictions(b, d, t)?
+        let (wrong, sum) = (0.0f64, learn.la.sum(w))
+        for k in 0..w.len() { if f[k] != d.y[k] { wrong += w[k] } }
+        let error = wrong / sum
+        if error > 0.0 && error >= 1.0 - 1.0 / classes {
+            if i == 0 { fail orge.error("BaseClassifier in AdaBoostClassifier ensemble is worse than random, ensemble can not be fit.") }
+            break
+        }
+        r.trees.push(t)
+        r.errors.push(error)
+        if error <= 0.0 {
+            r.weights.push(1.0)
+            break
+        }
+        let a = rate * (std.f64.ln((1.0 - error) / error) + std.f64.ln(classes - 1.0))
+        r.weights.push(a)
+        if i + 1 == count { break }
+        for k in 0..w.len() { if f[k] != d.y[k] { w[k] = w[k] * std.f64.exp(a) } }
+        if !r.next(mut w, i) { break }
+    }
+    r.model(b, q, d, count, .Vote)
+}
+
+// Scales the weights for the next round, if there can be one.
+priv fn Rounds.next(mut r: Rounds, mut w: Vec<f64>, i: u64) -> bool {
+    let sum = learn.la.sum(w)
+    if !sum.is_finite() {
+        r.warnings.push("Sample weights have reached infinite values, at iteration $i, causing overflow. Iterations stopped. Try lowering the learning rate.")
+        return false
+    }
+    if sum <= 0.0 { return false }
+    learn.la.scale(mut w, 1.0 / sum)
+    true
+}
+
+priv fn Rounds.model(r: Rounds, b: Base, p: learn.param.Params, d: learn.data.Data, count: u64, how: learn.forest.How) -> learn.model.Model {
+    let m = b.model(p, d, r.trees.clone(), r.weights.clone(), how)
+    m.warnings = r.warnings.clone()
+    m.put("estimator_weights_", [count], [if i < r.trees.len() { r.weights[i] } else { 0.0 } for i in 0..count])
+    m.put("estimator_errors_", [count], [if i < r.trees.len() { r.errors[i] } else { 1.0 } for i in 0..count])
+    m
+}
+
+/// `AdaBoostRegressor`: the AdaBoost.R2 algorithm. Every tree learns from rows drawn by weight, and the prediction is a weighted median.
+pub fn ada_regressor(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    if d.targets != 1 { fail orge.error("AdaBoostRegressor takes one target") }
+    let q = p.clone()
+    if q.is_none("estimator") && !q.has("estimator__max_depth") { q.set("estimator__max_depth", "3")? }
+    let b = base(q, d, "DecisionTreeRegressor")?
+    let (count, rate, loss) = (p.count("n_estimators", 1)?, p.num("learning_rate", 0.0)?, p.choice("loss", "linear square exponential")?)
+    let (given, n) = (d.full_weights(), d.y.len())
+    let w = given.clone()
+    let whole = learn.la.sum(w)
+    learn.la.scale(mut w, 1.0 / whole)
+    let r = Rounds { trees: [], weights: [], errors: [], warnings: [] }
+    for i in 0..count {
+        settled(mut w, given)
+        let rng = orge.num.Mt19937.new(learn.forest.seed_of(b.seed, 2 * i))
+        let drawn = Vec.filled<f64>(n, 0.0)
+        for k in learn.forest.bootstrap(mut rng, n, n, w) { drawn[k.to_u64()] = drawn[k.to_u64()] + 1.0 }
+        let t = b.tree(d, drawn, .None, i)?
+        let f = predictions(b, d, t)?
+        let e: Vec<f64> = [if w[k] > 0.0 { (f[k] - d.y[k]).abs() } else { 0.0 } for k in 0..n]
+        let top = learn.la.norm_inf(e)
+        if top > 0.0 { learn.la.scale(mut e, 1.0 / top) }
+        for k in 0..n { e[k] = if loss == "square" { e[k] * e[k] } else if loss == "exponential" { 1.0 - std.f64.exp(-e[k]) } else { e[k] } }
+        let error = learn.la.dot(w, e)
+        // The first tree stays in any case, with no weight if it is as bad as this.
+        if error >= 0.5 && i > 0 { break }
+        r.trees.push(t)
+        if error >= 0.5 {
+            r.weights.push(0.0)
+            r.errors.push(1.0)
+            break
+        }
+        r.errors.push(std.num.max(error, 0.0))
+        if error <= 0.0 {
+            r.weights.push(1.0)
+            break
+        }
+        let beta = error / (1.0 - error)
+        r.weights.push(rate * std.f64.ln(1.0 / beta))
+        if i + 1 == count { break }
+        for k in 0..n { if w[k] > 0.0 { w[k] = w[k] * std.f64.pow(beta, (1.0 - e[k]) * rate) } }
+        if !r.next(mut w, i) { break }
+    }
+    r.model(b, q, d, count, .Median)
+}

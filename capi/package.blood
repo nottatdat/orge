@@ -1,6 +1,6 @@
 Package {
     name: "orge-c"
     version: "0.1.0"
-    deps: [Dep { name: "orge" }]
-    ffi: Ffi { symbols: ["orge_*"] }
+    deps: [Dep { name: "orge" }, Dep { name: "orge-learn" }]
+    ffi: Ffi { symbols: ["orge_*", "ol_*", "@indirect"] }
 }

@@ -1,0 +1,385 @@
+/// The C interface of orge-learn: data, estimators by name, fitted attributes and predictions.
+///
+/// - Features are `rows * cols` values, row by row, with `indptr` empty; or compressed sparse rows: row `i` has the entries `indptr[i]` to `indptr[i + 1]`, the others are zeros.
+///   The functions that end with `_lent` read them in the caller's memory, which must not change during the call. Nothing keeps a reference to it afterwards.
+///   The functions without that ending use the copy in a data handle from `ol_data_dense` or `ol_data_csr`.
+/// - Data, models and arrays are handles; 0 is never a valid one. Free each with `ol_free`.
+/// - Functions that can fail return 0 and write a message that ends with a zero byte to `error`.
+/// - Texts are UTF-8 with a length. Functions that write text or numbers return the length they need, and write nothing if the room is too small.
+/// - `backend` has the addresses of a BLAS and LAPACK library in the order of [[orge_learn_c.blas.COUNT]], for matrix products and factorizations. With none, our own kernels do that work.
+///   The functions must be those of LAPACK's reference interface with 32-bit integers; a wrong address crashes the program.
+/// - A handle serves one call at a time.
+namespace orge_learn_c
+
+/// Targets, weights, start values and folds, and a copy of the features if the caller does not lend them.
+priv struct Data {
+    values: Vec<f64> = [], indptr: Vec<u64> = [], indices: Vec<u32> = [], rows: u64 = 0, cols: u64 = 0,
+    y: Vec<f64> = [], targets: u64 = 1, weights: Vec<f64> = [], init: Vec<f64> = [], folds: Vec<learn.folds.Fold> = []
+}
+/// Features in memory of the caller.
+priv struct Lent { values: [f64], indptr: [u64], indices: [u32], rows: u64, cols: u64 }
+priv struct Fitted { m: learn.model.Model }
+priv struct Numbers { a: learn.model.Array }
+
+priv fn say(message: str, mut error: [u8]) {
+    if error.len() == 0 { return }
+    let n = std.num.min(message.len(), error.len() - 1)
+    for i in 0..n { error[i] = message.byte(i) }
+    error[n] = 0
+}
+
+priv fn text_of(x: [u8]) -> str fails { orge.Error } { std.slice.to_vec(x).to_str() catch { _ => fail orge.error("the text is not UTF-8") } }
+
+const GONE: str = "invalid handle, or in use by another call"
+
+priv fn keep<T: std.Portable + std.Storable>(move x: T, mut error: [u8]) -> u64 {
+    match move std.hot.try_box_new_shared(move x) {
+        .Ok(h) => h
+        .Err(_) => {
+            say("too many handles", mut error)
+            0
+        }
+    }
+}
+
+priv fn write(text: str, mut out: [u8]) -> u64 {
+    if out.len() >= text.len() { for i in 0..text.len() { out[i] = text.byte(i) } }
+    text.len()
+}
+
+/// A handle without features, for the functions that end with `_lent`.
+@export("ol_data")
+pub fn data(mut error: [u8]) -> u64 { keep(Data {}, mut error) }
+
+/// A handle with a copy of `rows * cols` values, row by row.
+@export("ol_data_dense")
+pub fn data_dense(values: [f64], rows: u64, cols: u64, mut error: [u8]) -> u64 { copied(values, [], [], rows, cols, mut error) }
+
+/// A handle with a copy of compressed sparse rows.
+@export("ol_data_csr")
+pub fn data_csr(indptr: [u64], indices: [u32], values: [f64], cols: u64, mut error: [u8]) -> u64 {
+    if indptr.len() == 0 {
+        say("CSR row pointers must start with 0", mut error)
+        return 0
+    }
+    copied(values, indptr, indices, indptr.len() - 1, cols, mut error)
+}
+
+priv fn copied(values: [f64], indptr: [u64], indices: [u32], rows: u64, cols: u64, mut error: [u8]) -> u64 {
+    let _ = learn.data.Matrix.lend(values, indptr, indices, rows, cols, false) catch { e => {
+        say(e.message, mut error)
+        return 0
+    } }
+    keep(Data { values: std.slice.to_vec(values), indptr: std.slice.to_vec(indptr), indices: std.slice.to_vec(indices), rows, cols }, mut error)
+}
+
+// The data of a handle, with its own features or those of the caller. Without `look`, NaN and infinities are not searched for yet.
+priv fn Data.with(d: Data, x: Option<Lent>, look: bool = true) -> learn.data.Data fails { orge.Error } {
+    let m = if x is .Some(l) { learn.data.Matrix.lend(l.values, l.indptr, l.indices, l.rows, l.cols, look)? } else { learn.data.Matrix.lend(d.values, d.indptr, d.indices, d.rows, d.cols, look)? }
+    learn.data.Data { x: m, y: d.y.clone(), targets: d.targets, weights: d.weights.clone(), init: d.init.clone(), folds: d.folds.clone() }
+}
+
+/// Sets `y` (`cols` targets per row), `weight` or `init`. `fold` adds a fold: `cols` rows to train on, then the rows to test on.
+@export("ol_data_set")
+pub fn data_set(data: u64, name: [u8], values: [f64], cols: u64, mut error: [u8]) -> i32 {
+    let d = std.hot.try_box_take<Data>(data) ?? {
+        say(GONE, mut error)
+        return 0
+    }
+    let r = set(mut d, name, values, cols) catch { e => {
+        say(e.message, mut error)
+        0
+    } }
+    let _ = std.hot.try_box_put(data, move d)
+    r
+}
+
+priv fn set(mut d: Data, name: [u8], values: [f64], cols: u64) -> i32 fails { orge.Error } {
+    let v = std.slice.to_vec(values)
+    match text_of(name)? {
+        "y" => {
+            d.y = v
+            d.targets = cols
+        }
+        "weight" => d.weights = v
+        "init" => d.init = v
+        "fold" => {
+            if cols > v.len() { fail orge.error("a fold has fewer rows than it says") }
+            for x in v { if !(x >= 0.0 && x < 4294967295.0) { fail orge.error("a fold names row $x") } }
+            d.folds.push(learn.folds.Fold { train: [v[i].to_u32() for i in 0..cols], held: [v[i].to_u32() for i in cols..v.len()] })
+        }
+        _ => fail orge.error("unknown field `${text_of(name)?}`")
+    }
+    1
+}
+
+/// Trains an estimator. `params` has one `name=value` per line, with scikit-learn's names. `threads` 0 means all.
+/// `old` is 0 or a model to continue, which stays as it is.
+@export("ol_fit")
+pub fn fit(estimator: [u8], params: [u8], data: u64, old: u64, threads: u64, mut error: [u8]) -> u64 {
+    provide { std.Unsafe } { provide { std.tasks.PoolTasks, orge.Threads(threads), orge_learn_c.blas.Lib, orge_learn_c.blas.Library([], false) } { fitted(estimator, params, .None, data, old, threads, mut error) } }
+}
+
+/// `ol_fit` with features of the caller.
+@export("ol_fit_lent")
+pub fn fit_lent(estimator: [u8], params: [u8], values: [f64], indptr: [u64], indices: [u32], rows: u64, cols: u64, data: u64, old: u64, threads: u64, backend: [u64], mut error: [u8]) -> u64 {
+    provide { std.Unsafe } { provide { std.tasks.PoolTasks, orge.Threads(threads), orge_learn_c.blas.Lib, orge_learn_c.blas.Library(std.slice.to_vec(backend), threads != 1) } { fitted(estimator, params, .Some(Lent { values, indptr, indices, rows, cols }), data, old, threads, mut error) } }
+}
+
+priv fn fitted(estimator: [u8], params: [u8], x: Option<Lent>, data: u64, old: u64, threads: u64, mut error: [u8]) -> u64 needs { learn.Work } {
+    let from: Option<learn.model.Model> = .None
+    if old != 0 {
+        from = std.hot.try_with_box<Fitted, Option<learn.model.Model>>(old, { f => .Some(f.m.clone()) }) ?? {
+            say(GONE, mut error)
+            return 0
+        }
+    }
+    let d = std.hot.try_box_take<Data>(data) ?? {
+        say(GONE, mut error)
+        return 0
+    }
+    let made: Option<learn.model.Model> = .None
+    made = train(estimator, params, d, x, from) catch { e => {
+        say(e.message, mut error)
+        .None
+    } }
+    let _ = std.hot.try_box_put(data, move d)
+    if move made is .Some(m) { keep(Fitted { m }, mut error) } else { 0 }
+}
+
+priv fn train(estimator: [u8], params: [u8], d: Data, x: Option<Lent>, old: Option<learn.model.Model>) -> Option<learn.model.Model> needs { learn.Work } fails { orge.Error } {
+    .Some(learn.fit(learn.param.Params.read(text_of(estimator)?, text_of(params)?)?, d.with(x)?, old)?)
+}
+
+/// What an estimator would do with the data, without the model: `samples` for the rows that every part of an ensemble draws, one row of the result per part;
+/// `weights` for the weights of the rows with those of their classes; `pruning_path` for the penalties and impurities of cost-complexity pruning, two rows.
+@export("ol_ask")
+pub fn ask(what: [u8], estimator: [u8], params: [u8], data: u64, mut error: [u8]) -> u64 {
+    provide { std.tasks.PoolTasks, orge.Threads(1) } { asked(what, estimator, params, .None, data, mut error) }
+}
+
+/// `ol_ask` with features of the caller.
+@export("ol_ask_lent")
+pub fn ask_lent(what: [u8], estimator: [u8], params: [u8], values: [f64], indptr: [u64], indices: [u32], rows: u64, cols: u64, data: u64, mut error: [u8]) -> u64 {
+    provide { std.tasks.PoolTasks, orge.Threads(1) } { asked(what, estimator, params, .Some(Lent { values, indptr, indices, rows, cols }), data, mut error) }
+}
+
+priv fn asked(what: [u8], estimator: [u8], params: [u8], x: Option<Lent>, data: u64, mut error: [u8]) -> u64 needs { std.tasks.Tasks } {
+    let d = std.hot.try_box_take<Data>(data) ?? {
+        say(GONE, mut error)
+        return 0
+    }
+    let made = answer(what, estimator, params, d, x) catch { e => {
+        say(e.message, mut error)
+        .None
+    } }
+    let _ = std.hot.try_box_put(data, move d)
+    if move made is .Some(a) { keep(Numbers { a }, mut error) } else { 0 }
+}
+
+priv fn answer(what: [u8], estimator: [u8], params: [u8], own: Data, x: Option<Lent>) -> Option<learn.model.Array> needs { std.tasks.Tasks } fails { orge.Error } {
+    let d = own.with(x)?
+    let p = learn.param.Params.read(text_of(estimator)?, text_of(params)?)?
+    d.check()?
+    let rows: Vec<Vec<f64>> = match text_of(what)? {
+        "samples" | "weights" => if p.estimator.starts_with("Bagging") { learn.ensemble.samples(p, d)? } else { learn.forest.ask(text_of(what)?, p, d)? }
+        "pruning_path" => {
+            let path = learn.forest.pruning_path(p, d)?
+            [path.alphas, path.impurities]
+        }
+        _ => fail orge.error("unknown question `${text_of(what)?}`")
+    }
+    let values: Vec<f64> = []
+    for r in rows { learn.la.append(mut values, r) }
+    .Some(learn.model.Array { shape: [rows.len(), rows[0].len()], values })
+}
+
+/// The rules of a tree as text: names of the features and classes separated by line ends, or none. Returns the length, or 0 with a message.
+@export("ol_model_rules")
+pub fn model_rules(model: u64, features: [u8], classes: [u8], max_depth: u64, spacing: u64, decimals: u64, weights: i32, mut out: [u8], mut error: [u8]) -> u64 {
+    let m = std.hot.try_with_box<Fitted, learn.model.Model>(model, { f => f.m.clone() }) ?? {
+        say(GONE, mut error)
+        return 0
+    }
+    let layout = learn.export.Layout { max_depth, spacing: std.num.min(spacing, 100), decimals: std.num.min(decimals, 18).to_u8(), show_weights: weights != 0 }
+    let s = learn.export.rules(m, names(features) catch { _ => [] }, names(classes) catch { _ => [] }, layout) catch { e => {
+        say(e.message, mut error)
+        return 0
+    } }
+    write(s, mut out)
+}
+
+priv fn names(x: [u8]) -> Vec<str> fails { orge.Error } {
+    if x.len() == 0 { return [] }
+    [s.clone() for s in text_of(x)?.split("\n")]
+}
+
+/// Copies the bytes of the model's file and returns their number.
+@export("ol_model_save")
+pub fn model_save(model: u64, mut out: [u8]) -> u64 {
+    let b = std.hot.try_with_box<Fitted, Vec<u8>>(model, { f => learn.file.write(f.m) }) ?? return 0
+    if out.len() >= b.len() { let _ = std.slice.copy_from(mut out[0..b.len()], b) }
+    b.len()
+}
+
+/// The model in the bytes of a file.
+@export("ol_model_load")
+pub fn model_load(bytes: [u8], mut error: [u8]) -> u64 {
+    let m = learn.file.read(std.slice.to_vec(bytes)) catch { e => {
+        say(e.message, mut error)
+        return 0
+    } }
+    keep(Fitted { m }, mut error)
+}
+
+/// Part `i` of an ensemble as a model of its own.
+@export("ol_model_part")
+pub fn model_part(model: u64, i: u64, mut error: [u8]) -> u64 {
+    let m = std.hot.try_box_take<Fitted>(model) ?? {
+        say(GONE, mut error)
+        return 0
+    }
+    let made: Option<learn.model.Model> = .None
+    made = part(m.m, i) catch { e => {
+        say(e.message, mut error)
+        .None
+    } }
+    let _ = std.hot.try_box_put(model, move m)
+    if move made is .Some(p) { keep(Fitted { m: p }, mut error) } else { 0 }
+}
+
+priv fn part(m: learn.model.Model, i: u64) -> Option<learn.model.Model> fails { orge.Error } { .Some(learn.forest.part(m, i)?) }
+
+/// Predictions of a kind (`predict`, `decision`, `proba`, ...) as an array.
+@export("ol_predict")
+pub fn predict(model: u64, kind: [u8], data: u64, threads: u64, mut error: [u8]) -> u64 {
+    let d = std.hot.try_box_take<Data>(data) ?? {
+        say(GONE, mut error)
+        return 0
+    }
+    let a = provide { std.Unsafe } { provide { std.tasks.PoolTasks, orge.Threads(threads), orge_learn_c.blas.Lib, orge_learn_c.blas.Library([], false) } { predicted(model, kind, d, .None, threads, mut error) } }
+    let _ = std.hot.try_box_put(data, move d)
+    a
+}
+
+/// `ol_predict` with features of the caller.
+@export("ol_predict_lent")
+pub fn predict_lent(model: u64, kind: [u8], values: [f64], indptr: [u64], indices: [u32], rows: u64, cols: u64, threads: u64, backend: [u64], mut error: [u8]) -> u64 {
+    provide { std.Unsafe } { provide { std.tasks.PoolTasks, orge.Threads(threads), orge_learn_c.blas.Lib, orge_learn_c.blas.Library(std.slice.to_vec(backend), threads != 1) } { predicted(model, kind, Data {}, .Some(Lent { values, indptr, indices, rows, cols }), threads, mut error) } }
+}
+
+priv fn predicted(model: u64, kind: [u8], d: Data, x: Option<Lent>, threads: u64, mut error: [u8]) -> u64 needs { learn.Work } {
+    let m = std.hot.try_box_take<Fitted>(model) ?? {
+        say(GONE, mut error)
+        return 0
+    }
+    let made: Option<learn.model.Array> = .None
+    made = guess(m.m, kind, d, x) catch { e => {
+        say(e.message, mut error)
+        .None
+    } }
+    let _ = std.hot.try_box_put(model, move m)
+    if move made is .Some(a) { keep(Numbers { a }, mut error) } else { 0 }
+}
+
+priv fn guess(m: learn.model.Model, kind: [u8], d: Data, x: Option<Lent>) -> Option<learn.model.Array> needs { learn.Work } fails { orge.Error } {
+    .Some(m.predict(d.with(x, false)?.x, text_of(kind)?)?)
+}
+
+/// The score of a model on data (`None` for the usual one, or a scorer's name) as an array of one number.
+@export("ol_score")
+pub fn score(model: u64, scoring: [u8], data: u64, threads: u64, mut error: [u8]) -> u64 {
+    provide { std.Unsafe } { provide { std.tasks.PoolTasks, orge.Threads(threads), orge_learn_c.blas.Lib, orge_learn_c.blas.Library([], false) } { scored(model, scoring, .None, data, threads, mut error) } }
+}
+
+/// `ol_score` with features of the caller.
+@export("ol_score_lent")
+pub fn score_lent(model: u64, scoring: [u8], values: [f64], indptr: [u64], indices: [u32], rows: u64, cols: u64, data: u64, threads: u64, backend: [u64], mut error: [u8]) -> u64 {
+    provide { std.Unsafe } { provide { std.tasks.PoolTasks, orge.Threads(threads), orge_learn_c.blas.Lib, orge_learn_c.blas.Library(std.slice.to_vec(backend), threads != 1) } { scored(model, scoring, .Some(Lent { values, indptr, indices, rows, cols }), data, threads, mut error) } }
+}
+
+priv fn scored(model: u64, scoring: [u8], x: Option<Lent>, data: u64, threads: u64, mut error: [u8]) -> u64 needs { learn.Work } {
+    let m = std.hot.try_box_take<Fitted>(model) ?? {
+        say(GONE, mut error)
+        return 0
+    }
+    let made: Option<f64> = .None
+    if move std.hot.try_box_take<Data>(data) is .Some(d) {
+        made = rate(m.m, scoring, d, x) catch { e => {
+            say(e.message, mut error)
+            .None
+        } }
+        let _ = std.hot.try_box_put(data, move d)
+    } else { say(GONE, mut error) }
+    let _ = std.hot.try_box_put(model, move m)
+    if made is .Some(v) { keep(Numbers { a: learn.model.Array { shape: [], values: [v] } }, mut error) } else { 0 }
+}
+
+priv fn rate(m: learn.model.Model, scoring: [u8], d: Data, x: Option<Lent>) -> Option<f64> needs { learn.Work } fails { orge.Error } {
+    .Some(learn.score(m, d.with(x)?, text_of(scoring)?)?)
+}
+
+/// Replaces the coefficients of a linear model.
+@export("ol_model_set")
+pub fn model_set(model: u64, coef: [f64], intercept: [f64], mut error: [u8]) -> i32 {
+    let m = std.hot.try_box_take<Fitted>(model) ?? {
+        say(GONE, mut error)
+        return 0
+    }
+    let done: i32 = 1
+    m.m.set_linear(std.slice.to_vec(coef), std.slice.to_vec(intercept)) catch { e => {
+        say(e.message, mut error)
+        done = 0
+    } }
+    let _ = std.hot.try_box_put(model, move m)
+    done
+}
+
+/// A fitted attribute as an array; 0 without a message if the model has none of that name.
+@export("ol_model_fact")
+pub fn model_fact(model: u64, name: [u8], mut error: [u8]) -> u64 {
+    let wanted = text_of(name) catch { _ => return 0 }
+    let a = std.hot.try_with_box<Fitted, Option<learn.model.Array>>(model, { f => f.m.fact(wanted) }) ?? {
+        say(GONE, mut error)
+        return 0
+    }
+    if move a is .Some(x) { keep(Numbers { a: x }, mut error) } else { 0 }
+}
+
+/// The text `what` of a model: `facts` or `warnings`, one per line.
+@export("ol_model_text")
+pub fn model_text(model: u64, what: [u8], mut out: [u8]) -> u64 {
+    let wanted = text_of(what) catch { _ => return 0 }
+    let s = std.hot.try_with_box<Fitted, str>(model, { f => match wanted {
+        "facts" => std.text.join(f.m.fact_names(), "\n")
+        "warnings" => std.text.join(f.m.warnings, "\n")
+        _ => ""
+    } }) ?? return 0
+    write(s, mut out)
+}
+
+/// Copies the shape of an array and returns the number of dimensions.
+@export("ol_array_shape")
+pub fn array_shape(array: u64, mut out: [u64]) -> u64 {
+    let s = std.hot.try_with_box<Numbers, Vec<u64>>(array, { n => n.a.shape.clone() }) ?? return 0
+    if out.len() >= s.len() { for i in 0..s.len() { out[i] = s[i] } }
+    s.len()
+}
+
+/// Copies the values of an array and returns their number.
+@export("ol_array_values")
+pub fn array_values(array: u64, mut out: [f64]) -> u64 {
+    let v = std.hot.try_box_take<Numbers>(array) ?? return 0
+    let n = v.a.values.len()
+    if out.len() >= n { let _ = std.slice.copy_from(mut out[0..n], v.a.values) }
+    let _ = std.hot.try_box_put(array, move v)
+    n
+}
+
+/// Frees data, a model or an array.
+@export("ol_free")
+pub fn free(handle: u64) {
+    if std.hot.try_box_drop<Data>(handle) { return }
+    if std.hot.try_box_drop<Fitted>(handle) { return }
+    let _ = std.hot.try_box_drop<Numbers>(handle)
+}

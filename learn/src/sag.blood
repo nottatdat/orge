@@ -1,0 +1,206 @@
+/// SAG and SAGA: stochastic solvers that remember the last gradient of every row and converge to the exact optimum.
+/// The update rules and the postponed steps for sparse data follow scikit-learn's `_sag_fast` (BSD-3-Clause, see NOTICE).
+namespace learn.sag
+
+pub const NOT_CONVERGED: str = "The max_iter was reached which means the coef_ did not converge"
+
+@derive(Copy, Eq)
+pub enum Loss { Squared, Logistic, Multinomial }
+
+/// Minimizes `sum_i s_i loss(y_i, x_i w + b) + alpha / 2 |w|^2 + beta |w|_1`.
+pub struct Problem {
+    x: view learn.data.Matrix
+    /// Subtracted from every row of dense data; empty for nothing.
+    offset: Vec<f64>
+    /// Numbers for the squared loss, 0 or 1 for the logistic one, class numbers for the multinomial one.
+    y: Vec<f64>
+    classes: u64
+    weights: Vec<f64>
+    loss: Loss
+    intercept: bool
+    alpha: f64
+    beta: f64
+    saga: bool
+    tol: f64
+    max_iter: u64
+    seed: u64
+}
+
+/// `coef` has a row of coefficients per class, then the intercepts if they were asked for.
+pub struct Found { coef: Vec<f64>, steps: u64, converged: bool }
+
+const DECAY: f64 = 0.01
+
+pub fn solve(q: Problem, init: [f64]) -> Found fails { orge.Error } {
+    let (n, p, k) = (q.x.rows(), q.x.cols(), q.classes)
+    let total = learn.la.sum(q.weights)
+    if !(total > 0.0) { fail orge.error("the weights add up to zero") }
+    let s: Vec<f64> = [w * n.to_f64() / total for w in q.weights]
+    let (alpha, beta) = (q.alpha / total, q.beta / total)
+    let sparse = q.x.is_sparse()
+    let centred: Vec<f64> = if sparse { [] } else { std.slice.to_vec(q.x.all()) }
+    if !sparse && q.offset.len() != 0 { for i in 0..n { learn.la.axpy(mut centred[i * p..(i + 1) * p], -1.0, q.offset) } }
+    let longest: f64 = 0.0
+    for i in 0..n {
+        let row = if sparse { q.x.row_values(i) } else { centred[i * p..(i + 1) * p] }
+        longest = std.num.max(longest, s[i] * (learn.la.dot(row, row) + if q.intercept { 1.0 } else { 0.0 }))
+    }
+    let bend = alpha + if q.loss == .Squared { longest } else { 0.25 * longest }
+    let step = if q.saga { 1.0 / (2.0 * bend + std.num.min(2.0 * n.to_f64() * alpha, bend)) } else { 1.0 / bend }
+    if step * alpha == 1.0 { fail orge.error("Current sag implementation does not handle the case step_size * alpha_scaled == 1") }
+    let w = Vec.filled<f64>(k * p, 0.0)
+    let b = Vec.filled<f64>(k, 0.0)
+    if init.len() != 0 {
+        for i in 0..k * p { w[i] = init[i] }
+        if q.intercept { for c in 0..k { b[c] = init[k * p + c] } }
+    }
+    let state = State {
+        step, shrink: 1.0 - step * alpha, soft: if q.saga { step * beta } else { 0.0 }, w, scale: 1.0, sum: Vec.filled<f64>(k * p, 0.0),
+        paid: Vec.filled<u32>(if sparse { p } else { 0 }, 0u32), owed: Vec.filled<f64>(if sparse { n } else { 0 }, 0.0), owed_soft: Vec.filled<f64>(if sparse { n } else { 0 }, 0.0),
+    }
+    let old = Vec.filled<f64>(n * k, 0.0)
+    let seen = Vec.filled<bool>(n, false)
+    let seen_count: u64 = 0
+    let b_sum = Vec.filled<f64>(k, 0.0)
+    let (score, slope) = (Vec.filled<f64>(k, 0.0), Vec.filled<f64>(k, 0.0))
+    let before = state.w.clone()
+    let decay = if sparse { DECAY } else { 1.0 }
+    let rng = orge.num.Mt19937.new(q.seed.to_u32())
+    for epoch in 0..q.max_iter {
+        for t in 0..n {
+            let i = rng.below_eq(n - 1)
+            if !seen[i] {
+                seen[i] = true
+                seen_count += 1
+            }
+            if sparse { state.catch_up(q.x.row_indices(i), t, k) }
+            for c in 0..k {
+                let v = if sparse { state.scale * q.x.row_dot(i, state.w[c * p..(c + 1) * p]) } else { learn.la.dot(centred[i * p..(i + 1) * p], state.w[c * p..(c + 1) * p]) }
+                score[c] = v + b[c]
+            }
+            match q.loss {
+                .Squared => slope[0] = score[0] - q.y[i]
+                .Logistic => slope[0] = learn.model.sigmoid(score[0]) - q.y[i]
+                .Multinomial => {
+                    learn.model.softmax(score, mut slope)
+                    slope[q.y[i].to_u64()] -= 1.0
+                }
+            }
+            let fresh = 1.0 - 1.0 / seen_count.to_f64()
+            if sparse { state.scale *= state.shrink }
+            for c in 0..k {
+                slope[c] = slope[c] * s[i]
+                let change = slope[c] - old[i * k + c]
+                old[i * k + c] = slope[c]
+                let direct = if q.saga { step * fresh * change } else { 0.0 }
+                if sparse {
+                    q.x.add_row(i, -direct / state.scale, mut state.w[c * p..(c + 1) * p])
+                    q.x.add_row(i, change, mut state.sum[c * p..(c + 1) * p])
+                } else {
+                    dense_step(mut state.w[c * p..(c + 1) * p], mut state.sum[c * p..(c + 1) * p], centred[i * p..(i + 1) * p], change, direct, state.shrink, step / seen_count.to_f64(), state.soft)
+                }
+                if q.intercept {
+                    b_sum[c] = b_sum[c] + change
+                    b[c] = b[c] - step * b_sum[c] / seen_count.to_f64() * decay - direct
+                    if !b[c].is_finite() { fail overflow(epoch) }
+                }
+            }
+            if sparse { state.record(t, step / seen_count.to_f64(), k) }
+        }
+        if sparse { state.settle(n, k) }
+        let (change, size) = (0.0f64, 0.0f64)
+        for j in 0..k * p {
+            let v = state.w[j]
+            if !v.is_finite() { fail overflow(epoch) }
+            size = std.num.max(size, v.abs())
+            change = std.num.max(change, (v - before[j]).abs())
+            before[j] = v
+        }
+        if (size != 0.0 && change / size <= q.tol) || (size == 0.0 && change == 0.0) { return Found { coef: with(state.w, b, q.intercept), steps: epoch + 1, converged: true } }
+    }
+    Found { coef: with(state.w, b, q.intercept), steps: q.max_iter, converged: false }
+}
+
+priv fn with(w: Vec<f64>, b: Vec<f64>, intercept: bool) -> Vec<f64> {
+    let out = w.clone()
+    if intercept { out.append_copy(b) }
+    out
+}
+
+pub fn overflow(epoch: u64) -> orge.Error {
+    orge.error("Floating-point under-/overflow occurred at epoch #${epoch + 1}. Scaling input data with StandardScaler or MinMaxScaler might help.")
+}
+
+pub fn soft(x: f64, by: f64) -> f64 { if x > by { x - by } else if x < -by { x + by } else { 0.0 } }
+
+// One step for all coefficients of a class: the average gradient, the correction for this row, and both penalties.
+priv fn dense_step(mut w: [f64], mut sum: [f64], x: [f64], change: f64, direct: f64, shrink: f64, mean: f64, by: f64) {
+    let n = w.len()
+    let x = x[0..n]
+    for j in 0..n {
+        let g = sum[j] + change * x[j]
+        sum[j] = g
+        w[j] = shrink * w[j] - direct * x[j] - mean * g
+    }
+    if by > 0.0 { for j in 0..n { w[j] = soft(w[j], by) } }
+}
+
+// The coefficients are `scale * w`. For sparse rows, steps that concern every column wait until the column occurs:
+// `owed[t]` is the sum of the factors of `sum` in the steps `0..=t` of this epoch, and `paid` says up to where a column is settled.
+priv struct State {
+    step: f64
+    shrink: f64
+    soft: f64
+    w: Vec<f64>
+    scale: f64
+    sum: Vec<f64>
+    paid: Vec<u32>
+    owed: Vec<f64>
+    owed_soft: Vec<f64>
+}
+
+priv fn State.catch_up(mut s: State, columns: [u32], t: u64, k: u64) { if t > 0 { for j in columns { s.pay(j.to_u64(), t, k) } } }
+
+// Settles column `j` for the steps before `t`.
+priv fn State.pay(mut s: State, j: u64, t: u64, k: u64) {
+    let from = s.paid[j].to_u64()
+    s.paid[j] = t.to_u32()
+    if from == t { return }
+    let p = s.paid.len()
+    let owed = s.owed[t - 1] - if from == 0 { 0.0 } else { s.owed[from - 1] }
+    let by = if s.soft == 0.0 { 0.0 } else { s.owed_soft[t - 1] - if from == 0 { 0.0 } else { s.owed_soft[from - 1] } }
+    for c in 0..k {
+        let i = c * p + j
+        if s.soft == 0.0 {
+            s.w[i] = s.w[i] - owed * s.sum[i]
+            continue
+        }
+        if (s.sum[i] * owed).abs() < by {
+            s.w[i] = soft(s.w[i] - owed * s.sum[i], by)
+            continue
+        }
+        for u in from..t {
+            let g = s.owed[u] - if u == 0 { 0.0 } else { s.owed[u - 1] }
+            let h = s.owed_soft[u] - if u == 0 { 0.0 } else { s.owed_soft[u - 1] }
+            s.w[i] = soft(s.w[i] - g * s.sum[i], h)
+        }
+    }
+}
+
+priv fn State.record(mut s: State, t: u64, mean: f64, k: u64) {
+    s.owed[t] = (if t == 0 { 0.0 } else { s.owed[t - 1] }) + mean / s.scale
+    s.owed_soft[t] = (if t == 0 { 0.0 } else { s.owed_soft[t - 1] }) + s.soft / s.scale
+    if s.scale < 1.0e-9 { s.settle(t + 1, k) }
+}
+
+// Settles all columns for the steps before `t` and makes the scale 1 again.
+priv fn State.settle(mut s: State, t: u64, k: u64) {
+    for j in 0..s.paid.len() {
+        s.pay(j, t, k)
+        s.paid[j] = if t == s.owed.len() { 0 } else { t.to_u32() }
+    }
+    for i in 0..s.w.len() { s.w[i] = s.w[i] * s.scale }
+    s.scale = 1.0
+    s.owed[t - 1] = 0.0
+    s.owed_soft[t - 1] = 0.0
+}

@@ -1,0 +1,94 @@
+/// Reading tables, scaling, cross-validation and grid search.
+namespace learn.table_tests
+
+priv fn message(text: str, l: learn.table.Layout) -> str {
+    let _ = learn.table.read_csv(text, l) catch { e => return e.message.clone() }
+    "no error"
+}
+
+test "CSV: header, class names, weights, missing cells" {
+    let text = "a,kind,w,b\n1.5, red ,1,2\r\n,blue,2,-1e3\n\n0.1,red,0.5,nan\n"
+    let d = learn.table.read_csv(text, learn.table.Layout { label: "kind", weight: "w" })?
+    std.test.assert_eq("rows", d.x.rows(), 3)
+    assert d.feature_names == ["a", "b"] && d.class_names == ["blue", "red"]
+    assert d.y == [1.0, 0.0, 1.0] && d.weights == [1.0, 2.0, 0.5]
+    let x = d.x.all()
+    assert x[0] == 1.5 && x[1] == 2.0 && x[2].is_nan() && x[3] == -1000.0 && x[4] == 0.1 && x[5].is_nan()
+    // Without a header, columns have numbers; several targets.
+    let e = learn.table.read_csv("1;2;3\n4;5;6", learn.table.Layout { delimiter: ";", label: "2,0" })?
+    assert e.y == [3.0, 1.0, 6.0, 4.0] && e.targets == 2 && e.x.cols() == 1 && e.feature_names.len() == 0
+    std.test.assert_eq_str("cells", message("a,b\n1,2\n1", learn.table.Layout {}), "line 3 has 1 cells, the first has 2")
+    std.test.assert_eq_str("text", message("a,b\n1,x", learn.table.Layout { header: "yes" }), "line 2, column 2: `x` is not a number")
+    std.test.assert_eq_str("twice", message("a,a\n1,2", learn.table.Layout {}), "the header names the column `a` twice")
+    std.test.assert_eq_str("label", message("a,b\n1,2", learn.table.Layout { label: "c" }), "there is no column `c`")
+    std.test.assert_eq_str("empty", message("\n\n", learn.table.Layout {}), "the file has no lines")
+}
+
+test "predictions need the columns of the training, in any order" {
+    provide { std.tasks.PoolTasks, learn.la.Math.Own } {
+    let d = learn.table.read_csv("a,b,y\n1,2,5\n2,1,4\n3,3,9\n0,1,2", learn.table.Layout { label: "y" })?
+    let m = learn.file.read(learn.file.write(learn.fit(learn.param.Params.of("LinearRegression")?, d)?))?
+    let turned = learn.table.read_csv("b,a\n10,1\n0,7", learn.table.Layout {})?
+    let f = m.predict(learn.table.matched(m, turned)?.x)?.values
+    assert (f[0] - 21.0).abs() < 1.0e-9 && (f[1] - 7.0).abs() < 1.0e-9
+    let failed: u64 = 0
+    for bad in ["b\n1", "a,b,c\n1,2,3", "a,c\n1,2"] {
+        let other = learn.table.read_csv(bad, learn.table.Layout {})?
+        let _ = learn.table.matched(m, other.clone()) catch { _ => {
+            failed += 1
+            other
+        } }
+    }
+    std.test.assert_eq("failed", failed, 3)
+    }
+}
+
+priv fn some() -> learn.data.Data fails { orge.Error } {
+    let rng = orge.num.Mt19937.new(5)
+    let (x, y): (Vec<f64>, Vec<f64>) = ([], [])
+    for _i in 0..90 {
+        let (a, b, c) = (rng.unit_f64() * 1000.0, rng.unit_f64() * 0.01, rng.unit_f64())
+        x.append_copy([a, b, c, 7.0])
+        y.push(0.01 * a + 300.0 * b - c + 0.1 * rng.unit_f64())
+    }
+    learn.data.Data { x: learn.data.Matrix.dense(x, 90, 4)?, y, weights: [(i % 3 + 1).to_f64() for i in 0..90u64] }
+}
+
+test "training on scaled features" {
+    provide { std.tasks.PoolTasks, learn.la.Math.Own } {
+    let d = some()?
+    // The fit on data that is scaled by hand predicts the same.
+    let (w, values) = (d.full_weights(), std.slice.to_vec(d.x.all()))
+    for j in 0..4 {
+        let (sum, mean, square) = (learn.la.sum(w), 0.0f64, 0.0f64)
+        for i in 0..90 { mean += w[i] * values[i * 4 + j] / sum }
+        for i in 0..90 { square += w[i] * (values[i * 4 + j] - mean) * (values[i * 4 + j] - mean) / sum }
+        for i in 0..90 { values[i * 4 + j] = if j == 3 { 0.0 } else { (values[i * 4 + j] - mean) / std.f64.sqrt(square) } }
+    }
+    let by_hand = d.clone()
+    by_hand.x = learn.data.Matrix.dense(values, 90, 4)?
+    for (name, lines) in [("Ridge", "alpha=20"), ("Lasso", "alpha=0.3\ntol=1e-12"), ("ElasticNetCV", "")] {
+        let p = learn.param.Params.read(name, lines)?
+        let (a, b) = (learn.search.fit_scaled(p, d)?.predict(d.x)?.values, learn.fit(p, by_hand)?.predict(by_hand.x)?.values)
+        for i in 0..90 { assert (a[i] - b[i]).abs() < 1.0e-8 }
+    }
+    }
+}
+
+test "grid search finds the best point and scores as cross-validation does" {
+    provide { std.tasks.PoolTasks, learn.la.Math.Own } {
+    let d = some()?
+    let p = learn.param.Params.of("DecisionTreeRegressor")?
+    let folds = learn.folds.make("4", d, false)?
+    let axes: Vec<learn.search.Axis> = [learn.search.Axis { name: "max_depth", values: ["1", "5"] }, learn.search.Axis { name: "min_samples_leaf", values: ["1", "3", "40"] }]
+    let s = learn.search.grid(p, axes, d, folds)?
+    std.test.assert_eq("points", s.points.len(), 6)
+    std.test.assert_eq_str("order", "${s.points[4].text("max_depth")}${s.points[4].text("min_samples_leaf")}", "53")
+    let means: Vec<f64> = [learn.la.sum(v) for v in s.scores]
+    for m in means { assert m <= means[s.best] }
+    assert s.scores[4] == learn.search.cross(s.points[4], d, folds)?
+    // By hand, one fold.
+    let m = learn.fit(s.points[4], d.select(folds[2].train))?
+    assert learn.score(m, d.select(folds[2].held))? == s.scores[4][2]
+    }
+}

@@ -1,0 +1,142 @@
+/// Estimators' parameters: scikit-learn's names and defaults, as text.
+namespace learn.param
+
+/// The parameters of one estimator. Values stay text until an estimator reads them.
+pub struct Params {
+    estimator: str
+    priv names: Vec<str>
+    priv values: Vec<str>
+}
+
+/// The default parameters of an estimator.
+pub fn Params.of(estimator: str) -> Params fails { orge.Error } {
+    for line in learn.registry.TABLE.split("\n") {
+        let words = line.trim().split(" ")
+        if words[0] != estimator { continue }
+        let p = Params { estimator: estimator.clone(), names: [], values: [] }
+        for i in 1..words.len() {
+            let at = words[i].find("=") ?? continue
+            p.names.push(words[i][0..at].clone())
+            p.values.push(words[i][at + 1..].clone())
+        }
+        return p
+    }
+    fail orge.error("unknown estimator `$estimator`")
+}
+
+/// Sets a parameter. `estimator__name` and `init__name` set one of the estimator inside.
+pub fn Params.set(mut p: Params, name: str, value: str) fails { orge.Error } {
+    if p.index(name) is .Some(i) {
+        p.values[i] = value.clone()
+        return
+    }
+    for slot in ["estimator", "init"] { if name.starts_with("${slot}__") && p.index(slot) is .Some(_) {
+        p.names.push(name.clone())
+        p.values.push(value.clone())
+        return
+    } }
+    fail orge.error("${p.estimator} has no parameter `$name`")
+}
+
+/// Reads one `name=value` per line.
+pub fn Params.read(estimator: str, lines: str) -> Params fails { orge.Error } {
+    let p = Params.of(estimator)?
+    for line in lines.split("\n") {
+        if line.trim().len() == 0 { continue }
+        let at = line.find("=") ?? fail orge.error("expected name=value, found `$line`")
+        p.set(line[0..at].trim(), line[at + 1..].trim())?
+    }
+    p
+}
+
+/// One `name=value` per line, which [[Params.read]] takes.
+pub fn Params.show(p: Params) -> str {
+    let out = ""
+    for i in 0..p.names.len() { out.push("${p.names[i]}=${p.values[i]}\n") }
+    out
+}
+
+/// The parameters of the estimator inside, whose name is the parameter `slot`; `usual` if that is `None`.
+pub fn Params.inner(p: Params, usual: str, slot: str = "estimator") -> Params fails { orge.Error } {
+    let (name, before) = (p.text(slot), "${slot}__")
+    let q = Params.of(if name == "None" { usual.clone() } else { name })?
+    for i in 0..p.names.len() { if p.names[i].starts_with(before) { q.set(p.names[i][before.len()..].clone(), p.values[i])? } }
+    q
+}
+
+priv fn Params.index(p: Params, name: str) -> Option<u64> {
+    for i in 0..p.names.len() { if p.names[i] == name { return .Some(i) } }
+    .None
+}
+
+pub fn Params.has(p: Params, name: str) -> bool { p.index(name) is .Some(_) }
+
+/// The text of a parameter; it must be in the table.
+pub fn Params.text(p: Params, name: str) -> str {
+    let .Some(i) = p.index(name) else { return "None" }
+    p.values[i].clone()
+}
+
+pub fn Params.is_none(p: Params, name: str) -> bool { p.text(name) == "None" }
+
+priv fn Params.bad(p: Params, name: str, what: str) -> orge.Error { orge.error("${p.estimator}: $name must be $what, not `${p.text(name)}`") }
+
+pub fn Params.flag(p: Params, name: str) -> bool fails { orge.Error } {
+    match p.text(name) {
+        "True" | "true" | "1" => true
+        "False" | "false" | "0" => false
+        _ => fail p.bad(name, "True or False")
+    }
+}
+
+priv fn lowest() -> f64 { -std.f64.INFINITY }
+
+/// A number between `low` and `high`, both allowed.
+pub fn Params.num(p: Params, name: str, low: f64 = lowest(), high: f64 = std.f64.INFINITY) -> f64 fails { orge.Error } {
+    let v = std.num.parse_f64(p.text(name)) catch { _ => fail p.bad(name, "a number") }
+    if !(v >= low && v <= high) { fail p.bad(name, "between $low and $high") }
+    v
+}
+
+/// A number above zero.
+pub fn Params.positive(p: Params, name: str) -> f64 fails { orge.Error } {
+    let v = p.num(name, 0.0)?
+    if v == 0.0 { fail p.bad(name, "positive") }
+    v
+}
+
+/// A whole number of at least `low`; `none` for `None`.
+pub fn Params.count(p: Params, name: str, low: u64 = 0, none: u64 = 0) -> u64 fails { orge.Error } {
+    let s = p.text(name)
+    if s == "None" { return none }
+    let v = std.num.parse_u64(s) catch { _ => fail p.bad(name, "a whole number") }
+    if v < low { fail p.bad(name, "at least $low") }
+    if v > 0xffff_ffff_ffff { fail p.bad(name, "smaller") }
+    v
+}
+
+/// Whether a number is written with a point or an exponent: where scikit-learn takes both, a count is `1` and a share is `1.0`.
+pub fn Params.is_share(p: Params, name: str) -> bool {
+    let s = p.text(name)
+    s != "None" && (s.contains(".") || s.contains("e"))
+}
+
+/// One of the words in `allowed`, which spaces separate.
+pub fn Params.choice(p: Params, name: str, allowed: str) -> str fails { orge.Error } {
+    let s = p.text(name)
+    for w in allowed.split(" ") { if w == s { return s } }
+    fail p.bad(name, "one of: $allowed")
+}
+
+/// Numbers separated by commas.
+pub fn Params.nums(p: Params, name: str) -> Vec<f64> fails { orge.Error } {
+    let s = p.text(name)
+    let out: Vec<f64> = []
+    if s == "None" || s.len() == 0 { return out }
+    for w in s.split(",") {
+        let v = std.num.parse_f64(w.trim()) catch { _ => fail p.bad(name, "a list of numbers") }
+        if v.is_nan() { fail p.bad(name, "a list of numbers") }
+        out.push(v)
+    }
+    out
+}

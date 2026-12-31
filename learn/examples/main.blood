@@ -1,0 +1,39 @@
+/// The library in a few lines: data, two models, cross-validation, a grid, a model file. Run in the project's folder: `blood run orge_learn_examples.main`.
+namespace orge_learn_examples
+
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks, orge.Threads(2), learn.la.Math.Own } {
+        run() catch { e => std.sys.Stdio.eprintln(e.message) }
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") catch { _ => {} } }
+
+priv fn run() needs { std.sys.Stdio, learn.Work } fails { orge.Error } {
+    // Two features and a target that is 3 a - 2 b + 1 with a bend at a = 0.
+    let rng = orge.num.Mt19937.new(1)
+    let (x, y): (Vec<f64>, Vec<f64>) = ([], [])
+    for _i in 0..400 {
+        let (a, b) = (rng.unit_f64() * 2.0 - 1.0, rng.unit_f64() * 2.0 - 1.0)
+        x.push(a)
+        x.push(b)
+        y.push(3.0 * a - 2.0 * b + 1.0 + (if a > 0.0 { 2.0 } else { 0.0 }))
+    }
+    let d = learn.data.Data { x: learn.data.Matrix.dense(x, 400, 2)?, y }
+
+    // Every estimator is a name with scikit-learn's parameters.
+    let ridge = learn.fit(learn.param.Params.read("Ridge", "alpha=0.1")?, d)?
+    say("ridge: coefficients ${ridge.numbers("coef_")?}, R2 ${learn.score(ridge, d)?}")
+
+    // Every combination of the grid, with 5 folds.
+    let forest = learn.param.Params.read("RandomForestRegressor", "n_estimators=30\nrandom_state=1")?
+    let found = learn.search.grid(forest, [learn.search.Axis { name: "max_depth", values: ["2", "8"] }], d, learn.folds.plain(400, 5)?)?
+    let best = found.points[found.best]
+    let m = learn.fit(best, d)?
+    say("forest: max_depth=${best.text("max_depth")} is best")
+
+    // A model file holds everything that predictions need.
+    let again = learn.file.read(learn.file.write(m))?
+    let one = learn.data.Matrix.dense([0.5, 0.5], 1, 2)?
+    say("prediction at (0.5, 0.5): ${again.predict(one)?.values[0]}, without noise 3.5")
+}

@@ -1,0 +1,220 @@
+/// Tests of the path models by their definitions: equal correlations, lasso optimality, least squares on the chosen features.
+namespace learn.lars_tests
+
+priv fn noise(n: u64, seed: u32) -> Vec<f64> {
+    let r = orge.num.Mt19937.new(seed)
+    [r.unit_f64() * 2.0 - 1.0 for _i in 0..n]
+}
+
+// Features that depend on each other enough for coefficients to change their signs along the path.
+priv fn problem(n: u64, p: u64, seed: u32, error: f64 = 2.0) -> learn.data.Data fails { orge.Error } {
+    let (raw, mix, e) = (noise(n * p, seed), noise(p * p, seed + 1), noise(n, seed + 2))
+    let x = Vec.filled<f64>(n * p, 0.0)
+    for i in 0..n { for k in 0..p { learn.la.axpy(mut x[i * p..(i + 1) * p], raw[i * p + k], mix[k * p..(k + 1) * p]) } }
+    let y: Vec<f64> = [2.0 * x[i * p] - x[i * p + 1] + 0.5 * x[i * p + p - 1] + error * e[i] for i in 0..n]
+    learn.data.Data { x: learn.data.Matrix.dense(x, n, p)?, y }
+}
+
+priv fn params(name: str, settings: str) -> learn.param.Params fails { orge.Error, std.NotFound } {
+    let p = learn.param.Params.of(name)?
+    for s in settings.split(" ") {
+        if s == "" { continue }
+        let half = s.split_once("=")?
+        p.set(half.before, half.after)?
+    }
+    p
+}
+
+priv fn close(a: [f64], b: [f64], by: f64) {
+    assert(a.len() == b.len())
+    for i in 0..a.len() { assert((a[i] - b[i]).abs() <= by * (1.0 + b[i].abs())) }
+}
+
+// `X'(y - X w) / n`.
+priv fn correlations(d: learn.data.Data, w: [f64]) -> Vec<f64> {
+    let g = Vec.filled<f64>(w.len(), 0.0)
+    for i in 0..d.x.rows() { learn.la.axpy(mut g, (d.y[i] - learn.la.dot(d.x.row(i), w)) / d.x.rows().to_f64(), d.x.row(i)) }
+    g
+}
+
+test "least angle: features in use have equal correlations and the others have less, also after a change of sign" {
+    provide { std.tasks.PoolTasks, orge.Threads(2), learn.la.Math.Own } {
+        let crossings = 0u64
+        for seed in 0..40 {
+            let (n, q) = if seed % 2 == 0 { (60u64, 8u64) } else { (12u64, 20u64) }
+            // With small errors the penalties at the corners span many magnitudes.
+            let d = problem(n, q, (seed * 3).to_u32(), if seed % 4 < 2 { 2.0 } else { 1.0e-6 })?
+            for gram in ["None", "True"] {
+                let m = learn.fit(params("lars_path", "precompute=$gram")?, d)?
+                let (alphas, coefs) = (m.numbers("alphas")?, m.numbers("coefs")?)
+                let k = alphas.len()
+                assert(k == std.num.min(n, q) + 1)
+                for a in 0..k {
+                    let w: Vec<f64> = [coefs[j * k + a] for j in 0..q]
+                    let g = correlations(d, w)
+                    for j in 0..q {
+                        assert(g[j].abs() <= alphas[a] + 1.0e-9 * alphas[0])
+                        if w[j] != 0.0 { assert(g[j].abs() >= alphas[a] - 1.0e-9 * alphas[0]) }
+                        if a > 0 && w[j] * coefs[j * k + a - 1] < 0.0 { crossings += 1 }
+                    }
+                }
+            }
+        }
+        assert(crossings > 10)
+    }
+}
+
+test "lasso path: every corner is optimal and equals coordinate descent" {
+    provide { std.tasks.PoolTasks, orge.Threads(1), learn.la.Math.Own } {
+        for seed in 0..20 {
+            let (n, q) = if seed % 2 == 0 { (60u64, 8u64) } else { (12u64, 20u64) }
+            let d = problem(n, q, (seed * 3).to_u32())?
+            for positive in [false, true] {
+                let m = learn.fit(params("lars_path", "method=lasso positive=${if positive { "True" } else { "False" }}")?, d)?
+                let (alphas, coefs) = (m.numbers("alphas")?, m.numbers("coefs")?)
+                let k = alphas.len()
+                for a in 0..k {
+                    let w: Vec<f64> = [coefs[j * k + a] for j in 0..q]
+                    let g = correlations(d, w)
+                    for j in 0..q {
+                        if positive { assert(w[j] >= 0.0) }
+                        assert((if positive { g[j] } else { g[j].abs() }) <= alphas[a] + 1.0e-9 * alphas[0])
+                        if w[j] != 0.0 { assert((g[j] - std.f64.copysign(alphas[a], w[j])).abs() <= 1.0e-9 * alphas[0]) }
+                    }
+                }
+            }
+        }
+        let d = problem(60, 8, 1)?
+        let a = learn.fit(params("LassoLars", "alpha=0.05")?, d)?
+        let b = learn.fit(params("Lasso", "alpha=0.05 tol=1e-14 max_iter=100000")?, d)?
+        close(a.numbers("coef_")?, b.numbers("coef_")?, 1.0e-6)
+        close(a.numbers("intercept_")?, b.numbers("intercept_")?, 1.0e-6)
+    }
+}
+
+// The data of scikit-learn's test_lars_with_jitter, where two features reach the level together.
+test "features that arrive together enter together" {
+    provide { std.tasks.PoolTasks, orge.Threads(1), learn.la.Math.Own } {
+        let d = learn.data.Data { x: learn.data.Matrix.dense([0.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0], 2, 5)?, y: [-2.5, -2.5] }
+        close(learn.fit(params("Lars", "fit_intercept=False")?, d)?.numbers("coef_")?, [0.0, 2.5, 0.0, 2.5, 0.0], 1.0e-12)
+        close(learn.fit(params("LassoLars", "fit_intercept=False alpha=0.001")?, d)?.numbers("coef_")?, [0.0, 2.498, 0.0, 2.498, 0.0], 1.0e-12)
+        // Two equal columns: the second is of no use.
+        d = learn.data.Data { x: learn.data.Matrix.dense([1.0, 1.0, 0.0, 2.0, 2.0, 1.0, 3.0, 3.0, -1.0, 5.0, 5.0, 0.0], 4, 3)?, y: [1.0, 2.0, 4.0, 5.0] }
+        for name in ["Lars", "LassoLars"] {
+            let m = learn.fit(params(name, if name == "Lars" { "" } else { "alpha=0" })?, d)?
+            let g = m.predict(d.x)?.values
+            let best = learn.fit(params("LinearRegression", "")?, d)?.predict(d.x)?.values
+            close(g, best, 1.0e-10)
+            assert(m.warnings.len() == 1)
+        }
+    }
+}
+
+test "matching pursuit: least squares on the chosen features, each the best at its time" {
+    provide { std.tasks.PoolTasks, orge.Threads(2), learn.la.Math.Own } {
+        let d = problem(40, 10, 5)?
+        let m = learn.fit(params("orthogonal_mp", "n_nonzero_coefs=6 return_path=True")?, d)?
+        let path = m.numbers("path")?
+        let before = Vec.filled<f64>(10, 0.0)
+        for k in 0..6 {
+            let w: Vec<f64> = [path[j * 6 + k] for j in 0..10]
+            let (g, was) = (correlations(d, w), correlations(d, before))
+            for j in 0..10 {
+                if w[j] != 0.0 { assert(g[j].abs() < 1.0e-12) }
+                if w[j] != 0.0 && before[j] == 0.0 { assert(was[j].abs() == learn.la.norm_inf(was)) }
+            }
+            before = w
+        }
+        // The same from the products alone, and with a limit for the squared residuals.
+        let c = learn.centred.make(d.x, d.y, 1, [], false)?
+        let products = learn.data.Data { x: learn.data.Matrix.dense(c.gram(), 10, 10)?, y: c.cross() }
+        close(learn.fit(params("orthogonal_mp_gram", "n_nonzero_coefs=6")?, products)?.numbers("coef_")?, before, 1.0e-10)
+        close(learn.fit(params("lars_path_gram", "n_samples=40")?, products)?.numbers("coefs")?, learn.fit(params("lars_path", "")?, d)?.numbers("coefs")?, 1.0e-9)
+        let all = learn.la.square_sum(d.y)
+        for share in [0.5f64, 0.2] {
+            let a = learn.fit(params("orthogonal_mp", "tol=${share * all}")?, d)?
+            close(learn.fit(params("orthogonal_mp_gram", "tol=${share * all} norms_squared=$all")?, products)?.numbers("coef_")?, a.numbers("coef_")?, 1.0e-10)
+            let left: f64 = 0.0
+            for i in 0..40 {
+                let e = d.y[i] - learn.la.dot(d.x.row(i), a.numbers("coef_")?)
+                left += e * e
+            }
+            assert(left <= share * all)
+        }
+    }
+}
+
+test "cross-validation: errors at the corners equal predictions of the models there" {
+    provide { std.tasks.PoolTasks, orge.Threads(3), learn.la.Math.Own } {
+        let d = problem(30, 5, 8)?
+        let m = learn.fit(params("LassoLarsCV", "cv=3")?, d)?
+        let (alphas, errors) = (m.numbers("cv_alphas_")?, m.numbers("mse_path_")?)
+        for a in 0..alphas.len() { for f in 0..3 {
+            let train: Vec<u32> = [r.to_u32() for r in 0..30 if r / 10 != f]
+            let held: Vec<u32> = [r.to_u32() for r in 0..30 if r / 10 == f]
+            let guess = learn.fit(params("LassoLars", "alpha=${alphas[a]}")?, d.select(train))?.predict(d.x.select(held))?.values
+            let sum: f64 = 0.0
+            for i in 0..10 { sum += (guess[i] - d.y[f * 10 + i]) * (guess[i] - d.y[f * 10 + i]) / 10.0 }
+            close([errors[a * 3 + f]], [sum], 1.0e-8)
+        } }
+        let one = learn.fit(params("OrthogonalMatchingPursuitCV", "cv=3")?, d)?
+        assert(one.numbers("n_nonzero_coefs_")?[0] >= 1.0)
+    }
+}
+
+test "results do not depend on the number of threads" {
+    let first: Vec<f64> = []
+    for threads in [1u64, 2, 5] {
+        provide { std.tasks.PoolTasks, orge.Threads(threads), learn.la.Math.Own } {
+            let (d, out): (learn.data.Data, Vec<f64>) = (problem(4000, 150, 6)?, [])
+            for name in ["Lars", "LassoLarsCV", "LassoLarsIC", "OrthogonalMatchingPursuitCV"] { out.append_copy(learn.fit(params(name, "")?, d)?.numbers("coef_")?) }
+            if first.len() == 0 { first = out.clone() }
+            assert(out == first)
+        }
+    }
+}
+
+test "invalid input is refused and odd input does not trap" {
+    provide { std.tasks.PoolTasks, orge.Threads(1), learn.la.Math.Own } {
+        let refused = [
+            ("LassoLars", "alpha=-1"), ("LassoLars", "alpha=inf"), ("Lars", "n_nonzero_coefs=0"), ("Lars", "jitter=-1"), ("Lars", "jitter=inf"), ("Lars", "eps=nan"), ("Lars", "precompute=1.0,2.0"),
+            ("lars_path", "positive=True"), ("lars_path_gram", "n_samples=5"), ("LassoLarsIC", "criterion=other"), ("LassoLarsCV", "max_n_alphas=0"), ("LarsCV", "cv=1"),
+            ("OrthogonalMatchingPursuit", "n_nonzero_coefs=5"), ("OrthogonalMatchingPursuit", "tol=-1"), ("OrthogonalMatchingPursuitCV", "max_iter=5"), ("orthogonal_mp_gram", ""),
+        ]
+        for (name, settings) in refused { assert (try learn.fit(params(name, settings)?, problem(10, 4, 1)?)) is .Err(_) }
+        let names = ["Lars", "LassoLars", "LarsCV", "LassoLarsCV", "LassoLarsIC", "OrthogonalMatchingPursuit", "OrthogonalMatchingPursuitCV", "lars_path", "orthogonal_mp"]
+        for name in names {
+            for bad in [std.f64.NAN, std.f64.INFINITY, 1.0e200] {
+                let d = problem(10, 4, 1)?
+                d.y[3] = bad
+                match try learn.fit(params(name, "")?, d) {
+                    .Ok(m) => for v in m.numbers("coef_")? { assert(v.is_finite() && bad.is_finite()) }
+                    .Err(_) => {}
+                }
+            }
+            // Constant features, equal features, a constant target, and data as large and as small as they come.
+            for kind in 0..5u64 {
+                let d = problem(12, 4, 1)?
+                let x = noise(48, 3)
+                if kind == 0 { x = Vec.filled<f64>(48, 0.1) }
+                if kind == 1 { x = [x[i / 4] for i in 0..48] }
+                if kind == 2 { d.y = Vec.filled<f64>(12, 3.0) }
+                if kind == 3 { x = [v * 1.0e150 for v in x] }
+                if kind == 4 { x = [v * 1.0e-160 for v in x] }
+                d.x = learn.data.Matrix.dense(x, 12, 4)?
+                match try learn.fit(params(name, "")?, d) {
+                    .Ok(m) => for v in m.numbers("coef_")? { assert(v.is_finite()) }
+                    .Err(_) => {}
+                }
+            }
+        }
+        // A matrix that is not a Gram matrix.
+        let d = learn.data.Data { x: learn.data.Matrix.dense([-1.0, 2.0, 5.0, 0.0], 2, 2)?, y: [1.0, 1.0] }
+        for name in ["lars_path_gram", "orthogonal_mp_gram"] {
+            match try learn.fit(params(name, if name == "lars_path_gram" { "method=lasso" } else { "n_nonzero_coefs=2" })?, d) {
+                .Ok(m) => for v in m.numbers("coef_")? { assert(v.is_finite()) }
+                .Err(_) => {}
+            }
+        }
+    }
+}

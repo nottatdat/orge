@@ -1,0 +1,458 @@
+/// Feature matrices of `f64`, targets, weights and class labels.
+namespace learn.data
+
+/// Rows and columns, dense or in compressed sparse rows, where absent entries are zeros. NaN and infinities are kept and noted;
+/// each estimator says what it takes. Build one with [[Matrix.dense]] or [[Matrix.csr]], which check the sizes.
+pub struct Matrix {
+    priv rows: u64
+    priv cols: u64
+    priv sparse: bool
+    // Dense: rows * cols values, row by row. Sparse: the stored values. All three are empty if the caller lends its memory.
+    priv values: Vec<f64>
+    priv indptr: Vec<u64>
+    priv indices: Vec<u32>
+    // Memory of the caller. The compiler keeps such a matrix from outliving the call that lends it.
+    priv lent: Option<Lent> = .None
+    priv nan: bool
+    priv infinite: bool
+    // Nobody has looked for NaN and infinities yet.
+    priv unseen: bool = false
+}
+
+priv struct Lent { values: [f64], indptr: [u64], indices: [u32] }
+
+pub const MAX_ROWS: u64 = 0xffff_fffe
+pub const MAX_COLS: u64 = 0x7fff_ffff
+
+// Whether there is a NaN, and whether there is an infinite value.
+priv fn odd(values: [f64]) -> (bool, bool) {
+    if learn.la.finite(values) { return (false, false) }
+    let (nan, infinite) = (false, false)
+    for v in values {
+        if v.is_nan() { nan = true }
+        if v.is_infinite() { infinite = true }
+    }
+    (nan, infinite)
+}
+
+/// A dense matrix from values stored row by row.
+pub fn Matrix.dense(move values: Vec<f64>, rows: u64, cols: u64) -> Matrix fails { orge.Error } {
+    check_dense(values.len(), rows, cols)?
+    let (nan, infinite) = odd(values)
+    Matrix { rows, cols, sparse: false, values, indptr: [], indices: [], nan, infinite }
+}
+
+priv fn check_dense(len: u64, rows: u64, cols: u64) fails { orge.Error } {
+    if cols == 0 || cols > MAX_COLS { fail orge.error("a matrix cannot have $cols columns") }
+    if rows > MAX_ROWS { fail orge.error("too many rows: $rows") }
+    if len != rows * cols { fail orge.error("dense data has $len values, expected $rows x $cols") }
+}
+
+/// A matrix in memory of the caller, without a copy: dense if `indptr` is empty, otherwise compressed sparse rows.
+/// With `look` false, NaN and infinities are only searched for when somebody asks.
+pub fn Matrix.lend(values: [f64], indptr: [u64], indices: [u32], rows: u64, cols: u64, look: bool = true) -> Matrix fails { orge.Error } {
+    let sparse = indptr.len() != 0
+    if sparse {
+        if !check_csr(indptr, indices, values.len(), cols)? { return Matrix.csr(std.slice.to_vec(indptr), std.slice.to_vec(indices), std.slice.to_vec(values), cols)? }
+        if indptr.len() - 1 != rows { fail orge.error("CSR row pointers are for ${indptr.len() - 1} rows, not $rows") }
+    } else { check_dense(values.len(), rows, cols)? }
+    let (nan, infinite) = if look { odd(values) } else { (false, false) }
+    Matrix { rows, cols, sparse, values: [], indptr: [], indices: [], lent: .Some(Lent { values, indptr, indices }), nan, infinite, unseen: !look }
+}
+
+// Checks CSR arrays. Whether the columns of every row ascend.
+priv fn check_csr(indptr: [u64], indices: [u32], count: u64, cols: u64) -> bool fails { orge.Error } {
+    if indptr.len() == 0 || indptr[0] != 0 { fail orge.error("CSR row pointers must start with 0") }
+    let rows = indptr.len() - 1
+    if rows > MAX_ROWS { fail orge.error("too many rows: $rows") }
+    if cols == 0 || cols > MAX_COLS { fail orge.error("a matrix cannot have $cols columns") }
+    if indptr[rows] != indices.len() || indices.len() != count {
+        fail orge.error("CSR arrays disagree: ${indptr[rows]} entries by row pointer, ${indices.len()} columns, ${count} values")
+    }
+    let top: u32 = 0
+    for c in indices { if c > top { top = c } }
+    if count > 0 && top >= cols { fail orge.error("an entry is in column $top, but the matrix has $cols columns") }
+    // Steps back in the list of columns are fine where a row starts.
+    let (steps, starts) = (0u32, 0u32)
+    if count > 1 {
+        let (left, right) = (indices[0..count - 1], indices[1..count])
+        for k in 0..count - 1 { steps += if left[k] >= right[k] { 1 } else { 0 } }
+    }
+    for r in 0..rows {
+        let (a, b) = (indptr[r], indptr[r + 1])
+        if b < a || b > count { fail orge.error("CSR row pointers decrease at row $r") }
+        if a > 0 && a < b && indices[a - 1] >= indices[a] { starts += 1 }
+    }
+    steps == starts
+}
+
+/// A sparse matrix from CSR arrays. Rows are sorted by column and entries of the same place are added up.
+pub fn Matrix.csr(move indptr: Vec<u64>, move indices: Vec<u32>, move values: Vec<f64>, cols: u64) -> Matrix fails { orge.Error } {
+    let rows = std.num.max(indptr.len(), 1) - 1
+    let clean = check_csr(indptr, indices, values.len(), cols)?
+    let (nan, infinite) = odd(values)
+    if clean { return Matrix { rows, cols, sparse: true, values, indptr, indices, nan, infinite } }
+    let (ptr, idx, val): (Vec<u64>, Vec<u32>, Vec<f64>) = ([0], [], [])
+    for r in 0..rows {
+        let row: Vec<(u32, f64)> = [(indices[k], values[k]) for k in indptr[r]..indptr[r + 1]]
+        row.sort_by { x, y => x.0.cmp(y.0) }
+        let begin = idx.len()
+        for e in row {
+            if idx.len() > begin && idx[idx.len() - 1] == e.0 { val[idx.len() - 1] += e.1 } else {
+                idx.push(e.0)
+                val.push(e.1)
+            }
+        }
+        ptr.push(idx.len())
+    }
+    Matrix { rows, cols, sparse: true, values: val, indptr: ptr, indices: idx, nan, infinite }
+}
+
+pub fn Matrix.rows(m: Matrix) -> u64 { m.rows }
+pub fn Matrix.cols(m: Matrix) -> u64 { m.cols }
+pub fn Matrix.is_sparse(m: Matrix) -> bool { m.sparse }
+pub fn Matrix.has_nan(m: Matrix) -> bool { if m.unseen { odd(m.all()).0 } else { m.nan } }
+pub fn Matrix.has_infinite(m: Matrix) -> bool { if m.unseen { odd(m.all()).1 } else { m.infinite } }
+
+/// Refuses NaN and infinite values.
+pub fn Matrix.require_finite(m: Matrix) fails { orge.Error } {
+    let (nan, infinite) = if m.unseen { odd(m.all()) } else { (m.nan, m.infinite) }
+    if nan { fail orge.error("the data contains NaN") }
+    if infinite { fail orge.error("the data contains an infinite value") }
+}
+
+/// Row `r` of a dense matrix.
+@inline
+pub fn Matrix.row(m: Matrix, r: u64) -> [f64] { m.all()[r * m.cols..(r + 1) * m.cols] }
+
+/// All values of a dense matrix, row by row; the stored values of a sparse one.
+@inline
+pub fn Matrix.all(m: Matrix) -> [f64] { if m.lent is .Some(l) { l.values } else { m.values[..] } }
+
+@inline
+priv fn Matrix.starts(m: Matrix) -> [u64] { if m.lent is .Some(l) { l.indptr } else { m.indptr[..] } }
+
+@inline
+priv fn Matrix.places(m: Matrix) -> [u32] { if m.lent is .Some(l) { l.indices } else { m.indices[..] } }
+
+@inline
+pub fn Matrix.row_indices(m: Matrix, r: u64) -> [u32] { m.places()[m.starts()[r]..m.starts()[r + 1]] }
+
+/// The stored values of row `r` of a sparse matrix.
+@inline
+pub fn Matrix.row_values(m: Matrix, r: u64) -> [f64] { m.all()[m.starts()[r]..m.starts()[r + 1]] }
+
+/// Copies row `r` into `out`, with zeros for absent entries.
+pub fn Matrix.fill_row(m: Matrix, r: u64, mut out: [f64]) {
+    if !m.sparse {
+        let _ = std.slice.copy_from(mut out, m.row(r))
+        return
+    }
+    std.slice.fill(mut out, 0.0)
+    for k in m.starts()[r]..m.starts()[r + 1] { out[m.places()[k].to_u64()] = m.all()[k] }
+}
+
+/// The scalar product of row `r` with `w`.
+@inline
+pub fn Matrix.row_dot(m: Matrix, r: u64, w: [f64]) -> f64 {
+    if !m.sparse { return learn.la.dot(m.row(r), w) }
+    let (at, x) = (m.row_indices(r), m.row_values(r))
+    let n = at.len()
+    let x = x[0..n]
+    let (s, t) = (0.0f64, 0.0f64)
+    let k: u64 = 0
+    while k + 2 <= n {
+        s = std.f64.fma(x[k], w[at[k].to_u64()], s)
+        t = std.f64.fma(x[k + 1], w[at[k + 1].to_u64()], t)
+        k += 2
+    }
+    if k < n { s = std.f64.fma(x[k], w[at[k].to_u64()], s) }
+    s + t
+}
+
+/// `out += a * row r`.
+@inline
+pub fn Matrix.add_row(m: Matrix, r: u64, a: f64, mut out: [f64]) {
+    if !m.sparse {
+        learn.la.axpy(mut out, a, m.row(r))
+        return
+    }
+    let (at, x) = (m.row_indices(r), m.row_values(r))
+    for k in 0..at.len() { out[at[k].to_u64()] += a * x[k] }
+}
+
+/// The rows named in `rows`, in that order. They must exist.
+pub fn Matrix.select(m: Matrix, rows: [u32]) -> Matrix from {} {
+    let (values, indices, indptr): (Vec<f64>, Vec<u32>, Vec<u64>) = ([], [], [])
+    if m.sparse { indptr.push(0) } else { values.reserve(rows.len() * m.cols) }
+    for r32 in rows {
+        let r = r32.to_u64()
+        if m.sparse {
+            for k in m.starts()[r]..m.starts()[r + 1] {
+                indices.push(m.places()[k])
+                values.push(m.all()[k])
+            }
+            indptr.push(values.len())
+        } else { for v in m.row(r) { values.push(v) } }
+    }
+    Matrix { rows: rows.len(), cols: m.cols, sparse: m.sparse, values, indptr, indices, nan: m.nan, infinite: m.infinite, unseen: m.unseen }
+}
+
+/// The columns named in `cols`, in that order. They must exist.
+pub fn Matrix.select_columns(m: Matrix, cols: [u32]) -> Matrix from {} {
+    let (values, indptr, indices) = m.picked(cols)
+    Matrix { rows: m.rows, cols: cols.len(), sparse: m.sparse, values, indptr, indices, nan: m.nan, infinite: m.infinite, unseen: m.unseen }
+}
+
+/// Keeps only the given columns, in the given order.
+pub fn Matrix.keep_columns(mut m: Matrix, cols: [u32]) {
+    let (values, indptr, indices) = m.picked(cols)
+    m.values = values
+    m.indptr = indptr
+    m.indices = indices
+    m.lent = .None
+    m.cols = cols.len()
+}
+
+priv fn Matrix.picked(m: Matrix, cols: [u32]) -> (Vec<f64>, Vec<u64>, Vec<u32>) {
+    if !m.sparse {
+        let values: Vec<f64> = Vec.with_capacity(m.rows * cols.len())
+        for r in 0..m.rows {
+            let row = m.row(r)
+            for c in cols { values.push(row[c.to_u64()]) }
+        }
+        return (values, [], [])
+    }
+    let (values, indices, indptr): (Vec<f64>, Vec<u32>, Vec<u64>) = ([], [], [0])
+    let row = Vec.filled<f64>(m.cols, 0.0)
+    for r in 0..m.rows {
+        m.fill_row(r, mut row)
+        for j in 0..cols.len() {
+            let v = row[cols[j].to_u64()]
+            if v != 0.0 {
+                indices.push(j.to_u32())
+                values.push(v)
+            }
+        }
+        indptr.push(values.len())
+    }
+    (values, indptr, indices)
+}
+
+/// The matrix with a last column of ones.
+pub fn Matrix.with_ones(m: Matrix) -> Matrix from {} {
+    let values: Vec<f64> = Vec.with_capacity(m.all().len() + m.rows)
+    let (indices, indptr): (Vec<u32>, Vec<u64>) = ([], if m.sparse { [0] } else { [] })
+    for r in 0..m.rows {
+        if m.sparse {
+            learn.la.append(mut values, m.row_values(r))
+            indices.append_copy(std.slice.to_vec(m.row_indices(r)))
+            indices.push(m.cols.to_u32())
+        } else { learn.la.append(mut values, m.row(r)) }
+        values.push(1.0)
+        if m.sparse { indptr.push(values.len()) }
+    }
+    Matrix { rows: m.rows, cols: m.cols + 1, sparse: m.sparse, values, indptr, indices, nan: m.nan, infinite: m.infinite, unseen: m.unseen }
+}
+
+/// Calls `f` with the row and the value of every stored entry of column `j`.
+@inline
+pub fn Columns.each(c: Columns, j: u64, f: (u64, f64) -> ()) {
+    let (from, to) = if c.sparse { (c.indptr[j], c.indptr[j + 1]) } else { (j * c.rows, (j + 1) * c.rows) }
+    for k in from..to { f(if c.sparse { c.indices[k].to_u64() } else { k - from }, c.values[k]) }
+}
+
+const PART: u64 = learn.la.PART
+
+/// `X w + b` for `k` rows of coefficients: `k` numbers per row of the matrix.
+pub fn Matrix.scores(m: Matrix, w: [f64], b: [f64], k: u64) -> Vec<f64> needs { learn.Work } {
+    if !m.sparse { return learn.la.Math.times(m.all(), m.rows, m.cols, w, b, k) }
+    let out = Vec.filled<f64>(m.rows * k, 0.0)
+    if m.rows * k == 0 { return out }
+    learn.la.pieces(mut out, PART * k, m.all().len() * k > 200_000) { t, mut part =>
+        for i in 0..part.len() / k {
+            for j in 0..k { part[i * k + j] = m.row_dot(t * PART + i, w[j * m.cols..(j + 1) * m.cols]) + b[j] }
+        }
+    }
+    out
+}
+
+/// `X' r` for `k` columns of `r`, which has `k` numbers per row: `k` rows of one number per feature.
+pub fn Matrix.transposed_times(m: Matrix, r: [f64], k: u64) -> Vec<f64> needs { learn.Work } {
+    if !m.sparse { return learn.la.Math.times_transposed(m.all(), m.rows, m.cols, r, k) }
+    // At most 16 parts, by the number of rows alone.
+    let size = std.num.max(PART, (m.rows + 15) / 16)
+    let parts = learn.la.tasks((m.rows + size - 1) / size, m.all().len() * k > 200_000, { t =>
+        let sums = Vec.filled<f64>(k * m.cols, 0.0)
+        for i in t * size..std.num.min(m.rows, (t + 1) * size) {
+            for j in 0..k {
+                let a = r[i * k + j]
+                if a != 0.0 { m.add_row(i, a, mut sums[j * m.cols..(j + 1) * m.cols]) }
+            }
+        }
+        sums
+    })
+    let out = Vec.filled<f64>(k * m.cols, 0.0)
+    for p in parts { learn.la.axpy(mut out, 1.0, p) }
+    out
+}
+
+/// The mean of every column, weighted if `weights` is not empty.
+pub fn Matrix.means(m: Matrix, weights: [f64]) -> Vec<f64> needs { learn.Work } {
+    let ones: Vec<f64> = if weights.len() == 0 { Vec.filled<f64>(m.rows, 1.0) } else { [] }
+    let w: [f64] = if weights.len() == 0 { ones[..] } else { weights }
+    let out = m.transposed_times(w, 1)
+    let total = learn.la.sum(w)
+    for j in 0..out.len() { out[j] = out[j] / total }
+    out
+}
+
+/// The matrix column by column: all values of a dense one, or compressed sparse columns.
+pub struct Columns { rows: u64, cols: u64, sparse: bool, values: Vec<f64>, indptr: Vec<u64>, indices: Vec<u32> }
+
+pub fn Matrix.columns(m: Matrix) -> Columns {
+    if !m.sparse { return Columns { rows: m.rows, cols: m.cols, sparse: false, values: learn.la.transpose(m.all(), m.rows, m.cols), indptr: [], indices: [] } }
+    let indptr = Vec.filled<u64>(m.cols + 1, 0u64)
+    for c in m.places() { indptr[c.to_u64() + 1] += 1 }
+    for j in 0..m.cols { indptr[j + 1] += indptr[j] }
+    let at = indptr.clone()
+    let values = Vec.filled<f64>(m.all().len(), 0.0)
+    let indices = Vec.filled<u32>(m.all().len(), 0u32)
+    for r in 0..m.rows {
+        for k in m.starts()[r]..m.starts()[r + 1] {
+            let j = m.places()[k].to_u64()
+            values[at[j]] = m.all()[k]
+            indices[at[j]] = r.to_u32()
+            at[j] += 1
+        }
+    }
+    Columns { rows: m.rows, cols: m.cols, sparse: true, values, indptr, indices }
+}
+
+/// The same matrix without a copy of its values.
+pub fn Matrix.same(m: Matrix) -> Matrix {
+    Matrix { rows: m.rows, cols: m.cols, sparse: m.sparse, values: [], indptr: [], indices: [], lent: .Some(Lent { values: m.all(), indptr: m.starts(), indices: m.places() }), nan: m.nan, infinite: m.infinite, unseen: m.unseen }
+}
+
+/// The same matrix without absent entries, in memory of its own.
+pub fn Matrix.to_dense(m: Matrix) -> Matrix from {} {
+    if !m.sparse { return Matrix { rows: m.rows, cols: m.cols, sparse: false, values: std.slice.to_vec(m.all()), indptr: [], indices: [], nan: m.nan, infinite: m.infinite, unseen: m.unseen } }
+    let values = Vec.filled<f64>(m.rows * m.cols, 0.0)
+    for r in 0..m.rows { m.fill_row(r, mut values[r * m.cols..(r + 1) * m.cols]) }
+    Matrix { rows: m.rows, cols: m.cols, sparse: false, values, indptr: [], indices: [], nan: m.nan, infinite: m.infinite, unseen: m.unseen }
+}
+
+// ---- Targets ----
+
+/// What an estimator learns from.
+pub struct Data {
+    x: Matrix
+    /// `rows * targets` values, row by row. For a classifier these are class labels.
+    y: Vec<f64>
+    targets: u64 = 1
+    /// One per row, or empty.
+    weights: Vec<f64> = []
+    /// Coefficients to start from, for estimators that can: the rows of `coef_`, then `intercept_`. Or empty.
+    init: Vec<f64> = []
+    feature_names: Vec<str> = []
+    /// Texts of the class labels, if `y` numbers them.
+    class_names: Vec<str> = []
+    /// Folds for estimators that cross-validate, instead of those that `cv` describes.
+    folds: Vec<learn.folds.Fold> = []
+}
+
+/// Checks that the parts of `d` fit together and that targets and weights are finite.
+pub fn Data.check(d: Data) fails { orge.Error } {
+    let n = d.x.rows
+    if n == 0 { fail orge.error("the data has no rows") }
+    if d.targets == 0 || d.y.len() != n * d.targets { fail orge.error("there are ${d.y.len()} targets for $n rows and ${d.targets} columns") }
+    for v in d.y { if !v.is_finite() { fail orge.error("a target is NaN or infinite") } }
+    if d.weights.len() != 0 && d.weights.len() != n { fail orge.error("there are ${d.weights.len()} weights for $n rows") }
+    for v in d.weights { if !v.is_finite() { fail orge.error("a weight is NaN or infinite") } }
+    for f in d.folds {
+        if f.train.len() == 0 || f.held.len() == 0 { fail orge.error("a fold is empty") }
+        for r in f.train { if r >= n { fail orge.error("a fold names row $r, but there are $n rows") } }
+        for r in f.held { if r >= n { fail orge.error("a fold names row $r, but there are $n rows") } }
+    }
+    if d.feature_names.len() != 0 && d.feature_names.len() != d.x.cols { fail orge.error("there are ${d.feature_names.len()} feature names for ${d.x.cols} columns") }
+}
+
+/// The same data with other features. `d.around(d.x.same())` copies all but the features.
+pub fn Data.around(d: Data, move x: Matrix) -> Data from { x } {
+    Data { x, y: d.y.clone(), targets: d.targets, weights: d.weights.clone(), init: d.init.clone(), feature_names: d.feature_names.clone(), class_names: d.class_names.clone(), folds: d.folds.clone() }
+}
+
+/// The given rows, in the given order. They must exist.
+pub fn Data.select(d: Data, rows: [u32]) -> Data from {} {
+    let y: Vec<f64> = Vec.with_capacity(rows.len() * d.targets)
+    for r in rows { for t in 0..d.targets { y.push(d.y[r.to_u64() * d.targets + t]) } }
+    let weights: Vec<f64> = if d.weights.len() == 0 { [] } else { [d.weights[r.to_u64()] for r in rows] }
+    Data { x: d.x.select(rows), y, targets: d.targets, weights, init: d.init.clone(), feature_names: d.feature_names.clone(), class_names: d.class_names.clone() }
+}
+
+/// The weights, 1 for every row if none were given.
+pub fn Data.full_weights(d: Data) -> Vec<f64> { if d.weights.len() == 0 { Vec.filled<f64>(d.x.rows, 1.0) } else { d.weights.clone() } }
+
+pub fn Data.require_positive_weights(d: Data) fails { orge.Error } {
+    for w in d.weights { if w < 0.0 { fail orge.error("weights must not be negative") } }
+}
+
+/// Labels of one target column as class numbers, and the classes in ascending order.
+pub fn encode(y: [f64], targets: u64, t: u64) -> (Vec<u32>, Vec<f64>) {
+    let n = y.len() / targets
+    let classes: Vec<f64> = [y[i * targets + t] for i in 0..n]
+    std.slice.sort_f64(mut classes)
+    classes.dedup()
+    let codes: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let v = y[i * targets + t]
+        codes.push(std.slice.partition_point(classes, { c => c < v }).to_u32())
+    }
+    (codes, classes)
+}
+
+/// The factor that `class_weight` gives each class: `balanced`, or `label:weight` pairs separated by commas. `counts` holds the weight of each class in the data.
+pub fn class_factors(text: str, classes: [f64], counts: [f64]) -> Vec<f64> fails { orge.Error } {
+    let out = Vec.filled<f64>(classes.len(), 1.0)
+    if text == "None" || text == "" { return out }
+    if text == "balanced" {
+        let total = learn.la.sum(counts)
+        for k in 0..classes.len() { out[k] = total / (classes.len().to_f64() * counts[k]) }
+        return out
+    }
+    let given = Vec.filled<bool>(classes.len(), false)
+    let (pairs, known) = (text.split(","), 0u64)
+    for pair in pairs {
+        let at = pair.find(":") ?? fail orge.error("class_weight must be None, balanced or label:weight pairs, not `$text`")
+        let (label, w) = (number(pair[0..at].clone())?, number(pair[at + 1..].clone())?)
+        for k in 0..classes.len() { if classes[k] == label {
+            out[k] = w
+            given[k] = true
+            known += 1
+        } }
+    }
+    if known != pairs.len() { for k in 0..classes.len() { if !given[k] { fail orge.error("The classes, [${classes[k]}], are not in class_weight") } } }
+    out
+}
+
+priv fn number(s: str) -> f64 fails { orge.Error } { std.num.parse_f64(s.trim()) catch { _ => fail orge.error("`$s` is not a number") } }
+
+/// The row weights with the factors of the parameter `class_weight`; empty if there are neither. Several targets multiply; their factors are separated by semicolons.
+/// With `weighted`, `balanced` counts rows by their weight.
+pub fn class_weighted(p: learn.param.Params, d: Data, weighted: bool = false) -> Vec<f64> fails { orge.Error } {
+    let text = p.text("class_weight")
+    if text == "None" || text == "" { return d.weights.clone() }
+    let out = d.full_weights()
+    let parts = text.split(";")
+    if d.targets > 1 && text != "balanced" && parts.len() != d.targets {
+        fail orge.error("For multi-output, number of elements in class_weight should match number of outputs. Got ${parts.len()} element(s) while having ${d.targets} outputs.")
+    }
+    for t in 0..d.targets {
+        let (codes, classes) = encode(d.y, d.targets, t)
+        let counts = Vec.filled<f64>(classes.len(), 0.0)
+        for i in 0..codes.len() { counts[codes[i].to_u64()] += if weighted && d.weights.len() != 0 { d.weights[i] } else { 1.0 } }
+        let f = class_factors(if parts.len() == 1 { text } else { parts[t] }, classes, counts)?
+        for i in 0..codes.len() { out[i] = out[i] * f[codes[i].to_u64()] }
+    }
+    out
+}

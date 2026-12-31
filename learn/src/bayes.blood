@@ -1,0 +1,286 @@
+/// Linear regression that estimates its own penalties from the data: `BayesianRidge` and `ARDRegression`.
+/// The coefficients have a normal prior with the precision `lambda` (one for all, or one for each), the noise has the precision `alpha`, and both have gamma priors.
+/// The updates and the scores follow scikit-learn's `_bayes.py` (BSD-3-Clause, see NOTICE), which has them from MacKay (1992) and Tipping (2001).
+namespace learn.bayes
+
+/// The shapes and rates of the two gamma priors.
+priv struct Prior { a1: f64, a2: f64, l1: f64, l2: f64 }
+
+priv fn prior(p: learn.param.Params) -> Prior fails { orge.Error } {
+    let top = std.f64.MAX
+    Prior { a1: p.num("alpha_1", 0.0, top)?, a2: p.num("alpha_2", 0.0, top)?, l1: p.num("lambda_1", 0.0, top)?, l2: p.num("lambda_2", 0.0, top)? }
+}
+
+// `X'X` in its own coordinates: `values[k]` for the direction in row `k` of `rows`, 0 for all others. `goal` is `X'y` in these directions.
+priv struct Axes { values: Vec<f64>, rows: Vec<f64>, goal: Vec<f64>, exact: bool }
+
+// From the smaller of `X'X` and `X X'`, or, to keep all digits of small values, from a singular value decomposition.
+priv fn axes(c: learn.centred.Centred, exact: bool) -> Axes needs { learn.Work } {
+    let (n, p) = (c.rows(), c.cols())
+    let out = Axes { values: [], rows: [], goal: [], exact }
+    let xy = c.cross()
+    if exact {
+        let s = learn.la.Math.svd(learn.la.transpose(c.dense(), n, p), n, p)
+        for k in 0..s.k {
+            if s.values[k] <= std.f64.EPSILON * s.values[0] { continue }
+            out.values.push(s.values[k] * s.values[k])
+            out.goal.push(s.values[k] * learn.la.dot(s.u[k * n..(k + 1) * n], c.target(0)))
+            learn.la.append(mut out.rows, s.v[k * p..(k + 1) * p])
+        }
+        return out
+    }
+    let size = std.num.min(n, p)
+    let e = learn.la.Math.eigen(if n > p { c.gram() } else { c.outer() }, size, true)
+    for k in 0..size {
+        if !(e.values[k] > std.f64.EPSILON * size.to_f64() * e.values[size - 1]) { continue }
+        let v: Vec<f64> = std.slice.to_vec(e.vectors[k * size..(k + 1) * size])
+        if n <= p {
+            v = c.back(v)
+            learn.la.scale(mut v, 1.0 / std.f64.sqrt(e.values[k]))
+        }
+        out.values.push(e.values[k])
+        out.goal.push(learn.la.dot(v, xy))
+        out.rows.append_copy(v)
+    }
+    out
+}
+
+// The mean of the coefficients for a ratio of the precisions, and the sum of squared errors.
+priv fn mean(c: learn.centred.Centred, a: Axes, ratio: f64) -> (Vec<f64>, f64) needs { learn.Work } {
+    let p = c.cols()
+    let coef = Vec.filled<f64>(p, 0.0)
+    for k in 0..a.values.len() { learn.la.axpy(mut coef, a.goal[k] / (a.values[k] + ratio), a.rows[k * p..(k + 1) * p]) }
+    let error = errors(c, coef)
+    (coef, error)
+}
+
+priv fn errors(c: learn.centred.Centred, coef: [f64]) -> f64 needs { learn.Work } {
+    let f = c.times(coef)
+    learn.la.axpy(mut f, -1.0, c.target(0))
+    learn.la.square_sum(f)
+}
+
+priv fn put_common(mut m: learn.model.Model, c: learn.centred.Centred, alpha: f64, steps: u64, scores: Vec<f64>) {
+    let p = c.cols()
+    m.put_number("alpha_", alpha)
+    m.put_number("n_iter_", steps.to_f64())
+    m.put("scores_", [scores.len()], scores.clone())
+    m.put("X_offset_", [p], if c.offset.len() == 0 { Vec.filled<f64>(p, 0.0) } else { c.offset.clone() })
+    m.put("X_scale_", [p], Vec.filled<f64>(p, 1.0))
+}
+
+priv fn check(p: learn.param.Params, d: learn.data.Data) fails { orge.Error } {
+    d.x.require_finite()?
+    if d.targets != 1 { fail orge.error("${p.estimator} takes one target only") }
+    if d.x.cols() > 40_000 { fail orge.error("${p.estimator}: the covariance of ${d.x.cols()} coefficients is too large") }
+}
+
+pub fn ridge(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    check(p, d)?
+    let g = prior(p)?
+    let (tol, max_iter, scored) = (p.positive("tol")?, p.count("max_iter", 1)?, p.flag("compute_score")?)
+    let c = learn.centred.Centred.of(d, p.flag("fit_intercept")?)?
+    // The variance around the mean, also without an intercept.
+    let spread = learn.centred.make(d.x.select_columns([0u32]), d.y, 1, d.weights, true)?
+    let alpha0 = if p.is_none("alpha_init") { 1.0 / (learn.la.square_sum(spread.y) / c.total + std.f64.EPSILON) } else { p.num("alpha_init", 0.0, std.f64.MAX)? }
+    let lambda0 = if p.is_none("lambda_init") { 1.0 } else { p.num("lambda_init", 0.0, std.f64.MAX)? }
+    let q = c.cols()
+    let a = axes(c, false)
+    loop {
+        let (alpha, lambda) = (alpha0, lambda0)
+        let (coef, error) = mean(c, a, lambda / alpha)
+        let (steps, scores): (u64, Vec<f64>) = (0, [])
+        let last: Vec<f64> = []
+        while steps < max_iter {
+            steps += 1
+            if scored { scores.push(evidence(g, a, c.total, q, alpha, lambda, coef, error)) }
+            // How many coefficients the data determine.
+            let known: f64 = 0.0
+            for v in a.values { known += v / (v + lambda / alpha) }
+            lambda = (known + 2.0 * g.l1) / (learn.la.square_sum(coef) + 2.0 * g.l2)
+            alpha = (c.total - known + 2.0 * g.a1) / (error + 2.0 * g.a2)
+            let change = std.f64.INFINITY
+            if last.len() != 0 {
+                learn.la.axpy(mut last, -1.0, coef)
+                change = learn.la.norm1(last)
+            }
+            last = coef
+            let (next, next_error) = mean(c, a, lambda / alpha)
+            coef = next
+            error = next_error
+            if change < tol { break }
+        }
+        if !(lambda > 0.0) || !(alpha > 0.0) || alpha.is_infinite() || lambda.is_infinite() { fail orge.error("${p.estimator}: a precision became ${if alpha > 0.0 && alpha.is_finite() { lambda } else { alpha }}; use positive priors") }
+        // Rounding errors in the values, compared with what is added to them.
+        let top: f64 = 0.0
+        for v in a.values { top = std.f64.max(top, v) }
+        if !a.exact && std.f64.EPSILON * q.to_f64() * top * alpha > 1.0e-9 * lambda {
+            a = axes(c, true)
+            continue
+        }
+        if scored { scores.push(evidence(g, a, c.total, q, alpha, lambda, coef, error)) }
+        // 1 / lambda in every direction, less in those that the data know.
+        let k = a.values.len()
+        let part = Vec.filled<f64>(k * q, 0.0)
+        for i in 0..k { learn.la.axpy(mut part[i * q..(i + 1) * q], alpha * a.values[i] / (lambda * (alpha * a.values[i] + lambda)), a.rows[i * q..(i + 1) * q]) }
+        let sigma = Vec.filled<f64>(q * q, 0.0)
+        if k == q {
+            // All directions are known. This way no digits cancel.
+            for i in 0..k { for j in i * q..(i + 1) * q { part[j] = a.rows[j] / (alpha * a.values[i] + lambda) } }
+        }
+        if k > 0 { sigma = learn.la.Math.row_products(learn.la.transpose(a.rows, k, q), q, learn.la.transpose(part, k, q), q, k) }
+        if k != q { for j in 0..q {
+            learn.la.scale(mut sigma[j * q..(j + 1) * q], -1.0)
+            sigma[j * q + j] = sigma[j * q + j] + 1.0 / lambda
+        } }
+        let b = c.intercepts(coef)
+        let m = learn.model.regression(p, d, coef, b)
+        put_common(mut m, c, alpha, steps, scores)
+        m.put_number("lambda_", lambda)
+        m.put("sigma_", [q, q], sigma)
+        return m
+    }
+}
+
+// The logarithm of the marginal likelihood of the targets, with the priors of the precisions.
+priv fn evidence(g: Prior, a: Axes, total: f64, p: u64, alpha: f64, lambda: f64, coef: [f64], error: f64) -> f64 {
+    let ln: fn(f64) -> f64 = { x => std.f64.ln(x) }
+    let det = (p - a.values.len()).to_f64() * ln(lambda)
+    for v in a.values { det += ln(lambda + alpha * v) }
+    g.l1 * ln(lambda) - g.l2 * lambda + g.a1 * ln(alpha) - g.a2 * alpha
+        + 0.5 * (p.to_f64() * ln(lambda) + total * ln(alpha) - alpha * error - lambda * learn.la.square_sum(coef) - det - total * ln(6.283185307179586))
+}
+
+// ---- ARDRegression ----
+
+// The covariance of the kept coefficients: only its diagonal and determinant, or all of it. And their means.
+priv struct Posterior { coef: Vec<f64>, diagonal: Vec<f64>, log_det: f64, sigma: Vec<f64> }
+
+// `gram` is `X'X` if there are at least as many rows as columns. Otherwise `x` holds the columns, and a system with a row per row of the data is solved.
+priv fn posterior(gram: Vec<f64>, x: Vec<f64>, n: u64, p: u64, xy: Vec<f64>, alpha: f64, lambda: Vec<f64>, keep: Vec<u64>, full: bool) -> Posterior needs { learn.Work } fails { orge.Error } {
+    let k = keep.len()
+    let out = Posterior { coef: [], diagonal: Vec.filled<f64>(k, 0.0), log_det: 0.0, sigma: [] }
+    // Everything is scaled by the roots of the prior variances: sigma = r (I + r alpha X'X r)^-1 r.
+    let r: Vec<f64> = [std.f64.sqrt(1.0 / lambda[j]) for j in keep]
+    let goal: Vec<f64> = [alpha * r[i] * xy[keep[i]] for i in 0..k]
+    let size = if gram.len() != 0 { k } else { n }
+    let a = Vec.filled<f64>(size * size, 0.0)
+    let half = Vec.filled<f64>(0, 0.0)
+    if gram.len() != 0 { for i in 0..k { for j in 0..k { a[i * k + j] = alpha * r[i] * gram[keep[i] * p + keep[j]] * r[j] } } } else {
+        for i in 0..k { for t in 0..n { half.push(std.f64.sqrt(alpha) * r[i] * x[keep[i] * n + t]) } }
+        a = learn.la.Math.outer_gram(learn.la.transpose(half, k, n), n, k)
+    }
+    for i in 0..size { a[i * size + i] = a[i * size + i] + 1.0 }
+    if !learn.la.Math.cholesky(mut a, size) { fail orge.error("the data have numbers that are too large: scale them") }
+    for i in 0..size { out.log_det -= 2.0 * std.f64.ln(a[i * size + i]) }
+    for v in r { out.log_det += 2.0 * std.f64.ln(v) }
+    // Row i of `w` solves L w = (unit vector i, or row i of `half`).
+    let w = if gram.len() != 0 { Vec.filled<f64>(k * k, 0.0) } else { half }
+    if gram.len() != 0 { for i in 0..k { w[i * k + i] = 1.0 } }
+    learn.la.pieces(mut w, 16 * size, k * size * size > 200_000) { _t, mut rows => for i in 0..rows.len() / size { learn.la.solve_lower(a, size, mut rows[i * size..(i + 1) * size]) } }
+    let small: Vec<f64> = []
+    if gram.len() != 0 {
+        small = goal
+        learn.la.cholesky_solve(a, k, mut small)
+    } else {
+        // (I + H H')^-1 = I - H (I + H'H)^-1 H'
+        let sum = Vec.filled<f64>(n, 0.0)
+        for i in 0..k { learn.la.axpy(mut sum, goal[i], w[i * n..(i + 1) * n]) }
+        small = [goal[i] - learn.la.dot(w[i * n..(i + 1) * n], sum) for i in 0..k]
+    }
+    out.coef = [small[i] * r[i] for i in 0..k]
+    let own = if gram.len() != 0 { 0.0 } else { 1.0 }
+    let sign = if gram.len() != 0 { 1.0 } else { -1.0 }
+    for i in 0..k { out.diagonal[i] = r[i] * r[i] * (own + sign * learn.la.square_sum(w[i * size..(i + 1) * size])) }
+    if full {
+        out.sigma = learn.la.Math.outer_gram(w, k, size)
+        for i in 0..k { for j in 0..k { out.sigma[i * k + j] = r[i] * r[j] * ((if i == j { own } else { 0.0 }) + sign * out.sigma[i * k + j]) } }
+    }
+    out
+}
+
+pub fn relevance(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    check(p, d)?
+    if d.weights.len() != 0 { fail orge.error("${p.estimator} does not support sample_weight.") }
+    let g = prior(p)?
+    let (tol, max_iter, scored, limit) = (p.num("tol", 0.0)?, p.count("max_iter", 1)?, p.flag("compute_score")?, p.num("threshold_lambda", 0.0)?)
+    let c = learn.centred.Centred.of(d, p.flag("fit_intercept")?)?
+    let (n, q) = (c.rows(), c.cols())
+    if n < 2 { fail orge.error("${p.estimator} needs at least 2 rows") }
+    let xy = c.cross()
+    let gram: Vec<f64> = if n >= q { c.gram() } else { [] }
+    let columns: Vec<f64> = if n >= q { [] } else { learn.la.transpose(c.dense(), n, q) }
+    let middle = learn.la.sum(c.target(0)) / n.to_f64()
+    let alpha = 1.0 / (learn.la.square_sum([v - middle for v in c.target(0)]) / n.to_f64() + std.f64.EPSILON)
+    let lambda = Vec.filled<f64>(q, 1.0)
+    let coef = Vec.filled<f64>(q, 0.0)
+    let keep: Vec<u64> = [j for j in 0..q]
+    let (steps, scores): (u64, Vec<f64>) = (0, [])
+    while steps < max_iter && keep.len() > 0 {
+        steps += 1
+        let last = coef.clone()
+        let s = posterior(gram, columns, n, q, xy, alpha, lambda, keep, false)?
+        for i in 0..keep.len() { coef[keep[i]] = s.coef[i] }
+        let error = errors(c, coef)
+        let known: f64 = 0.0
+        for i in 0..keep.len() {
+            let j = keep[i]
+            let own = std.f64.max(0.0, 1.0 - lambda[j] * s.diagonal[i])
+            known += own
+            // Without a prior, a coefficient of 0 gets an infinite precision and is dropped.
+            let below = coef[j] * coef[j] + 2.0 * g.l2
+            lambda[j] = if below > 0.0 { std.f64.min(std.f64.MAX, (own + 2.0 * g.l1) / below) } else { std.f64.MAX }
+            if !(lambda[j] > 0.0) { fail orge.error("${p.estimator}: a precision became ${lambda[j]}; use positive priors") }
+        }
+        alpha = (n.to_f64() - known + 2.0 * g.a1) / (error + 2.0 * g.a2)
+        if !(alpha > 0.0) || alpha.is_infinite() { fail orge.error("${p.estimator}: the precision of the noise became $alpha; use positive priors") }
+        // Coefficients that are surely close to 0 go for good.
+        for j in keep { if !(lambda[j] < limit) { coef[j] = 0.0 } }
+        keep = [j for j in keep if lambda[j] < limit]
+        if scored {
+            let v = g.a1 * std.f64.ln(alpha) - g.a2 * alpha + 0.5 * (s.log_det + n.to_f64() * std.f64.ln(alpha) - alpha * error)
+            for j in 0..q { v += (g.l1 + 0.5) * std.f64.ln(lambda[j]) - g.l2 * lambda[j] - 0.5 * lambda[j] * coef[j] * coef[j] }
+            scores.push(v)
+        }
+        learn.la.axpy(mut last, -1.0, coef)
+        if steps > 1 && learn.la.norm1(last) < tol { break }
+    }
+    let sigma: Vec<f64> = []
+    if keep.len() > 0 {
+        let s = posterior(gram, columns, n, q, xy, alpha, lambda, keep, true)?
+        for i in 0..keep.len() { coef[keep[i]] = s.coef[i] }
+        sigma = s.sigma
+    }
+    let b = c.intercepts(coef)
+    let m = learn.model.regression(p, d, coef, b)
+    put_common(mut m, c, alpha, steps, scores)
+    m.put("lambda_", [q], lambda)
+    m.put("sigma_", [keep.len(), keep.len()], sigma)
+    m
+}
+
+/// The standard deviation of the prediction for every row: that of the noise and that of the coefficients together.
+pub fn deviations(m: learn.model.Model, x: learn.data.Matrix) -> learn.model.Array needs { learn.Work } fails { orge.Error } {
+    let p = x.cols()
+    let (sigma, offset, lambda, alpha) = (m.numbers("sigma_")?, m.numbers("X_offset_")?, m.numbers("lambda_")?, m.numbers("alpha_")?)
+    let k = std.f64.sqrt(sigma.len().to_f64()).round().to_u64()
+    if k > p || (k < p && lambda.len() != p) || sigma.len() != k * k || offset.len() != p || alpha.len() != 1 || !(alpha[0] > 0.0) { fail orge.error("the model's covariance does not fit its coefficients") }
+    // The covariance is that of the columns with the lowest precisions; the others were dropped.
+    let keep: Vec<u64> = [j for j in 0..p]
+    if k < p {
+        keep = [j.to_u64() for j in learn.stats.order(lambda)]
+        keep.truncate(k)
+        keep.sort()
+    }
+    let out = Vec.filled<f64>(x.rows(), 0.0)
+    learn.la.pieces(mut out, 256, x.rows() * k * k > 200_000) { t, mut part =>
+        let (row, some, turned) = (Vec.filled<f64>(p, 0.0), Vec.filled<f64>(k, 0.0), Vec.filled<f64>(k, 0.0))
+        for i in 0..part.len() {
+            x.fill_row(t * 256 + i, mut row)
+            for j in 0..k { some[j] = row[keep[j]] - offset[keep[j]] }
+            learn.la.square_times(sigma, k, some, mut turned)
+            part[i] = std.f64.sqrt(std.f64.max(0.0, learn.la.dot(some, turned)) + 1.0 / alpha[0])
+        }
+    }
+    learn.model.Array { shape: [x.rows()], values: out }
+}

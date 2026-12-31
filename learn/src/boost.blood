@@ -1,0 +1,905 @@
+/// Gradient boosting. orge grows every tree from the gradients; the losses, the values of the leaves, the choice of thresholds and the stopping rules here
+/// are those of scikit-learn's `GradientBoosting*` and `HistGradientBoosting*`.
+namespace learn.boost
+
+/// The model: rounds of `outputs` trees each, whose leaf values add up to scores.
+pub struct Boosted {
+    trees: learn.forest.Trees
+    outputs: u64
+    /// The scores before the first round.
+    base: Vec<f64>
+    link: learn.model.Link
+    /// The model whose predictions take the place of `base`, if there is one: the parameter `init`.
+    first: Vec<learn.model.Model> = []
+}
+
+// The scores that the predictions of `first` amount to. Probabilities stay a rounding error away from 0 and 1.
+priv fn before(first: learn.model.Model, link: learn.model.Link, x: learn.data.Matrix) -> Vec<f64> needs { learn.Work } fails { orge.Error } {
+    if !first.is_classifier() { return first.predict(x)?.values }
+    let (p, k) = (first.predict(x, "proba")?.values, first.classes[0].len())
+    let logs: Vec<f64> = [std.f64.ln(std.f64.clamp(v, std.f64.EPSILON, 1.0 - std.f64.EPSILON)) for v in p]
+    if link == .Softmax {
+        for r in 0..x.rows() {
+            let mean = learn.la.sum(logs[r * k..(r + 1) * k]) / k.to_f64()
+            for c in r * k..(r + 1) * k { logs[c] -= mean }
+        }
+        return logs
+    }
+    let share = if link == .Double { 0.5 } else { 1.0 }
+    [share * (logs[2 * r + 1] - std.f64.ln(1.0 - std.f64.clamp(p[2 * r + 1], std.f64.EPSILON, 1.0 - std.f64.EPSILON))) for r in 0..x.rows()]
+}
+
+// ---- Losses ----
+
+@derive(Copy, Eq)
+priv enum Kind { Squared, Absolute, Quantile, Huber, Poisson, Gamma, Binomial, Multinomial, Exponential }
+
+// `alpha` is the quantile of the quantile and Huber losses, and `delta` where the Huber loss becomes linear.
+@derive(Copy)
+priv struct Loss { kind: Kind, alpha: f64 = 0.5, delta: f64 = 0.0, outputs: u64 = 1 }
+
+// Loss, first and second derivative by the score of one row. The second is 1 where the loss has none of use.
+priv fn Loss.point(l: Loss, y: f64, f: f64) -> (f64, f64, f64) {
+    let r = y - f
+    match l.kind {
+        .Squared => (0.5 * r * r, -r, 1.0)
+        .Absolute => (r.abs(), if r < 0.0 { 1.0 } else { -1.0 }, 1.0)
+        .Quantile => if r >= 0.0 { (l.alpha * r, -l.alpha, 1.0) } else { ((l.alpha - 1.0) * r, 1.0 - l.alpha, 1.0) }
+        .Huber => if r.abs() <= l.delta { (0.5 * r * r, -r, 1.0) } else { (l.delta * (r.abs() - 0.5 * l.delta), if r > 0.0 { -l.delta } else { l.delta }, 1.0) }
+        .Poisson => {
+            let m = std.f64.exp(f)
+            (m - y * f, m - y, m)
+        }
+        .Gamma => {
+            let q = y * std.f64.exp(-f)
+            (f + q, 1.0 - q, q)
+        }
+        .Exponential => {
+            let (up, down) = (std.f64.exp(-f), std.f64.exp(f))
+            (y * up + (1.0 - y) * down, (1.0 - y) * down - y * up, y * up + (1.0 - y) * down)
+        }
+        _ => {
+            let q = learn.model.sigmoid(f)
+            (learn.glm.softplus(f) - y * f, q - y, q * learn.model.sigmoid(-f))
+        }
+    }
+}
+
+const PART: u64 = 2048
+
+// The same loss where four rows at a time can be computed.
+priv fn Loss.common(l: Loss) -> Option<learn.exp.Loss> { if l.kind == .Binomial { .Some(.Logistic) } else if l.kind == .Poisson { .Some(.Poisson) } else if l.kind == .Gamma { .Some(.Gamma) } else { .None } }
+
+// Gradients and hessians without weights: for every row, a pair for each output.
+priv fn Loss.pairs(l: Loss, s: Side, mut out: Vec<f64>) needs { learn.Work } {
+    let k = l.outputs
+    learn.la.pieces(mut out, PART * 2 * k, s.rows * k > 10_000) { part, mut xs =>
+        let q = Vec.filled<f64>(k, 0.0)
+        let done: u64 = 0
+        if l.common() is .Some(kind) {
+            while done + 4 <= xs.len() / 2 {
+                let r = part * PART + done
+                let v = std.simd.f64x4.load_slice(s.raw, r)
+                if !learn.exp.fits(v) { break }
+                let (_, g, h) = learn.exp.point4(kind, std.simd.f64x4.load_slice(s.y, r), v)
+                for j in 0..4 {
+                    xs[2 * (done + j)] = std.simd.f64x4.lane(g, j)
+                    xs[2 * (done + j) + 1] = std.simd.f64x4.lane(h, j)
+                }
+                done += 4
+            }
+        }
+        for i in done..xs.len() / (2 * k) {
+            let r = part * PART + i
+            if k == 1 {
+                let (_, g, h) = l.point(s.y[r], s.raw[r])
+                xs[2 * i] = g
+                xs[2 * i + 1] = h
+                continue
+            }
+            learn.model.softmax(s.raw[r * k..(r + 1) * k], mut q)
+            for c in 0..k {
+                xs[2 * (i * k + c)] = q[c] - (if s.y[r].to_u64() == c { 1.0 } else { 0.0 })
+                xs[2 * (i * k + c) + 1] = q[c] * (1.0 - q[c])
+            }
+        }
+    }
+}
+
+// The weighted mean of the loss over the rows that `only` allows.
+priv fn Loss.mean(l: Loss, s: Side, only: Vec<bool>, want: bool) -> f64 needs { learn.Work } {
+    let k = l.outputs
+    let sums = learn.la.tasks((s.rows + PART - 1) / PART, s.rows * k > 10_000, { part =>
+        let (sum, weight) = (0.0f64, 0.0f64)
+        let (r, end) = (part * PART, std.num.min(s.rows, (part + 1) * PART))
+        if l.common() is .Some(kind) { if only.len() == 0 && s.w.len() == 0 {
+            let four = std.simd.f64x4.splat(0.0)
+            while r + 4 <= end {
+                let v = std.simd.f64x4.load_slice(s.raw, r)
+                if !learn.exp.fits(v) { break }
+                four = std.simd.f64x4.add(four, learn.exp.point4(kind, std.simd.f64x4.load_slice(s.y, r), v).0)
+                r += 4
+            }
+            sum = std.simd.f64x4.reduce_add(four)
+            weight = (r - part * PART).to_f64()
+        } }
+        let all = Vec.filled<f64>(k, 0.0)
+        for r in r..end {
+            if only.len() > 0 { if only[r] != want { continue } }
+            let w = if s.w.len() == 0 { 1.0 } else { s.w[r] }
+            weight += w
+            if w == 0.0 { continue }
+            if k == 1 { sum += w * l.point(s.y[r], s.raw[r]).0 } else {
+                let row = s.raw[r * k..(r + 1) * k]
+                let top = row[learn.model.largest(row)]
+                sum += w * (std.f64.ln(learn.exp.below(row, top, mut all)) + top - row[s.y[r].to_u64()])
+            }
+        }
+        (sum, weight)
+    })
+    let (sum, weight) = (0.0f64, 0.0f64)
+    for v in sums {
+        sum += v.0
+        weight += v.1
+    }
+    sum / weight
+}
+
+// Whether leaves get a quantile of the residuals.
+priv fn Loss.by_order(l: Loss) -> bool { l.kind == .Absolute || l.kind == .Quantile || l.kind == .Huber }
+
+// The best constant for these residuals. `HistGradientBoosting*` interpolates between values where there are no weights.
+priv fn Loss.middle(l: Loss, r: [f64], w: [f64], hist: bool) -> f64 {
+    let q = if l.kind == .Quantile { l.alpha } else { 0.5 }
+    let m = if hist && w.len() == 0 { learn.stats.quantile(r, [], q) } else { learn.stats.first_quantile(r, w, q) }
+    if l.kind != .Huber { return m }
+    let (sum, weight) = (0.0f64, 0.0f64)
+    for i in 0..r.len() {
+        let own = if w.len() == 0 { 1.0 } else { w[i] }
+        sum += own * std.num.clamp(r[i] - m, -l.delta, l.delta)
+        weight += own
+    }
+    m + sum / weight
+}
+
+// The scores to start from.
+priv fn Loss.start(l: Loss, s: Side) -> Vec<f64> {
+    if l.by_order() { return [Loss { kind: if l.kind == .Quantile { Kind.Quantile } else { .Absolute }, alpha: l.alpha }.middle(s.y, s.w, true)] }
+    let share = Vec.filled<f64>(l.outputs, 0.0)
+    let total: f64 = 0.0
+    for r in 0..s.rows {
+        let w = if s.w.len() == 0 { 1.0 } else { s.w[r] }
+        total += w
+        if l.outputs == 1 { share[0] += w * s.y[r] } else { share[s.y[r].to_u64()] += w }
+    }
+    learn.la.scale(mut share, 1.0 / total)
+    let tiny = 10.0 * std.f64.EPSILON
+    if l.kind == .Squared { return share }
+    if l.kind == .Poisson || l.kind == .Gamma { return [std.f64.ln(std.num.max(share[0], tiny))] }
+    for c in 0..share.len() { share[c] = std.num.clamp(share[c], tiny, 1.0 - tiny) }
+    if l.outputs == 1 {
+        let odds = std.f64.ln(share[0] / (1.0 - share[0]))
+        return [if l.kind == .Exponential { 0.5 * odds } else { odds }]
+    }
+    let logs: Vec<f64> = [std.f64.ln(v) for v in share]
+    let mean = learn.la.sum(logs) / logs.len().to_f64()
+    [v - mean for v in logs]
+}
+
+// ---- Thresholds ----
+
+// For every feature the thresholds between its bins, or the number of its categories, and whether values are missing.
+priv struct Bins { cuts: Vec<Vec<f64>>, categories: Vec<u32>, missing: Vec<bool> }
+
+const SAMPLE: u64 = 200_000
+
+// Halfway between neighbouring values if there are at most `most`, otherwise quantiles. `x` is sorted; `w` has its weights or is empty.
+priv fn thresholds(x: Vec<f64>, w: Vec<f64>, most: u64) -> Vec<f64> {
+    let distinct: u64 = 0
+    for i in 0..x.len() { if i == 0 || x[i] != x[i - 1] { distinct += 1 } }
+    let out: Vec<f64> = []
+    if distinct <= most {
+        for i in 1..x.len() { if x[i] != x[i - 1] { out.push(if x[i].is_infinite() || x[i - 1].is_infinite() { std.num.clamp(x[i - 1], std.f64.MIN, std.f64.MAX) } else { 0.5 * (x[i] + x[i - 1]) }) } }
+        return out
+    }
+    let total = if w.len() == 0 { x.len().to_f64() } else { learn.la.sum(w) }
+    let (sum, i) = (0.0f64, 0u64)
+    for b in 1..most {
+        let want = total * b.to_f64() / most.to_f64()
+        if w.len() == 0 {
+            i = std.num.max(i, std.num.min(want.ceil().to_u64(), x.len()) - 1)
+            sum = i.to_f64()
+        }
+        while i + 1 < x.len() && w.len() > 0 && sum + w[i] < want {
+            sum += w[i]
+            i += 1
+        }
+        // Exactly at the border between two values: their mean.
+        let v = if i + 1 < x.len() && sum + (if w.len() == 0 { 1.0 } else { w[i] }) == want { 0.5 * (x[i] + x[i + 1]) } else { x[i] }
+        if v.is_infinite() { continue }
+        if out.len() == 0 || out[out.len() - 1] < v { out.push(v) }
+    }
+    out
+}
+
+priv fn bins(x: learn.grow.Features, w: Vec<f64>, rows: Vec<u32>, most: u64) -> Bins needs { learn.Work } {
+    let made = learn.la.tasks(x.cols, true, { j =>
+        let (keys, pairs): (Vec<u32>, Vec<(f64, f64)>) = ([], [])
+        let missing = false
+        for r in rows {
+            let v = x.values[j * x.rows + r.to_u64()]
+            if v.is_nan() { missing = true } else if x.categories[j] == 0 { if w.len() == 0 { keys.push(learn.grow.ordered(v)) } else if w[r.to_u64()] > 0.0 { pairs.push((v.to_f64(), w[r.to_u64()])) } }
+        }
+        keys.sort()
+        pairs.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+        (if x.categories[j] > 0 { [] } else if w.len() == 0 { thresholds([learn.grow.unordered(v).to_f64() for v in keys], [], most) } else { thresholds([v.0 for v in pairs], [v.1 for v in pairs], most) }, missing)
+    })
+    Bins { cuts: [v.0.clone() for v in made], categories: x.categories.clone(), missing: [v.1 for v in made] }
+}
+
+// The rows as numbers of bins, which orge takes for the data.
+priv fn Bins.codes(b: Bins, x: learn.grow.Features, rows: Vec<u32>) -> orge.data.Matrix needs { learn.Work } fails { orge.Error } {
+    let out = Vec.filled<f32>(rows.len() * x.cols, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut out, PART * x.cols) { part, mut xs =>
+        for j in 0..x.cols {
+            let cuts = b.cuts[j]
+            for i in 0..xs.len() / x.cols {
+                let v = x.values[j * x.rows + rows[part * PART + i].to_u64()]
+                xs[i * x.cols + j] = if v.is_nan() || b.categories[j] > 0 { v } else {
+                    let f = v.to_f64()
+                    std.slice.partition_point(cuts, { c => c < f }).to_f32()
+                }
+            }
+        }
+    }
+    orge.data.Matrix.dense(out, rows.len(), x.cols)?
+}
+
+priv fn Bins.count(b: Bins, j: u64) -> u64 { if b.categories[j] > 0 { b.categories[j].to_u64() } else { b.cuts[j].len() + 1 } }
+
+// ---- Trees from orge ----
+
+// Rows with their scores. `data` holds the numbers of the bins.
+priv struct Side { rows: u64, y: Vec<f64>, w: Vec<f64>, data: orge.data.Dataset, raw: Vec<f64> }
+
+priv struct Rules { hist: bool, rate: f64, lambda: f64, min_split: f64, min_decrease: f64, alpha: f64 }
+
+priv struct Engine {
+    b: Bins
+    q: orge.param.Params
+    bins: orge.bins.Bins
+    grower: orge.grow.Grower
+    /// The least sum of hessians in a leaf. orge counts its rows unless all have the same hessian, which then does the same.
+    min_leaf: f64
+    // For every row its gradient and hessian for orge, and the leaf it is in. Memory that is used again for every tree.
+    given: Vec<f32> = []
+    at: Vec<std.sync.Atomic<u32>> = []
+}
+
+priv fn Engine.new(p: learn.param.Params, move b: Bins, x: learn.grow.Features, s: Side, hist: bool, even: bool, signs: Vec<i32>) -> Engine needs { learn.Work } fails { orge.Error } {
+    let (n, cols) = (s.rows, x.cols)
+    let least: f64 = if p.is_share("min_samples_leaf") && !hist { (p.num("min_samples_leaf", 0.0, 1.0)? * n.to_f64()).ceil() } else { p.count("min_samples_leaf", 1)?.to_f64() }
+    let bound = if hist { 0.0 } else { p.num("min_weight_fraction_leaf", 0.0, 0.5)? }
+    // A bound on the weight is one on the count if there are no weights.
+    if s.w.len() == 0 {
+        least = std.num.max(least, (bound * n.to_f64()).ceil())
+        bound = 0.0
+    }
+    let same = even && s.w.len() == 0
+    // Where this is the same as the least sum, it is still faster.
+    let counts = least > 1.0
+    let q = orge.param.Params { min_child_rows: if counts { least.to_u64() } else { 0 }, tree_method: .Hist }
+    q.max_depth = p.count("max_depth", 1, 0)?
+    q.max_leaves = p.count("max_leaf_nodes", 2, 0)?
+    if q.max_depth > 0x7fff_ffff || q.max_leaves > 0x7fff_ffff { fail orge.error("${p.estimator}: max_depth and max_leaf_nodes must be smaller") }
+    if q.max_leaves > 0 { q.grow_policy = .LossGuide }
+    let tried = if hist { std.num.max(1, (p.num("max_features", 0.0, 1.0)? * cols.to_f64()).ceil().to_u64()) } else { learn.forest.tried(p, cols)? }
+    // orge rounds the share down to a number of features.
+    if tried < cols { q.colsample_bynode = ((tried.to_f64() + 0.5) / cols.to_f64()).to_f32() }
+    q.max_cat_to_onehot = 1
+    q.max_cat_threshold = 256
+    q.monotone_constraints = signs.clone()
+    if hist { q.interaction_constraints = groups(p, cols)? }
+    let weight = if s.w.len() == 0 { n.to_f64() } else { learn.la.sum(s.w) }
+    let ptrs: Vec<u32> = [0]
+    let values: Vec<f32> = []
+    let widest: u64 = 2
+    for j in 0..cols {
+        let m = b.count(j)
+        for i in 0..m { values.push(if b.categories[j] > 0 { i.to_f32() } else { (i + 1).to_f32() }) }
+        ptrs.push(values.len().to_u32())
+        widest = std.num.max(widest, m)
+    }
+    q.max_bin = widest
+    let ready = orge.bins.quantize(s.data.x, s.data.meta, orge.bins.Cuts { ptrs, values }, [if m { n - 1 } else { n } for m in b.missing], 0.0, widest)?
+    q.check(cols)?
+    ready.pack()
+    Engine { q, grower: orge.grow.Grower.new(ready), bins: ready, b, min_leaf: if same { least - 0.5 } else { bound * weight * 0.999999 }, given: Vec.filled<f32>(n * 2, 0.0f32), at: Vec.zeroed_atomic_u32(n) }
+}
+
+// The features that may appear together below each other. Those in no group are one more group.
+priv fn groups(p: learn.param.Params, cols: u64) -> Vec<Vec<u32>> fails { orge.Error } {
+    let text = p.text("interaction_cst")
+    if text == "None" { return [] }
+    if text == "no_interactions" { return [[j.to_u32()] for j in 0..cols] }
+    let out: Vec<Vec<u32>> = []
+    if text == "pairwise" {
+        for a in 0..cols { for b in a + 1..cols { out.push([a.to_u32(), b.to_u32()]) } }
+        return out
+    }
+    let left = Vec.filled<bool>(cols, true)
+    for part in text.split(";") {
+        let one: Vec<u32> = []
+        for w in part.split(",") { if w.trim().len() > 0 {
+            let j = std.num.parse_u64(w.trim()) catch { _ => cols }
+            if j >= cols { fail orge.error("Interaction constraints must consist of integer indices in [0, n_features - 1] = [0, ${cols - 1}], specifying the position of features, got invalid indices: `$part`") }
+            one.push(j.to_u32())
+            left[j] = false
+        } }
+        out.push(one)
+    }
+    let rest: Vec<u32> = [j.to_u32() for j in 0..cols if left[j]]
+    if rest.len() > 0 { out.push(rest) }
+    out
+}
+
+// What the rows in one node add up to. The rows out of the bag do not count.
+@derive(Copy)
+priv struct Sum { rows: f64 = 0.0, w: f64 = 0.0, g: f64 = 0.0, square: f64 = 0.0, h: f64 = 0.0 }
+
+priv fn Sum.plus(a: Sum, b: Sum) -> Sum { Sum { rows: a.rows + b.rows, w: a.w + b.w, g: a.g + b.g, square: a.square + b.square, h: a.h + b.h } }
+
+priv fn Sum.impurity(s: Sum) -> f64 { if s.w > 0.0 { std.num.max(0.0, s.square / s.w - s.g / s.w * (s.g / s.w)) } else { 0.0 } }
+
+// The sums of every leaf. The rows are cut into parts of fixed sizes, so the number of threads changes nothing. With many nodes there is one part.
+priv fn Engine.sums(e: Engine, nodes: u64, step: u64, k: u64, pairs: Vec<f64>, bag: Vec<bool>, w: Vec<f64>) -> Vec<Sum> needs { learn.Work } {
+    let n = e.at.len()
+    let size = if nodes > n / 64 { n } else { std.num.max(8192, n / 32 + 1) }
+    let parts = learn.la.tasks((n + size - 1) / size, true, { p =>
+        let sums = Vec.filled<Sum>(nodes, Sum {})
+        for i in p * size..std.num.min(n, (p + 1) * size) {
+            if bag.len() > 0 && !bag[i] { continue }
+            let (g, w) = (-pairs[i * step + 2 * k], if w.len() == 0 { 1.0 } else { w[i] })
+            let j = e.at[i].load(.Relaxed).to_u64()
+            sums[j] = sums[j].plus(Sum { rows: 1.0, w, g: w * g, square: w * g * g, h: w * pairs[i * step + 2 * k + 1] })
+        }
+        sums
+    })
+    let out = Vec.filled<Sum>(nodes, Sum {})
+    for p in parts { for j in 0..nodes { out[j] = out[j].plus(p[j]) } }
+    out
+}
+
+// The leaf of every row.
+priv fn leaves(t: learn.tree.Tree, s: Side) -> Vec<u32> needs { learn.Work } {
+    let (x, cols) = (s.data.x.dense_values(), s.data.x.cols())
+    let parts = learn.la.tasks((s.rows + PART - 1) / PART, s.rows > 5_000, { part => [t.leaf(x[r * cols..(r + 1) * cols]).to_u32() for r in part * PART..std.num.min(s.rows, (part + 1) * PART)] })
+    let out: Vec<u32> = Vec.with_capacity(s.rows)
+    for p in parts { out.append_copy(p) }
+    out
+}
+
+// The same for the rows that orge has just grown the tree from, which it kept sorted by leaf. Every row is in one, and without leaves all are in the root.
+// The rows of a leaf are scattered, so the threads need atomic numbers to write to.
+priv fn place(g: orge.grow.Grown, mut at: Vec<std.sync.Atomic<u32>>) needs { learn.Work } {
+    if g.leaves.len() == 0 { for i in 0..at.len() { at[i].store(0, .Relaxed) } }
+    let runs = g.runs()
+    let _ = learn.la.tasks(runs.len(), at.len() > 10_000, { k =>
+        for i in g.rows_of(runs[k]) { at[i.to_u64()].store(runs[k].0.to_u32(), .Relaxed) }
+        0u32
+    })
+}
+
+const TOP: f64 = 1024.0
+
+// The largest power of 2 up to `x`, or 0 if there is none.
+priv fn power(x: f64) -> f64 { if x > 0.0 && x.is_finite() { std.f64.pow(2.0, std.f64.log2(x).floor()) } else { 0.0 } }
+
+@inline(always)
+priv fn weight(bag: Vec<bool>, w: Vec<f64>, i: u64) -> f64 { if bag.len() > 0 && !bag[i] { 0.0 } else if w.len() == 0 { 1.0 } else { w[i] } }
+
+// The gradient and hessian that shape the tree. `GradientBoosting*` fits the gradients alone.
+@inline(always)
+priv fn Rules.pair(r: Rules, pairs: Vec<f64>, at: u64, w: f64) -> (f64, f64) { (w * pairs[at], if r.hist { w * pairs[at + 1] } else { w }) }
+
+// Grows a tree for output `k`, adds its leaf values to the scores of both sides and returns it with thresholds instead of bins.
+priv fn Engine.grow(mut e: Engine, l: Loss, r: Rules, pairs: Vec<f64>, k: u64, bag: Vec<bool>, mut s: Side, mut held: Side, seed: u32) -> learn.tree.Tree needs { learn.Work } fails { orge.Error } {
+    let (n, step) = (s.rows, 2 * l.outputs)
+    let tops = learn.la.tasks((n + PART - 1) / PART, n > 10_000, { p =>
+        let (top, most) = (0.0f64, 0.0f64)
+        for i in p * PART..std.num.min(n, (p + 1) * PART) {
+            let (g, h) = r.pair(pairs, i * step + 2 * k, weight(bag, s.w, i))
+            if g.abs() > top || g.is_nan() { top = g.abs() }
+            if h.abs() > most || h.is_nan() { most = h.abs() }
+        }
+        (top, most)
+    })
+    let (top, most) = (learn.la.norm_inf([v.0 for v in tops]), learn.la.norm_inf([v.1 for v in tops]))
+    if !top.is_finite() || !most.is_finite() { fail orge.error("the gradients are not finite; the targets or the learning rate may be too large") }
+    let grown = orge.grow.Grown { tree: orge.tree.Tree.new(s.data.x.cols(), 1), leaves: [] }
+    // orge ignores gains below a fixed size, so the gradients get a common scale. The hessians get one as well.
+    // Powers of 2 change no digits, so a scale does not decide between splits that are equally good.
+    let (up, down) = (power(TOP / top), power(1.0 / most))
+    if up > 0.0 && down > 0.0 {
+        std.tasks.par_for_chunks_mut(mut e.given, 2 * PART) { p, mut out =>
+            for i in 0..out.len() / 2 {
+                let at = p * PART + i
+                let (g, h) = r.pair(pairs, at * step + 2 * k, weight(bag, s.w, at))
+                out[2 * i] = (g * up).to_f32()
+                out[2 * i + 1] = (h * down).to_f32()
+                // orge counts the rows with a gradient or a hessian. This one is too small to change a sum.
+                if out[2 * i] == 0.0f32 && out[2 * i + 1] == 0.0f32 && (bag.len() == 0 || bag[p * PART + i]) { out[2 * i] = std.f32.from_bits(1) }
+            }
+        }
+        e.q.lambda = (r.lambda * down).to_f32()
+        e.q.min_child_weight = (e.min_leaf * down).to_f32()
+        let rng = orge.num.Mt19937.new(seed)
+        let columns = orge.sample.Columns.new(s.data.x.cols(), [], e.q, mut rng)
+        grown = orge.single.grow(mut e.grower, e.bins, [], s.data.meta, e.given, e.q, 1.0f32, mut columns, mut rng)
+    }
+    let (t, value) = e.convert(grown.tree)
+    place(grown, mut e.at)
+    let sums = e.sums(t.nodes.len(), step, k, pairs, bag, s.w)
+    let count = t.nodes.len()
+    for b in 0..count {
+        let i = count - 1 - b
+        if t.nodes[i].kind != .Leaf { sums[i] = sums[t.nodes[i].left.to_u64()].plus(sums[t.nodes[i].right.to_u64()]) }
+    }
+    for i in 0..count {
+        t.impurity.push(sums[i].impurity())
+        t.samples.push(sums[i].rows)
+        t.weight.push(sums[i].w)
+        t.value.push(if sums[i].w > 0.0 { sums[i].g / sums[i].w } else { 0.0 })
+        // Where nothing was missing, missing values go with the majority.
+        let m = t.nodes[i]
+        if m.kind != .Leaf { if !e.b.missing[m.feature.to_u64()] { t.nodes[i].missing_left = sums[m.left.to_u64()].rows > sums[m.right.to_u64()].rows } }
+    }
+    let cut = Vec.filled<bool>(count, false)
+    let some = false
+    for i in 0..count {
+        let m = t.nodes[i]
+        if m.kind == .Leaf { continue }
+        let (a, b) = (sums[m.left.to_u64()], sums[m.right.to_u64()])
+        let gain = (sums[i].w * t.impurity[i] - a.w * a.impurity() - b.w * b.impurity()) / sums[0].w
+        cut[i] = sums[i].rows < r.min_split || (r.min_decrease > 0.0 && gain + std.f64.EPSILON < r.min_decrease) || (r.hist && std.num.min(a.h, b.h) < 0.001)
+        if cut[i] { some = true }
+    }
+    if some || r.alpha > 0.0 {
+        if some { t = t.cut(cut) }
+        if r.alpha > 0.0 { t = t.pruned(r.alpha) }
+        let own = leaves(t, s)
+        for i in 0..n { e.at[i].store(own[i], .Relaxed) }
+        sums = e.sums(t.nodes.len(), step, k, pairs, bag, s.w)
+        value = []
+    }
+    e.fill(mut t, l, r, sums, bag, s, [v * down / up for v in value])
+    let into = l.outputs
+    learn.la.pieces(mut s.raw, PART * into, n > 10_000) { p, mut raw =>
+        for i in 0..raw.len() / into { raw[i * into + k] = raw[i * into + k] + t.value[e.at[p * PART + i].load(.Relaxed).to_u64()] }
+    }
+    if held.rows > 0 {
+        let own = leaves(t, held)
+        for i in 0..held.rows { held.raw[i * into + k] = held.raw[i * into + k] + t.value[own[i].to_u64()] }
+    }
+    e.name(mut t)
+    t
+}
+
+// The tree with bins as thresholds, and orge's weights if they obey constraints that the best values may break.
+priv fn Engine.convert(e: Engine, g: orge.tree.Tree) -> (learn.tree.Tree, Vec<f64>) {
+    let t = learn.tree.Tree { width: 1 }
+    let depth = Vec.filled<u64>(g.nodes(), 0u64)
+    for i in 0..g.nodes() {
+        if g.is_leaf(i) {
+            t.nodes.push(learn.tree.end())
+            continue
+        }
+        let (l, r, f) = (g.left[i].to_u32(), g.right[i].to_u32(), g.feature[i])
+        let node = learn.tree.Node { kind: .Number, missing_left: g.default_left[i], feature: f, left: l, right: r, extra: 0, threshold: g.cond[i].to_f64() - 0.5 }
+        if g.is_cat[i] {
+            let set = learn.tree.Bits { a: 0, b: 0, c: 0, d: 0 }
+            for c in 0..e.b.categories[f.to_u64()].to_u64() { if !orge.tree.in_set(g.categories(i), c.to_f32()) { set = set.with(c) } }
+            node.kind = .Set
+            node.extra = t.sets.len().to_u32()
+            node.threshold = 0.0
+            t.sets.push(set)
+        }
+        t.nodes.push(node)
+        for c in [l.to_u64(), r.to_u64()] {
+            depth[c] = depth[i] + 1
+            t.depth = std.num.max(t.depth, depth[c])
+        }
+    }
+    if e.q.monotone_constraints.len() == 0 || g.weight.len() < g.nodes() { return (t, []) }
+    let each = g.weight.len() / g.nodes()
+    (t, [g.weight[i * each].to_f64() for i in 0..g.nodes()])
+}
+
+// The values of the leaves, with the learning rate in them; `given` has them before that, or is empty.
+priv fn Engine.fill(e: Engine, mut t: learn.tree.Tree, l: Loss, r: Rules, sums: Vec<Sum>, bag: Vec<bool>, s: Side, given: Vec<f64>) {
+    let count = t.nodes.len()
+    if l.by_order() {
+        let (rest, weights): (Vec<Vec<f64>>, Vec<Vec<f64>>) = ([[] for _i in 0..count], [[] for _i in 0..count])
+        for i in 0..s.rows { if bag.len() == 0 || bag[i] {
+            let j = e.at[i].load(.Relaxed).to_u64()
+            rest[j].push(s.y[i] - s.raw[i])
+            if s.w.len() > 0 { weights[j].push(s.w[i]) }
+        } }
+        for i in 0..count { if rest[i].len() > 0 { t.value[i] = r.rate * l.middle(rest[i], weights[i], r.hist) } }
+        return
+    }
+    if given.len() > 0 {
+        for i in 0..count { t.value[i] = r.rate * given[i] }
+        return
+    }
+    let factor = if l.kind == .Multinomial && !r.hist { r.rate * (l.outputs - 1).to_f64() / l.outputs.to_f64() } else { r.rate }
+    // A round of the histogram version that finds no split changes nothing.
+    if r.hist && count == 1 { factor = 0.0 }
+    for i in 0..count { if t.nodes[i].kind == .Leaf { t.value[i] = if sums[i].h + r.lambda > 1.0e-150 { factor * sums[i].g / (sums[i].h + r.lambda) } else { 0.0 } } }
+}
+
+// Puts the thresholds in the place of the bins.
+priv fn Engine.name(e: Engine, mut t: learn.tree.Tree) {
+    for i in 0..t.nodes.len() { if t.nodes[i].kind == .Number {
+        let (f, x) = (t.nodes[i].feature.to_u64(), t.nodes[i].threshold)
+        t.nodes[i].threshold = if x < 0.0 { std.f64.NEG_INFINITY } else if x.to_u64() >= e.b.cuts[f].len() { std.f64.INFINITY } else { e.b.cuts[f][x.to_u64()] }
+    } }
+}
+
+// ---- Training ----
+
+priv fn loss_of(p: learn.param.Params, hist: bool, classes: u64, y: [f64]) -> Loss fails { orge.Error } {
+    if classes > 0 {
+        let name = p.choice("loss", if hist { "log_loss" } else { "log_loss exponential" })?
+        if name == "exponential" {
+            if classes > 2 { fail orge.error("loss='exponential' is only suitable for a binary classification problem, you have n_classes=$classes. Please use loss='log_loss' instead.") }
+            return Loss { kind: .Exponential }
+        }
+        return if classes > 2 { Loss { kind: .Multinomial, outputs: classes } } else { Loss { kind: .Binomial } }
+    }
+    let name = p.choice("loss", if hist { "squared_error absolute_error poisson gamma quantile" } else { "squared_error absolute_error huber quantile" })?
+    let sum = learn.la.sum(y)
+    for v in y {
+        if name == "gamma" && v <= 0.0 { fail orge.error("loss='gamma' requires strictly positive y.") }
+        if name == "poisson" && (v < 0.0 || sum <= 0.0) { fail orge.error("loss='poisson' requires non-negative y and sum(y) > 0.") }
+    }
+    let alpha = 0.5
+    if name == "quantile" && hist && p.is_none("quantile") { fail orge.error("quantile must be a number with loss='quantile'") }
+    if name == "quantile" || name == "huber" {
+        alpha = p.num(if hist { "quantile" } else { "alpha" }, 0.0, 1.0)?
+        if alpha == 0.0 || alpha == 1.0 { fail orge.error("${p.estimator}: the quantile must be between 0 and 1") }
+    }
+    Loss { kind: match name { "squared_error" => .Squared, "absolute_error" => .Absolute, "quantile" => .Quantile, "huber" => .Huber, "poisson" => .Poisson, _ => .Gamma }, alpha }
+}
+
+priv fn link_of(l: Loss) -> learn.model.Link {
+    match l.kind {
+        .Poisson | .Gamma => .Exp
+        .Binomial => .Sigmoid
+        .Exponential => .Double
+        .Multinomial => .Softmax
+        _ => .Identity
+    }
+}
+
+priv fn signs(p: learn.param.Params, x: learn.grow.Features, outputs: u64) -> Vec<i32> fails { orge.Error } {
+    let given = p.nums("monotonic_cst")?
+    if given.len() == 0 { return [] }
+    if outputs > 1 { fail orge.error("monotonic constraints are not supported for multiclass classification.") }
+    if given.len() != x.cols { fail orge.error("monotonic_cst has shape ${given.len()} but the input data X has ${x.cols} features.") }
+    let any = false
+    for j in 0..x.cols {
+        let v = given[j]
+        if v != 0.0 && v.abs() != 1.0 { fail orge.error("monotonic_cst must be None or an array-like of -1, 0 or 1, but got [$v]") }
+        if v != 0.0 && x.categories[j] > 0 { fail orge.error("Categorical features cannot have monotonic constraints.") }
+        if v != 0.0 { any = true }
+    }
+    if any { [if v > 0.0 { 1i32 } else if v < 0.0 { -1i32 } else { 0i32 } for v in given] } else { [] }
+}
+
+priv fn split(p: learn.param.Params, d: learn.data.Data, codes: Vec<u32>, classes: u64, seed: u64) -> learn.folds.Fold fails { orge.Error } {
+    if d.folds.len() > 0 { return d.folds[0].clone() }
+    let n = d.x.rows()
+    let wanted = if p.is_share("validation_fraction") { (p.num("validation_fraction", 0.0, 1.0)? * n.to_f64()).ceil().to_u64() } else { p.count("validation_fraction", 1)? }
+    if wanted == 0 || wanted >= n { fail orge.error("validation_fraction=${p.text("validation_fraction")} leaves no rows on one side: there are $n") }
+    let rng = orge.num.Mt19937.new(learn.forest.seed_of(seed, 0xffff_ffff))
+    learn.folds.hold_out(n, wanted, codes, std.num.max(1, classes), mut rng)?
+}
+
+// The scores of a run, better ones being larger, and when to stop.
+priv struct Watch { scoring: str, patience: u64, tol: f64, train: Vec<f64>, held: Vec<f64> }
+
+priv fn Watch.look(mut c: Watch, l: Loss, classes: Vec<Vec<f64>>, s: Side, held: Side) -> bool needs { learn.Work } fails { orge.Error } {
+    c.train.push(c.score(l, classes, s)?)
+    if held.rows > 0 { c.held.push(c.score(l, classes, held)?) }
+    let list = if held.rows > 0 { c.held } else { c.train }
+    if list.len() <= c.patience { return false }
+    let from = list.len() - 1 - c.patience
+    for v in list[from + 1..] { if v > list[from] + c.tol { return false } }
+    true
+}
+
+priv fn Watch.score(c: Watch, l: Loss, classes: Vec<Vec<f64>>, s: Side) -> f64 needs { learn.Work } fails { orge.Error } {
+    if c.scoring == "loss" { return -l.mean(s, [], true) }
+    let kind = match learn.metrics.need(c.scoring)? {
+        .Prediction => "predict"
+        .Probability => "proba"
+        .Decision => "decision"
+    }
+    let k = width(kind, l.outputs, classes)
+    let out = Vec.filled<f64>(s.rows * k, 0.0)
+    for r in 0..s.rows { finish(kind, link_of(l), classes, s.raw[r * l.outputs..(r + 1) * l.outputs], mut out[r * k..(r + 1) * k]) }
+    let y: Vec<f64> = if classes.len() == 0 { s.y.clone() } else { [classes[0][v.to_u64()] for v in s.y] }
+    learn.metrics.judge(c.scoring, classes, y, 1, s.w, out)?
+}
+
+/// `GradientBoostingClassifier`, `GradientBoostingRegressor` and their `Hist` forms. The rounds of `old` stay, and only the missing ones are added.
+pub fn fit(p: learn.param.Params, d: learn.data.Data, old: Option<learn.model.Model>) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    if d.targets != 1 { fail orge.error("${p.estimator} takes one target") }
+    let (hist, classifier) = (p.estimator.starts_with("Hist"), p.estimator.ends_with("Classifier"))
+    d.require_positive_weights()?
+    let whole = d.around(d.x.same())
+    if classifier && hist { whole.weights = learn.data.class_weighted(p, d)? }
+    if whole.weights.len() > 0 { if learn.la.sum(whole.weights) <= 0.0 { fail orge.error("all weights are zero") } }
+    if whole.x.is_sparse() {
+        // orge takes entries that are not stored for missing, not for 0.
+        if hist { fail orge.error("${p.estimator} takes dense data only") }
+        whole.x = d.x.to_dense()
+    }
+    if !hist && whole.x.has_nan() { fail orge.error("Input X contains NaN.\n${p.estimator} does not accept missing values encoded as NaN natively.") }
+    let own = p.clone()
+    if hist && p.text("categorical_features") == "from_dtype" { own.set("categorical_features", "None")? }
+    let x = learn.forest.features(own, whole, true, hist)?
+    let (classes, codes): (Vec<Vec<f64>>, Vec<u32>) = ([], [])
+    if classifier {
+        let (c, labels) = learn.data.encode(d.y, 1, 0)
+        let present = labels.len()
+        if d.weights.len() > 0 {
+            let sums = Vec.filled<f64>(labels.len(), 0.0)
+            for i in 0..c.len() { sums[c[i].to_u64()] += d.weights[i] }
+            present = [v for v in sums if v > 0.0].len()
+        }
+        if !hist && present < 2 { fail orge.error("y contains $present class after sample_weight trimmed classes with zero weights, while a minimum of 2 classes are required.") }
+        whole.y = [v.to_f64() for v in c]
+        codes = c
+        classes = [labels]
+    }
+    let k = if classifier { classes[0].len() } else { 0u64 }
+    let l = loss_of(p, hist, k, whole.y)?
+    let monotone: Vec<i32> = if hist { signs(p, x, l.outputs)? } else { [] }
+    let seed = p.count("random_state")?
+    let rounds = p.count(if hist { "max_iter" } else { "n_estimators" }, 1)?
+    let r = Rules {
+        hist, rate: if hist { p.positive("learning_rate")? } else { p.num("learning_rate", 0.0)? }, lambda: if hist { p.num("l2_regularization", 0.0)? } else { 0.0 }, min_split: 2.0, min_decrease: 0.0, alpha: 0.0,
+    }
+    if !hist {
+        r.min_split = if p.is_share("min_samples_split") { (p.num("min_samples_split", 0.0, 1.0)? * x.rows.to_f64()).ceil() } else { p.count("min_samples_split", 2)?.to_f64() }
+        r.min_decrease = p.num("min_impurity_decrease", 0.0)?
+        r.alpha = p.num("ccp_alpha", 0.0)?
+    }
+
+    // Early stopping and its data.
+    let stops = if hist { if p.text("early_stopping") == "auto" { x.rows > 10_000 || d.folds.len() > 0 } else { p.flag("early_stopping")? } } else { !p.is_none("n_iter_no_change") }
+    let all: Vec<u32> = [i.to_u32() for i in 0..x.rows]
+    let parts = if stops && (d.folds.len() > 0 || !p.is_none("validation_fraction")) { split(p, d, codes, k, seed)? } else { learn.folds.Fold { train: all, held: [] } }
+    if classifier && !hist && parts.held.len() > 0 {
+        let seen = Vec.filled<bool>(k, false)
+        for i in parts.train { seen[codes[i.to_u64()].to_u64()] = true }
+        for v in seen { if !v { fail orge.error("The training data after the early stopping split is missing some classes. Try using another random seed.") } }
+    }
+    let watch = Watch { scoring: if hist { p.text("scoring") } else { "loss" }, patience: p.count("n_iter_no_change", 1, 0)?, tol: p.num("tol", 0.0)?, train: [], held: [] }
+    if watch.scoring == "None" { watch.scoring = if classifier { "accuracy" } else { "r2" } }
+
+    // Bins and rows.
+    let (sample, weights, most) = (parts.train.clone(), whole.weights.clone(), std.num.clamp(2_097_152 / x.cols, 1024, 65535))
+    if hist {
+        most = p.count("max_bins", 2)?
+        if most > 255 { fail orge.error("${p.estimator}: max_bins must be at most 255") }
+        for c in x.categories { if c.to_u64() > most { fail orge.error("Categorical feature is expected to have a cardinality <= $most but actually has a cardinality of $c.") } }
+        if sample.len() > SAMPLE {
+            let rng = orge.num.Mt19937.new(learn.forest.seed_of(seed, 0xffff_fffe))
+            let chance: Vec<f64> = if weights.len() == 0 { [] } else { [weights[i.to_u64()] for i in parts.train] }
+            sample = learn.forest.bootstrap(mut rng, sample.len(), SAMPLE, chance)
+            for i in 0..sample.len() { sample[i] = parts.train[sample[i].to_u64()] }
+            weights = []
+        }
+    }
+    let b = bins(x, weights, sample, most)
+    // Missing values must be known even if the sample has none.
+    if hist { for j in 0..x.cols { for i in parts.train { if x.values[j * x.rows + i.to_u64()].is_nan() {
+        b.missing[j] = true
+        break
+    } } } }
+    let types: Vec<orge.data.FeatureType> = [if c > 0 { .Categorical } else { .Quantitative } for c in x.categories]
+    let base: Vec<f64> = Vec.filled<f64>(l.outputs, 0.0)
+    let trees: Vec<learn.tree.Tree> = []
+    let first: Vec<learn.model.Model> = []
+    if old is .Some(o) { if o.body is .Boosted(q) {
+        if o.features != x.cols || o.classes != classes || q.link != link_of(l) { fail orge.error("the data does not fit the model to continue") }
+        base = q.base.clone()
+        trees = q.trees.trees.clone()
+        first = q.first.clone()
+    } }
+    let done = trees.len() / l.outputs
+    if done > rounds { fail orge.error(if hist { "max_iter=$rounds must be larger than or equal to n_iter_=$done when warm_start==True" } else { "n_estimators=$rounds must be larger or equal to estimators_.shape[0]=$done when warm_start==True" }) }
+    let s = side(whole, b, x, parts.train, types)?
+    let held = side(whole, b, x, parts.held, types)?
+    if done == 0 && (hist || p.is_none("init")) { base = l.start(s) } else if done == 0 && p.text("init") != "zero" {
+        let m = learn.fit(p.inner("", "init")?, d.select(parts.train))?
+        if m.targets != 1 || m.classes != classes { fail orge.error("${p.estimator} cannot start from ${m.params.estimator}: it does not predict the same targets") }
+        first.push(m)
+    }
+    for t in [true, false] {
+        let from = if t { s } else { held }
+        let raw: Vec<f64> = Vec.with_capacity(from.rows * l.outputs)
+        for _i in 0..from.rows { raw.append_copy(base) }
+        if first.len() > 0 && from.rows > 0 { raw = before(first[0], link_of(l), d.x.select(if t { parts.train } else { parts.held }))? }
+        if done > 0 && from.rows > 0 { if old is .Some(o) { raw = o.predict(whole.x.select(if t { parts.train } else { parts.held }), "raw")?.values } }
+        if t { s.raw = raw } else { held.raw = raw }
+    }
+
+    let e = Engine.new(p, b, x, s, hist, !hist || l.kind == .Squared || l.kind == .Absolute || l.kind == .Quantile, monotone)?
+    // Categories need a direction to be sorted by, which a node whose gradients cancel out does not have.
+    let sorted = false
+    for c in x.categories { if c > 0 { sorted = true } }
+    let share = if hist { 1.0 } else { p.num("subsample", 0.0, 1.0)? }
+    if share == 0.0 { fail orge.error("${p.estimator}: subsample must be above 0") }
+    let factor = if l.kind == .Squared || l.kind == .Binomial { 2.0 } else { 1.0 }
+    let (train, out_of_bag, better): (Vec<f64>, Vec<f64>, Vec<f64>) = ([], [], [])
+    if old is .Some(o) { if hist {
+        watch.train = o.numbers("train_score_")?
+        watch.held = o.numbers("validation_score_")?
+    } else {
+        train = o.numbers("train_score_")?
+        if share < 1.0 { if o.fact("oob_scores_") is .Some(v) {
+            out_of_bag = v.values.clone()
+            better = o.numbers("oob_improvement_")?
+        } else {
+            out_of_bag = Vec.filled<f64>(done, 0.0)
+            better = out_of_bag.clone()
+        } }
+    } }
+    if hist && stops && done == 0 { let _ = watch.look(l, classes, s, held)? }
+    // The losses that `GradientBoosting*` compares the next one with.
+    let last = Vec.filled<f64>(std.num.max(1, watch.patience), std.f64.INFINITY)
+    let pairs = Vec.filled<f64>(2 * s.rows * l.outputs, 0.0)
+    for i in done..rounds {
+        let bag: Vec<bool> = []
+        let before: f64 = 0.0
+        if share < 1.0 {
+            let rng = orge.num.Mt19937.new(learn.forest.seed_of(seed, 2 * i))
+            let ids: Vec<u32> = [j.to_u32() for j in 0..s.rows]
+            rng.shuffle(mut ids)
+            bag = Vec.filled<bool>(s.rows, false)
+            for j in ids[0..std.num.max(1, (share * s.rows.to_f64()).to_u64())] { bag[j.to_u64()] = true }
+            before = if i == 0 { factor * l.mean(s, bag, false) } else { out_of_bag[i - 1] }
+        }
+        if l.kind == .Huber { l.delta = learn.stats.first_quantile([(s.y[j] - s.raw[j]).abs() for j in 0..s.rows], s.w, l.alpha) }
+        l.pairs(s, mut pairs)
+        if sorted { for c in 0..l.outputs { pairs[2 * c] += 1.0e-9 } }
+        for c in 0..l.outputs { trees.push(e.grow(l, r, pairs, c, bag, mut s, mut held, learn.forest.seed_of(seed, 2 * (i * l.outputs + c) + 1))?) }
+        if hist {
+            if stops { if watch.look(l, classes, s, held)? { break } }
+            continue
+        }
+        train.push(factor * l.mean(s, bag, true))
+        if share < 1.0 {
+            out_of_bag.push(factor * l.mean(s, bag, false))
+            better.push(before - out_of_bag[i])
+        }
+        if stops {
+            let now = factor * l.mean(held, [], true)
+            let any = false
+            for v in last { if now + watch.tol < v { any = true } }
+            if !any { break }
+            last[i % last.len()] = now
+        }
+    }
+    for t in trees { for v in t.value { if !v.is_finite() { fail orge.error("a leaf has a value that is not finite; the targets or the learning rate may be too large") } } }
+    let made = trees.len() / l.outputs
+    let m = learn.model.Model.new(p, d, .Boosted(Boosted { trees: learn.forest.Trees { trees, categories: learn.forest.known(x) }, outputs: l.outputs, base, link: link_of(l), first }))
+    m.classes = classes
+    m.put_number("n_trees_per_iteration_", l.outputs.to_f64())
+    if hist {
+        m.put_number("n_iter_", made.to_f64())
+        m.put_number("do_early_stopping_", if stops { 1.0 } else { 0.0 })
+        m.put("train_score_", [watch.train.len()], watch.train)
+        m.put("validation_score_", [watch.held.len()], watch.held)
+        return m
+    }
+    m.put_number("n_estimators_", made.to_f64())
+    if l.kind == .Huber { m.put_number("huber_delta", l.delta) }
+    m.put_number("max_features_", learn.forest.tried(p, x.cols)?.to_f64())
+    m.put("train_score_", [made], train)
+    if share < 1.0 {
+        m.put_number("oob_score_", out_of_bag[made - 1])
+        m.put("oob_improvement_", [made], better)
+        m.put("oob_scores_", [made], out_of_bag)
+    }
+    m
+}
+
+// The given rows of the data.
+priv fn side(d: learn.data.Data, b: Bins, x: learn.grow.Features, rows: Vec<u32>, types: Vec<orge.data.FeatureType>) -> Side needs { learn.Work } fails { orge.Error } {
+    Side {
+        rows: rows.len(), y: [d.y[i.to_u64()] for i in rows], w: if d.weights.len() == 0 { [] } else { [d.weights[i.to_u64()] for i in rows] }, raw: [],
+        data: orge.data.Dataset { x: b.codes(x, rows)?, meta: orge.data.Meta { feature_types: types.clone() } },
+    }
+}
+
+// ---- Prediction ----
+
+priv fn width(kind: str, outputs: u64, classes: Vec<Vec<f64>>) -> u64 { if kind == "proba" || kind == "log_proba" { classes[0].len() } else if kind == "predict" { 1 } else { outputs } }
+
+// Turns the scores of a row into a prediction of the given kind.
+priv fn finish(kind: str, link: learn.model.Link, classes: Vec<Vec<f64>>, raw: [f64], mut out: [f64]) {
+    if kind == "predict" {
+        out[0] = if classes.len() == 0 { if link == .Exp { std.f64.exp(raw[0]) } else { raw[0] } } else if raw.len() > 1 { classes[0][learn.model.largest(raw)] } else { classes[0][if raw[0] > 0.0 && classes[0].len() > 1 { 1 } else { 0 }] }
+        return
+    }
+    if kind != "proba" && kind != "log_proba" {
+        let _ = std.slice.copy_from(mut out, raw)
+        return
+    }
+    if raw.len() > 1 { learn.model.softmax(raw, mut out) } else if out.len() == 1 { out[0] = 1.0 } else {
+        let f = if link == .Double { 2.0 * raw[0] } else { raw[0] }
+        out[0] = learn.model.sigmoid(-f)
+        out[1] = learn.model.sigmoid(f)
+    }
+    if kind == "log_proba" { for c in 0..out.len() { out[c] = std.f64.ln(out[c]) } }
+}
+
+const ROWS: u64 = 256
+
+/// Predictions of a boosted model; see [[learn.model.Model.predict]]. `raw` gives the scores, `apply` the leaf of every tree, and `staged_` before a kind the
+/// results after every round.
+pub fn predict(m: learn.model.Model, b: Boosted, x: learn.data.Matrix, kind: str) -> learn.model.Array needs { learn.Work } fails { orge.Error } {
+    let (n, count, k) = (x.rows(), b.trees.trees.len(), b.outputs)
+    let staged = kind.starts_with("staged_")
+    let what = if staged { kind[7..].clone() } else { kind.clone() }
+    match what {
+        "predict" | "raw" => {}
+        "proba" | "log_proba" | "decision" => { if m.classes.len() == 0 { fail learn.model.unknown(m, kind) } }
+        "apply" => { if staged { fail learn.model.unknown(m, kind) } }
+        _ => fail learn.model.unknown(m, kind)
+    }
+    if !m.params.estimator.starts_with("Hist") {
+        x.require_finite()?
+        learn.forest.require_single(x)?
+    }
+    let own = if what == "apply" { count } else { width(what, k, m.classes) }
+    let rounds = count / k
+    let wide = if staged { own * rounds } else { own }
+    let values = Vec.filled<f64>(n * wide, 0.0)
+    let start: Vec<f64> = if b.first.len() > 0 && what != "apply" { before(b.first[0], b.link, x)? } else { [] }
+    let numbers = b.trees.numbers()
+    learn.la.pieces(mut values, ROWS * wide, n * count > 20_000) { p, mut part =>
+        let (rows, cols) = (part.len() / wide, x.cols())
+        let (all, leaves, raw) = (Vec.filled<f32>(rows * cols, 0.0f32), Vec.filled<u32>(rows, 0u32), Vec.filled<f64>(rows * k, 0.0))
+        let _ = b.trees.fill_block(x, p * ROWS, mut all)
+        for i in 0..rows {
+            let _ = std.slice.copy_from(mut raw[i * k..(i + 1) * k], if start.len() > 0 { start[(p * ROWS + i) * k..(p * ROWS + i + 1) * k] } else { b.base[..] })
+        }
+        // Tree by tree, so that its nodes stay in the cache.
+        for j in 0..count {
+            let t = b.trees.trees.get_view(j) ?? continue
+            t.leaves_of(all, cols, numbers, mut leaves)
+            for i in 0..rows {
+                let leaf = leaves[i].to_u64()
+                if what == "apply" { part[i * wide + j] = leaf.to_f64() } else { raw[i * k + j % k] += t.value[leaf] }
+            }
+            if staged && j % k + 1 == k { for i in 0..rows { finish(what, b.link, m.classes, raw[i * k..(i + 1) * k], mut part[i * wide + j / k * own..i * wide + (j / k + 1) * own]) } }
+        }
+        if !staged && what != "apply" { for i in 0..rows { finish(what, b.link, m.classes, raw[i * k..(i + 1) * k], mut part[i * wide..(i + 1) * wide]) } }
+    }
+    learn.model.Array { shape: if staged { [n, rounds, own] } else { [n, own] }, values }
+}
+
+/// How much every feature reduces the squared error of the gradients: the mean over the trees that have a split, as shares.
+pub fn Boosted.importances(b: Boosted, features: u64) -> Vec<f64> {
+    let out = Vec.filled<f64>(features, 0.0)
+    for t in b.trees.trees { if t.nodes.len() > 1 { learn.la.axpy(mut out, 1.0, t.importances(features, false)) } }
+    let sum = learn.la.sum(out)
+    if sum > 0.0 { learn.la.scale(mut out, 1.0 / sum) }
+    out
+}

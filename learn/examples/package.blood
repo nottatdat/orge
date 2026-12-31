@@ -1,0 +1,6 @@
+Package {
+    name: "orge-learn-examples"
+    version: "0.1.0"
+    entry: "orge_learn_examples.main"
+    deps: [Dep { name: "orge-learn" }, Dep { name: "orge" }]
+}

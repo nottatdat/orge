@@ -1,0 +1,241 @@
+/// Model files: a UBJSON document with everything a [[learn.model.Model]] holds. Files are untrusted: sizes, indices, links and numbers are checked.
+namespace learn.file
+
+const VERSION: i64 = 1
+const NAMED: u64 = 0xffff_ffff
+
+// Numbers keep all their bits.
+priv fn numbers(x: [f64]) -> orge.doc.Value { .Longs([v.to_bits().cast_signed() for v in x]) }
+
+priv fn from_numbers(v: orge.doc.Value) -> Vec<f64> fails { orge.Error } { [std.f64.from_bits(b.cast_unsigned()) for b in v.ints()?] }
+
+priv fn texts(x: Vec<str>) -> orge.doc.Value { .List([orge.doc.text(s) for s in x]) }
+
+priv fn from_texts(v: orge.doc.Value) -> Vec<str> fails { orge.Error } {
+    let out: Vec<str> = []
+    for s in v.items()? { out.push(s.string()?) }
+    out
+}
+
+// The name of a variant without its type.
+priv fn word(s: str) -> str {
+    let parts = s.split(".")
+    parts[parts.len() - 1].clone()
+}
+
+/// The bytes of a model file.
+pub fn write(m: learn.model.Model) -> Vec<u8> { orge.doc.to_ubjson(document(m)) }
+
+priv fn document(m: learn.model.Model) -> orge.doc.Value {
+    let facts: Vec<orge.doc.Value> = [.Object([
+        orge.doc.field("name", orge.doc.text(f.name)), orge.doc.field("shape", .Longs([s.to_i64() for s in f.value.shape])), orge.doc.field("values", numbers(f.value.values)),
+    ]) for f in m.facts]
+    .Object([
+        orge.doc.field("format", orge.doc.text("orge-learn")), orge.doc.field("version", .Int(VERSION)), orge.doc.field("estimator", orge.doc.text(m.params.estimator)),
+        orge.doc.field("params", orge.doc.text(m.params.show())), orge.doc.field("features", .Int(m.features.to_i64())), orge.doc.field("targets", .Int(m.targets.to_i64())),
+        orge.doc.field("feature_names", texts(m.feature_names)), orge.doc.field("classes", .List([numbers(c) for c in m.classes])), orge.doc.field("class_names", texts(m.class_names)),
+        orge.doc.field("warnings", texts(m.warnings)), orge.doc.field("facts", .List(facts)), orge.doc.field("body", body(m.body)),
+    ])
+}
+
+priv fn body(b: learn.model.Body) -> orge.doc.Value {
+    match b {
+        .Linear(l) => .Object([
+            orge.doc.field("kind", orge.doc.text("linear")), orge.doc.field("outputs", .Int(l.outputs.to_i64())), orge.doc.field("link", orge.doc.text(word("${l.link}"))),
+            orge.doc.field("coef", numbers(l.coef)), orge.doc.field("intercept", numbers(l.intercept)),
+        ])
+        .Trees(t) => .Object([
+            orge.doc.field("kind", orge.doc.text("trees")), orge.doc.field("how", orge.doc.text(word("${t.how}"))), orge.doc.field("weights", numbers(t.weights)),
+            orge.doc.field("categories", .Longs([c.to_i64() for c in t.categories])), orge.doc.field("trees", .List([tree(x) for x in t.trees])),
+        ])
+        .Boosted(b) => .Object([
+            orge.doc.field("kind", orge.doc.text("boosted")), orge.doc.field("base", numbers(b.base)), orge.doc.field("link", orge.doc.text(word("${b.link}"))), orge.doc.field("trees", body(.Trees(b.trees.clone()))),
+            orge.doc.field("first", .List([document(m) for m in b.first])),
+        ])
+    }
+}
+
+priv fn tree(t: learn.tree.Tree) -> orge.doc.Value {
+    let sets: Vec<i64> = []
+    for s in t.sets { for w in [s.a, s.b, s.c, s.d] { sets.push(w.cast_signed()) } }
+    .Object([
+        orge.doc.field("width", .Int(t.width.to_i64())), orge.doc.field("depth", .Int(t.depth.to_i64())),
+        orge.doc.field("kind", .Ints([match n.kind { .Leaf => 0i64, .Number => 1i64, .Set => 2i64, .Hash => 3i64 } for n in t.nodes])),
+        orge.doc.field("missing_left", .Ints([if n.missing_left { 1i64 } else { 0i64 } for n in t.nodes])), orge.doc.field("feature", .Longs([n.feature.to_i64() for n in t.nodes])),
+        orge.doc.field("left", .Longs([n.left.to_i64() for n in t.nodes])), orge.doc.field("right", .Longs([n.right.to_i64() for n in t.nodes])), orge.doc.field("extra", .Longs([n.extra.to_i64() for n in t.nodes])),
+        orge.doc.field("threshold", numbers([n.threshold for n in t.nodes])), orge.doc.field("sets", .Longs(sets)), orge.doc.field("impurity", numbers(t.impurity)),
+        orge.doc.field("samples", numbers(t.samples)), orge.doc.field("weight", numbers(t.weight)), orge.doc.field("value", numbers(t.value)),
+    ])
+}
+
+/// Reads a model file.
+pub fn read(move data: Vec<u8>) -> learn.model.Model fails { orge.Error } { model(orge.doc.parse_ubjson(move data)?)? }
+
+priv fn model(d: orge.doc.Value) -> learn.model.Model fails { orge.Error } {
+    if d.at("format")?.string()? != "orge-learn" { fail orge.error("this is not a model file of orge-learn") }
+    if d.at("version")?.int()? != VERSION { fail orge.error("the model file has version ${d.at("version")?.int()?}, but only $VERSION is known") }
+    let features = d.at("features")?.count(learn.data.MAX_COLS)?
+    let targets = d.at("targets")?.count(learn.data.MAX_COLS)?
+    if features == 0 || targets == 0 { fail orge.error("the model has no features or no targets") }
+    let classes: Vec<Vec<f64>> = []
+    for c in d.at("classes")?.items()? {
+        let labels = from_numbers(c)?
+        for v in labels { if !v.is_finite() { fail orge.error("a class label is not finite") } }
+        if labels.len() == 0 { fail orge.error("a target has no classes") }
+        classes.push(labels)
+    }
+    if classes.len() != 0 && classes.len() != targets { fail orge.error("the model has ${classes.len()} lists of classes for $targets targets") }
+    let feature_names = from_texts(d.at("feature_names")?)?
+    if feature_names.len() != 0 && feature_names.len() != features { fail orge.error("the model has ${feature_names.len()} feature names for $features features") }
+    let class_names = from_texts(d.at("class_names")?)?
+    let facts: Vec<learn.model.Fact> = []
+    for f in d.at("facts")?.items()? {
+        let shape: Vec<u64> = []
+        for s in f.at("shape")?.ints()? {
+            if s < 0 || s.to_u64() > NAMED { fail orge.error("an attribute has a bad shape") }
+            shape.push(s.to_u64())
+        }
+        let values = from_numbers(f.at("values")?)?
+        if !fits(shape, values.len()) { fail orge.error("an attribute has ${values.len()} values, which do not fit its shape") }
+        facts.push(learn.model.Fact { name: f.at("name")?.string()?, value: learn.model.Array { shape, values } })
+    }
+    let params = learn.param.Params.read(d.at("estimator")?.string()?, d.at("params")?.string()?)?
+    let b = d.at("body")?
+    let body: learn.model.Body = match b.at("kind")?.string()? {
+        "linear" => .Linear(linear(b, features, classes)?)
+        "trees" => {
+            let width = if classes.len() == 0 { targets } else { 0u64 }
+            for c in classes { width += c.len() }
+            .Trees(trees(b, features, targets, classes, width)?)
+        }
+        "boosted" => .Boosted(boosted(b, features, classes)?)
+        _ => fail orge.error("unknown kind of model")
+    }
+    learn.model.Model { params, features, feature_names, targets, classes, class_names, body, facts, warnings: from_texts(d.at("warnings")?)? }
+}
+
+// Whether the product of `shape` is `n`, without overflow.
+priv fn fits(shape: Vec<u64>, n: u64) -> bool {
+    for s in shape { if s == 0 { return n == 0 } }
+    let size: u64 = 1
+    for s in shape {
+        if size > n / s { return false }
+        size *= s
+    }
+    size == n
+}
+
+priv fn linear(b: orge.doc.Value, features: u64, classes: Vec<Vec<f64>>) -> learn.model.Linear fails { orge.Error } {
+    let outputs = b.at("outputs")?.count(NAMED)?
+    let (coef, intercept) = (from_numbers(b.at("coef")?)?, from_numbers(b.at("intercept")?)?)
+    if outputs == 0 || intercept.len() != outputs || !fits([outputs, features], coef.len()) { fail orge.error("the coefficients do not fit $outputs outputs and $features features") }
+    for v in coef { if !v.is_finite() { fail orge.error("a coefficient is not finite") } }
+    for v in intercept { if !v.is_finite() { fail orge.error("an intercept is not finite") } }
+    let name = b.at("link")?.string()?
+    let link = link_of(name)?
+    if link == .Double { fail orge.error("a linear model cannot have the link $name") }
+    if (link == .Identity || link == .Exp) != (classes.len() == 0) { fail orge.error("the link $name does not fit the classes") }
+    if classes.len() == 1 { if classes[0].len() < 2 || (outputs != classes[0].len() && !(outputs == 1 && classes[0].len() == 2)) { fail orge.error("the model has $outputs outputs for ${classes[0].len()} classes") } }
+    if classes.len() > 1 {
+        if outputs != classes.len() || link != .Labels { fail orge.error("the model has $outputs outputs for ${classes.len()} targets") }
+        for c in classes { if c.len() != 2 { fail orge.error("a target has ${c.len()} classes instead of 2") } }
+    }
+    learn.model.Linear { outputs, coef, intercept, link }
+}
+
+priv fn link_of(name: str) -> learn.model.Link fails { orge.Error } {
+    match name {
+        "Identity" => .Identity
+        "Exp" => .Exp
+        "Labels" => .Labels
+        "Sigmoid" => .Sigmoid
+        "Softmax" => .Softmax
+        "Double" => .Double
+        "Huber" => .Huber
+        _ => fail orge.error("unknown link `$name`")
+    }
+}
+
+priv fn boosted(b: orge.doc.Value, features: u64, classes: Vec<Vec<f64>>) -> learn.boost.Boosted fails { orge.Error } {
+    let (base, link) = (from_numbers(b.at("base")?)?, link_of(b.at("link")?.string()?)?)
+    for v in base { if !v.is_finite() { fail orge.error("a starting score is not finite") } }
+    let ok = if classes.len() == 0 { base.len() == 1 && (link == .Identity || link == .Exp) } else if classes.len() == 1 {
+        if classes[0].len() > 2 { base.len() == classes[0].len() && link == .Softmax } else { base.len() == 1 && (link == .Sigmoid || link == .Double) }
+    } else { false }
+    if !ok { fail orge.error("the starting scores do not fit the classes") }
+    let t = trees(b.at("trees")?, features, 1, [], 1)?
+    if t.how != .Mean || t.trees.len() % base.len() != 0 { fail orge.error("the rounds of trees are not complete") }
+    let first: Vec<learn.model.Model> = []
+    for v in b.at("first")?.items()? {
+        let m = model(v)?
+        if first.len() > 0 || m.features != features || m.targets != 1 || m.classes != classes { fail orge.error("the model to start from does not fit the trees") }
+        first.push(m)
+    }
+    learn.boost.Boosted { trees: t, outputs: base.len(), base, link, first }
+}
+
+priv fn trees(b: orge.doc.Value, features: u64, targets: u64, classes: Vec<Vec<f64>>, width: u64) -> learn.forest.Trees fails { orge.Error } {
+    let how: learn.forest.How = match b.at("how")?.string()? {
+        "Mean" => .Mean
+        "Vote" => .Vote
+        "Median" => .Median
+        _ => fail orge.error("unknown way to combine trees")
+    }
+    let categories: Vec<u32> = []
+    for c in b.at("categories")?.ints()? {
+        if c < 0 || c > 16777216 { fail orge.error("a feature has $c categories") }
+        categories.push(c.to_u32())
+    }
+    if categories.len() != 0 && categories.len() != features { fail orge.error("there are categories for ${categories.len()} of $features features") }
+    if how == .Vote && classes.len() != 1 || how == .Median && (classes.len() != 0 || targets != 1) { fail orge.error("the trees do not fit the targets") }
+    let list: Vec<learn.tree.Tree> = []
+    for t in b.at("trees")?.items()? {
+        let one = tree_of(t)?
+        if one.width != width { fail orge.error("a tree has ${one.width} values per leaf instead of $width") }
+        one.check(features)?
+        for n in one.nodes { if n.kind == .Set || n.kind == .Hash {
+            if categories.len() == 0 { fail orge.error("a tree uses categories, but the model has none") }
+            if categories[n.feature.to_u64()] == 0 { fail orge.error("a tree uses feature ${n.feature} as categories, but it is a number") }
+        } }
+        list.push(one)
+    }
+    if list.len() == 0 { fail orge.error("the model has no trees") }
+    let weights = from_numbers(b.at("weights")?)?
+    if weights.len() != (if how == .Mean { 0 } else { list.len() }) { fail orge.error("there are ${weights.len()} weights for ${list.len()} trees") }
+    for w in weights { if !w.is_finite() { fail orge.error("the weight of a tree is not finite") } }
+    learn.forest.Trees { trees: list, weights, how, categories }
+}
+
+priv fn small(v: orge.doc.Value) -> Vec<u32> fails { orge.Error } {
+    let out: Vec<u32> = []
+    for x in v.ints()? {
+        if x < 0 || x > 0xffff_ffff { fail orge.error("a node has the number $x") }
+        out.push(x.to_u32())
+    }
+    out
+}
+
+priv fn tree_of(t: orge.doc.Value) -> learn.tree.Tree fails { orge.Error } {
+    let (kind, missing, feature) = (small(t.at("kind")?)?, small(t.at("missing_left")?)?, small(t.at("feature")?)?)
+    let (left, right, extra, threshold) = (small(t.at("left")?)?, small(t.at("right")?)?, small(t.at("extra")?)?, from_numbers(t.at("threshold")?)?)
+    let n = kind.len()
+    if missing.len() != n || feature.len() != n || left.len() != n || right.len() != n || extra.len() != n || threshold.len() != n { fail orge.error("a tree has arrays of different lengths") }
+    let nodes: Vec<learn.tree.Node> = Vec.with_capacity(n)
+    for i in 0..n {
+        let k: learn.tree.Kind = match kind[i] {
+            0 => .Leaf
+            1 => .Number
+            2 => .Set
+            3 => .Hash
+            _ => fail orge.error("a node has the unknown kind ${kind[i]}")
+        }
+        nodes.push(learn.tree.Node { kind: k, missing_left: missing[i] != 0, feature: feature[i], left: left[i], right: right[i], extra: extra[i], threshold: threshold[i] })
+    }
+    let words = t.at("sets")?.ints()?
+    if words.len() % 4 != 0 { fail orge.error("a set of categories is incomplete") }
+    learn.tree.Tree {
+        nodes, sets: [learn.tree.Bits { a: words[4 * i].cast_unsigned(), b: words[4 * i + 1].cast_unsigned(), c: words[4 * i + 2].cast_unsigned(), d: words[4 * i + 3].cast_unsigned() } for i in 0..words.len() / 4],
+        impurity: from_numbers(t.at("impurity")?)?, samples: from_numbers(t.at("samples")?)?, weight: from_numbers(t.at("weight")?)?, value: from_numbers(t.at("value")?)?,
+        width: t.at("width")?.count(NAMED)?, depth: t.at("depth")?.count(NAMED)?,
+    }
+}

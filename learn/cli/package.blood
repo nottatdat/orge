@@ -1,0 +1,6 @@
+Package {
+    name: "orge-learn-cli"
+    version: "0.1.0"
+    entry: "orge_learn_cli.main"
+    deps: [Dep { name: "orge-learn" }, Dep { name: "orge" }]
+}

@@ -1,0 +1,93 @@
+/// Trees as text, in the layout of scikit-learn's `export_text`.
+namespace learn.export
+
+pub struct Layout { max_depth: u64 = 10, spacing: u64 = 3, decimals: u8 = 2, show_weights: bool = false }
+
+/// The rules of a tree, one line per branch. Empty names mean the model's own names, or numbers if it has none.
+/// For a model with several trees, this is the first; take the others with [[learn.forest.part]].
+pub fn rules(m: learn.model.Model, feature_names: Vec<str> = [], class_names: Vec<str> = [], layout: Layout = Layout {}) -> str fails { orge.Error } {
+    let .Trees(t) = m.body else { fail orge.error("${m.params.estimator} has no trees") }
+    let names = if feature_names.len() > 0 { feature_names.clone() } else { m.feature_names.clone() }
+    if names.len() != 0 && names.len() != m.features { fail orge.error("feature_names must contain ${m.features} elements, got ${names.len()}") }
+    if names.len() == 0 { names = ["feature_$j" for j in 0..m.features] }
+    let labels = class_names.clone()
+    if m.classes.len() == 1 {
+        let k = m.classes[0].len()
+        if labels.len() != 0 && labels.len() != k {
+            fail orge.error("When `class_names` is an array, it should contain as many items as `decision_tree.classes_`. Got ${labels.len()} while the tree was fitted with $k classes.")
+        }
+        if labels.len() == 0 { labels = if m.class_names.len() == 0 { ["$c" for c in m.classes[0]] } else { [learn.model.label(m, c) for c in m.classes[0]] } }
+    }
+    let w = Writer { m, t: t.trees[0], categories: t.categories, names, labels, layout, out: "" }
+    w.node(0, 1)
+    w.out
+}
+
+priv struct Writer { m: view learn.model.Model, t: view learn.tree.Tree, categories: view Vec<u32>, names: Vec<str>, labels: Vec<str>, layout: view Layout, out: str }
+
+priv fn Writer.number(w: Writer, x: f64) -> str {
+    if x.is_infinite() { return if x > 0.0 { "inf" } else { "-inf" } }
+    let s = ""
+    std.text.push_f64_ties_even(mut s, x, std.num.min(w.layout.decimals, 18u8))
+    s
+}
+
+priv fn Writer.node(mut w: Writer, i: u64, depth: u64) {
+    let indent = ""
+    for d in 0..depth {
+        indent.push("|")
+        for _s in 0..w.layout.spacing { indent.push(if d + 1 == depth { "-" } else { " " }) }
+    }
+    let n = w.t.nodes[i]
+    if depth > w.layout.max_depth + 1 {
+        let below = w.height(i)
+        if below > 1 {
+            w.out.push("$indent truncated branch of depth $below\n")
+            return
+        }
+        w.leaf(i, indent)
+        return
+    }
+    if n.kind == .Leaf {
+        w.leaf(i, indent)
+        return
+    }
+    let name = w.names[n.feature.to_u64()].clone()
+    let (yes, no) = ("", "")
+    if n.kind == .Number {
+        yes = "<= ${w.number(n.threshold)}"
+        no = ">  ${w.number(n.threshold)}"
+    } else {
+        // A leaf cannot be asked, so ask the rule about every category.
+        let left: Vec<str> = []
+        for c in 0..w.categories[n.feature.to_u64()] { if w.t.goes_left(n, c.to_f32()) { left.push("$c") } }
+        let list = std.text.join(left, ", ")
+        yes = "in {$list}"
+        no = "not in {$list}"
+    }
+    w.out.push("$indent $name $yes\n")
+    w.node(n.left.to_u64(), depth + 1)
+    w.out.push("$indent $name $no\n")
+    w.node(n.right.to_u64(), depth + 1)
+}
+
+priv fn Writer.leaf(mut w: Writer, i: u64, indent: str) {
+    let k = w.t.width
+    let value = std.slice.to_vec(w.t.value[i * k..(i + 1) * k])
+    if w.m.classes.len() == 0 {
+        w.out.push("$indent value: [${std.text.join([w.number(v) for v in value], ", ")}]\n")
+        return
+    }
+    let first = w.m.classes[0].len()
+    let best = learn.model.largest(value[0..first])
+    w.out.push(indent)
+    if w.layout.show_weights { w.out.push(" weights: [${std.text.join([w.number(v * w.t.weight[i]) for v in value[0..first]], ", ")}]") }
+    w.out.push(" class: ${if w.labels.len() > 0 { w.labels[best].clone() } else { "$best" }}\n")
+}
+
+// The number of levels from node `i` on.
+priv fn Writer.height(w: Writer, i: u64) -> u64 {
+    let n = w.t.nodes[i]
+    if n.kind == .Leaf { return 1 }
+    1 + std.num.max(w.height(n.left.to_u64()), w.height(n.right.to_u64()))
+}

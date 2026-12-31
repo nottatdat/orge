@@ -1,0 +1,882 @@
+/// Regressors that a few wrong rows cannot mislead: `HuberRegressor`, `QuantileRegressor`, `RANSACRegressor` and `TheilSenRegressor`.
+namespace learn.robust
+
+priv fn square(x: f64) -> f64 { x * x }
+
+priv fn seed_of(p: learn.param.Params) -> u32 fails { orge.Error } { (p.count("random_state")? & 0xffff_ffff).to_u32() }
+
+priv fn one_target(p: learn.param.Params, d: learn.data.Data) fails { orge.Error } { if d.targets != 1 { fail orge.error("${p.estimator} takes one target only") } }
+
+// ---- HuberRegressor ----
+
+/// With residuals `r` and a scale `s`, minimizes `sum_i w_i (s + s H(r_i / s)) + alpha |coef|^2`, where `H(z)` is `z^2` up to `epsilon` and linear beyond.
+/// The function is convex in the coefficients and the scale together.
+pub struct Huber {
+    x: view learn.data.Matrix
+    y: Vec<f64>
+    weights: Vec<f64>
+    epsilon: f64
+    alpha: f64
+    intercept: bool
+}
+
+/// A point with its value and gradient. `at` and `slope` have the coefficients, the intercept (always, but its slope is 0 if there is none) and the scale.
+pub struct Place { at: Vec<f64>, value: f64, slope: Vec<f64>, residual: Vec<f64> }
+
+pub fn Huber.look(q: Huber, move at: Vec<f64>) -> Place needs { learn.Work } {
+    let (n, p) = (q.x.rows(), q.x.cols())
+    let s = at[p + 1]
+    let residual = q.x.scores(at[0..p], [at[p]], 1)
+    let pull = Vec.filled<f64>(n, 0.0)
+    let (value, slope_s) = (q.alpha * learn.la.square_sum(at[0..p]), 0.0f64)
+    for i in 0..n {
+        let r = q.y[i] - residual[i]
+        let w = q.weights[i]
+        residual[i] = r
+        if r.abs() <= q.epsilon * s {
+            value += w * (s + r * (r / s))
+            slope_s += w * (1.0 - square(r / s))
+            pull[i] = -2.0 * w * (r / s)
+        } else {
+            value += w * (s + 2.0 * q.epsilon * r.abs() - s * square(q.epsilon))
+            slope_s += w * (1.0 - square(q.epsilon))
+            pull[i] = if r > 0.0 { -2.0 * w * q.epsilon } else { 2.0 * w * q.epsilon }
+        }
+    }
+    let slope = q.x.transposed_times(pull, 1)
+    learn.la.axpy(mut slope, 2.0 * q.alpha, at[0..p])
+    slope.push(if q.intercept { learn.la.sum(pull) } else { 0.0 })
+    slope.push(slope_s)
+    Place { at, value, slope, residual }
+}
+
+const LOWEST_SCALE: f64 = 2.220446049250313e-15
+
+// The second derivatives at a place: `row[i]` belongs to the score of row `i`, `mixed[i]` to the score and the scale, `scale` to the scale.
+priv struct Bend { row: Vec<f64>, mixed: Vec<f64>, scale: f64, fixed: bool }
+
+// Rows in the linear part have no curvature. They get the share `help` of the curvature of the parabola that touches the loss there and lies above it: with 1,
+// a step cannot go too far, and with 0 it is Newton's. The scale gets some extra curvature that vanishes with its slope and keeps its steps short.
+priv fn Huber.bend(q: Huber, at: Place, help: f64) -> Bend {
+    let n = q.x.rows()
+    let s = at.at[at.at.len() - 1]
+    let slope = at.slope[at.at.len() - 1]
+    let out = Bend { row: Vec.filled<f64>(n, 0.0), mixed: Vec.filled<f64>(n, 0.0), scale: slope.abs() / s, fixed: s <= LOWEST_SCALE && slope > 0.0 }
+    for i in 0..n {
+        let r = at.residual[i]
+        if r.abs() <= q.epsilon * s {
+            out.row[i] = 2.0 * q.weights[i] / s
+            out.mixed[i] = out.row[i] * (r / s)
+            out.scale += out.mixed[i] * (r / s)
+        } else { out.row[i] = help * 2.0 * q.weights[i] * q.epsilon / r.abs() }
+    }
+    // The bound keeps the scale from getting smaller.
+    if out.fixed {
+        for i in 0..n { out.mixed[i] = 0.0 }
+        out.scale = 1.0
+    }
+    out
+}
+
+// The step where the parabola with this curvature has its lowest point: by Cholesky for few columns, otherwise by conjugate gradients.
+priv fn Huber.step(q: Huber, at: Place, b: Bend) -> Vec<f64> needs { learn.Work } fails { orge.Error } {
+    let (n, p) = (q.x.rows(), q.x.cols())
+    let m = p + 2
+    let goal: Vec<f64> = [-v for v in at.slope]
+    if b.fixed { goal[p + 1] = 0.0 }
+    if p < n && p <= 1000 && learn.la.sum(b.row) > 0.0 {
+        let g = learn.centred.make(q.x, Vec.filled<f64>(n, 0.0), 1, b.row, false)?.gram()
+        let (side, mixed) = (q.x.transposed_times(b.row, 1), q.x.transposed_times(b.mixed, 1))
+        let h = Vec.filled<f64>(m * m, 0.0)
+        for i in 0..p {
+            for j in 0..i { h[i * m + j] = g[i * p + j] }
+            h[i * m + i] = g[i * p + i] + 2.0 * q.alpha
+            if q.intercept { h[p * m + i] = side[i] }
+            h[(p + 1) * m + i] = mixed[i]
+        }
+        h[p * m + p] = if q.intercept { learn.la.sum(b.row) } else { 1.0 }
+        if q.intercept { h[(p + 1) * m + p] = learn.la.sum(b.mixed) }
+        h[(p + 1) * m + p + 1] = b.scale
+        for i in 0..m { h[i * m + i] = h[i * m + i] * (1.0 + 1.0e-14) }
+        if learn.la.Math.cholesky(mut h, m) {
+            learn.la.cholesky_solve(h, m, mut goal)
+            return goal
+        }
+    }
+    let diagonal = Vec.filled<f64>(m, 2.0 * q.alpha)
+    for i in 0..n {
+        if q.x.is_sparse() {
+            let (at, val) = (q.x.row_indices(i), q.x.row_values(i))
+            for k in 0..at.len() { diagonal[at[k].to_u64()] += b.row[i] * val[k] * val[k] }
+        } else {
+            let row = q.x.row(i)
+            for j in 0..p { diagonal[j] += b.row[i] * row[j] * row[j] }
+        }
+    }
+    diagonal[p] = learn.la.sum(b.row)
+    diagonal[p + 1] = b.scale
+    for j in 0..m { if diagonal[j] <= 0.0 { diagonal[j] = 1.0 } }
+    let out = Vec.filled<f64>(m, 0.0)
+    let r = goal
+    let z: Vec<f64> = [r[j] / diagonal[j] for j in 0..m]
+    let dir = z.clone()
+    let rz = learn.la.dot(r, z)
+    let stop = 1.0e-20 * rz
+    for _k in 0..2 * m + 20 {
+        if !(rz > stop) { break }
+        let f = q.x.scores(dir[0..p], [dir[p]], 1)
+        let own = b.scale * dir[p + 1]
+        for i in 0..n {
+            own += b.mixed[i] * f[i]
+            f[i] = b.row[i] * f[i] + b.mixed[i] * dir[p + 1]
+        }
+        let h = q.x.transposed_times(f, 1)
+        learn.la.axpy(mut h, 2.0 * q.alpha, dir[0..p])
+        h.push(if q.intercept { learn.la.sum(f) } else { 0.0 })
+        h.push(own)
+        let below = learn.la.dot(dir, h)
+        if !(below > 0.0) { break }
+        let a = rz / below
+        learn.la.axpy(mut out, a, dir)
+        learn.la.axpy(mut r, -a, h)
+        for j in 0..m { z[j] = r[j] / diagonal[j] }
+        let next = learn.la.dot(r, z)
+        for j in 0..m { dir[j] = z[j] + next / rz * dir[j] }
+        rz = next
+    }
+    out
+}
+
+// The largest slope, without that of a scale at its bound.
+priv fn Place.steepest(here: Place) -> f64 {
+    let last = here.at.len() - 1
+    let top = learn.la.norm_inf(here.slope[0..last])
+    if here.at[last] > LOWEST_SCALE || here.slope[last] < 0.0 { std.f64.max(top, here.slope[last].abs()) } else { top }
+}
+
+/// Newton's method from `at`. Gives the last place, the number of steps and whether it converged.
+pub fn Huber.solve(q: Huber, move at: Vec<f64>, tol: f64, max_iter: u64) -> (Place, u64, bool) needs { learn.Work } fails { orge.Error } {
+    let m = at.len()
+    let here = q.look(at)
+    if !here.value.is_finite() { fail orge.error("the data have numbers that are too large: scale them") }
+    let (help, steps) = (1.0e-2f64, 0u64)
+    loop {
+        let (s, top) = (here.at[m - 1], here.steepest())
+        if top <= tol { return (here, steps, true) }
+        if steps >= max_iter { return (here, steps, false) }
+        let step = q.step(here, q.bend(here, help))?
+        let gain = -learn.la.dot(step, here.slope)
+        if !gain.is_finite() { fail orge.error("the data have numbers that are too large: scale them") }
+        // The scale stays positive and falls to a tenth at most.
+        let t = if step[m - 1] < 0.0 { std.f64.min(1.0, 0.9 * s / -step[m - 1]) } else { 1.0 }
+        let first = t
+        let (found, last) = (false, false)
+        for _k in 0..if help == 1.0 { 40u64 } else { 8u64 } {
+            let next: Vec<f64> = [here.at[j] + t * step[j] for j in 0..m]
+            next[m - 1] = std.f64.max(next[m - 1], LOWEST_SCALE)
+            let there = q.look(next)
+            // Close to the end the value no longer changes in f64, but the slope still falls.
+            let flat = (there.value - here.value).abs() <= 1.0e-13 * here.value.abs()
+            if flat && there.steepest() <= 0.5 * top || there.value <= here.value - 1.0e-4 * t * gain {
+                last = flat && there.steepest() > 0.5 * top
+                here = there
+                found = true
+                break
+            }
+            t = t / 2.0
+        }
+        steps += 1
+        // Neither the value nor the slope gets lower: these are rounding errors.
+        if last && help == 1.0 { return (here, steps, true) }
+        if !found && help == 1.0 { return (here, steps, gain <= 1.0e-9 * here.value.abs()) }
+        help = if !found || last { 1.0 } else if t == first { help / 10.0 } else { std.f64.min(1.0, std.f64.max(1.0e-6, help * 100.0)) }
+    }
+}
+
+pub fn huber(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    d.x.require_finite()?
+    d.require_positive_weights()?
+    one_target(p, d)?
+    let (tol, max_iter, c) = (p.num("tol", 0.0)?, p.count("max_iter")?, d.x.cols())
+    let q = Huber { x: d.x, y: d.y.clone(), weights: d.full_weights(), epsilon: p.num("epsilon", 1.0, std.f64.MAX)?, alpha: p.num("alpha", 0.0, std.f64.MAX)?, intercept: p.flag("fit_intercept")? }
+    if !(learn.la.sum(q.weights) > 0.0) { fail orge.error("the weights add up to zero") }
+    let at = d.init.clone()
+    if at.len() == 0 {
+        // With a scale this large no row is an outlier, and the first step is close to ridge regression.
+        at = Vec.filled<f64>(c + 2, 0.0)
+        let top = learn.la.norm_inf(d.y)
+        at[c + 1] = if top > 0.0 { std.f64.max(top / q.epsilon, LOWEST_SCALE) } else { 1.0 }
+    } else {
+        if at.len() != c + 2 { fail orge.error("there are ${at.len()} numbers to start from, expected ${c + 2}: coefficients, intercept and scale") }
+        for v in at { if !v.is_finite() { fail orge.error("a number to start from is NaN or infinite") } }
+        if !(at[c + 1] >= LOWEST_SCALE) { fail orge.error("the scale to start from must be positive") }
+        if !q.intercept { at[c] = 0.0 }
+    }
+    let (end, steps, converged) = q.solve(at, tol, max_iter)?
+    let s = end.at[c + 1]
+    let m = learn.model.regression(p, d, std.slice.to_vec(end.at[0..c]), [end.at[c]])
+    m.put_number("scale_", s)
+    m.put_number("n_iter_", steps.to_f64())
+    m.put("outliers_", [d.x.rows()], [if r.abs() > s * q.epsilon { 1.0 } else { 0.0 } for r in end.residual])
+    if !converged { m.warnings.push("lbfgs failed to converge after $steps iteration(s): increase max_iter or scale the data.") }
+    m
+}
+
+// ---- QuantileRegressor ----
+
+/// Minimizes `sum_i w_i l(y_i - x_i b) + penalty |coef|_1` with `l(r) = q r` for positive and `(q - 1) r` for negative `r`, exactly, by a simplex method.
+///
+/// At a corner of this function, as many rows as there are active columns have the residual 0 (the basis), and all other coefficients are 0. Every row and every
+/// coefficient has a dual value: at one of two ends if its residual (or coefficient) is not 0, and between them at the optimum otherwise. A step lets one
+/// basis row or inactive column go whose dual value lies outside, and moves along that edge to the lowest point, past as many sign changes as it takes.
+priv struct Simplex {
+    x: view learn.data.Matrix
+    weights: Vec<f64>
+    q: f64
+    penalty: f64
+    /// Column number `p` is the intercept.
+    p: u64
+    /// The basis: rows, active columns, and the inverse of the matrix they cut out, with a row per column.
+    rows: Vec<u32>
+    cols: Vec<u32>
+    inverse: Vec<f64>
+    coef: Vec<f64>
+    residual: Vec<f64>
+    /// Whether a row lies above the fit, and whether a coefficient is positive. This decides ties at 0.
+    above: Vec<bool>
+    positive: Vec<bool>
+    based: Vec<bool>
+    active: Vec<bool>
+    /// The sums over the rows outside the basis of dual value times row.
+    pull: Vec<f64>
+}
+
+// A place on an edge where a row (`id < n`) or the coefficient `id - n` changes its sign, and by how much the slope grows there.
+@derive(Copy)
+priv struct Turn { at: f64, id: u64, by: f64 }
+
+priv fn Simplex.value(s: Simplex, i: u64, j: u64) -> f64 {
+    if j == s.p { return 1.0 }
+    if !s.x.is_sparse() { return s.x.row(i)[j] }
+    let idx = s.x.row_indices(i)
+    let k = std.slice.partition_point(idx, { c => c.to_u64() < j })
+    if k < idx.len() && idx[k] == j { s.x.row_values(i)[k] } else { 0.0 }
+}
+
+priv fn Simplex.dual(s: Simplex, i: u64) -> f64 { s.weights[i] * if s.above[i] { s.q } else { s.q - 1.0 } }
+
+priv fn Simplex.add_pull(mut s: Simplex, i: u64, a: f64) {
+    s.x.add_row(i, a, mut s.pull[0..s.p])
+    s.pull[s.p] = s.pull[s.p] + a
+}
+
+// Computes everything anew from the basis. False if its matrix is singular.
+priv fn Simplex.refresh(mut s: Simplex, y: [f64]) -> bool needs { learn.Work } {
+    let k = s.rows.len()
+    let a: Vec<f64> = Vec.with_capacity(k * k)
+    for i in s.rows { for j in s.cols { a.push(s.value(i.to_u64(), j.to_u64())) } }
+    s.inverse = inverse(a, k) ?? return false
+    std.slice.fill(mut s.coef, 0.0)
+    for a in 0..k { for b in 0..k {
+        let j = s.cols[a].to_u64()
+        s.coef[j] = s.coef[j] + s.inverse[a * k + b] * y[s.rows[b].to_u64()]
+    } }
+    let f = s.x.scores(s.coef[0..s.p], [s.coef[s.p]], 1)
+    let small = 1.0e-9 * (1.0e-300 + learn.la.norm_inf(y))
+    for i in 0..f.len() {
+        s.residual[i] = if s.based[i] { 0.0 } else { y[i] - f[i] }
+        if s.residual[i].abs() > small { s.above[i] = s.residual[i] > 0.0 }
+    }
+    let d: Vec<f64> = [if s.based[i] { 0.0 } else { s.dual(i) } for i in 0..f.len()]
+    s.pull = s.x.transposed_times(d, 1)
+    s.pull.push(learn.la.sum(d))
+    true
+}
+
+// The inverse by Gauss and Jordan's method.
+priv fn inverse(move a: Vec<f64>, k: u64) -> Option<Vec<f64>> {
+    let out = Vec.filled<f64>(k * k, 0.0)
+    for i in 0..k { out[i * k + i] = 1.0 }
+    let size = learn.la.norm_inf(a)
+    for c in 0..k {
+        let top = c
+        for r in c + 1..k { if a[r * k + c].abs() > a[top * k + c].abs() { top = r } }
+        let pivot = a[top * k + c]
+        if !(pivot.abs() > 1.0e-14 * size) { return .None }
+        for j in 0..k {
+            a.swap(c * k + j, top * k + j)
+            out.swap(c * k + j, top * k + j)
+        }
+        learn.la.scale(mut a[c * k..(c + 1) * k], 1.0 / pivot)
+        learn.la.scale(mut out[c * k..(c + 1) * k], 1.0 / pivot)
+        let (own, own_out): (Vec<f64>, Vec<f64>) = (std.slice.to_vec(a[c * k..(c + 1) * k]), std.slice.to_vec(out[c * k..(c + 1) * k]))
+        for r in 0..k {
+            let f = a[r * k + c]
+            if r == c || f == 0.0 { continue }
+            learn.la.axpy(mut a[r * k..(r + 1) * k], -f, own)
+            learn.la.axpy(mut out[r * k..(r + 1) * k], -f, own_out)
+        }
+    }
+    .Some(out)
+}
+
+// The turn at which a slope that starts below 0 reaches 0. The turns before it go to `passed`.
+priv fn lowest(move turns: Vec<Turn>, start: f64, mut passed: Vec<Turn>) -> Option<Turn> {
+    let slope = start
+    loop {
+        if turns.len() <= 32 {
+            // Of turns at the same place, the steepest first: its pivot is the safest.
+            turns.sort_by { a, b => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else if a.by > b.by { .Less } else if a.by < b.by { .Greater } else { .Equal } }
+            for t in turns {
+                slope += t.by
+                if slope >= 0.0 { return .Some(t) }
+                passed.push(t)
+            }
+            return .None
+        }
+        let middle = turns[turns.len() / 2]
+        let (before, after): (Vec<Turn>, Vec<Turn>) = ([], [])
+        let sum: f64 = 0.0
+        for t in turns {
+            if t.at < middle.at || (t.at == middle.at && t.by > middle.by) {
+                before.push(t)
+                sum += t.by
+            } else { after.push(t) }
+        }
+        if slope + sum >= 0.0 { turns = before } else {
+            slope += sum
+            passed.append_copy(before)
+            if before.len() == 0 {
+                // The middle is the first of all.
+                slope += middle.by
+                if slope >= 0.0 { return .Some(middle) }
+                passed.push(middle)
+                let rest: Vec<Turn> = [t for t in after if t.id != middle.id]
+                after = rest
+            }
+            turns = after
+        }
+    }
+}
+
+// Changes the basis: `row` or `col` goes, by its position, and `new_row` or `new_col` comes.
+priv fn Simplex.exchange(mut s: Simplex, row: Option<u64>, col: Option<u64>, new_row: Option<u64>, new_col: Option<u64>) {
+    let k = s.rows.len()
+    // The values of the new row in the active columns, and of the new column in the basis rows, both times the inverse.
+    let (across, down) = (Vec.filled<f64>(k, 0.0), Vec.filled<f64>(k, 0.0))
+    let corner: f64 = 0.0
+    if new_row is .Some(i) { for a in 0..k { learn.la.axpy(mut across, s.value(i, s.cols[a].to_u64()), s.inverse[a * k..(a + 1) * k]) } }
+    if new_col is .Some(j) {
+        let z: Vec<f64> = [s.value(i.to_u64(), j) for i in s.rows]
+        for a in 0..k { down[a] = learn.la.dot(s.inverse[a * k..(a + 1) * k], z) }
+        if new_row is .Some(i) { corner = s.value(i, j) }
+    }
+    if row is .Some(b) {
+        s.based[s.rows[b].to_u64()] = false
+        if new_row is .Some(i) {
+            // One row for another.
+            let pivot = across[b]
+            across[b] = across[b] - 1.0
+            for a in 0..k {
+                let f = s.inverse[a * k + b] / pivot
+                learn.la.axpy(mut s.inverse[a * k..(a + 1) * k], -f, across)
+            }
+            s.rows[b] = i.to_u32()
+            s.based[i] = true
+        } else if col is .Some(a) {
+            // A row and a column less.
+            let own: Vec<f64> = std.slice.to_vec(s.inverse[a * k..(a + 1) * k])
+            let next: Vec<f64> = Vec.with_capacity((k - 1) * (k - 1))
+            for h in 0..k {
+                if h == a { continue }
+                let f = s.inverse[h * k + b] / own[b]
+                for g in 0..k { if g != b { next.push(s.inverse[h * k + g] - f * own[g]) } }
+            }
+            s.inverse = next
+            s.active[s.cols[a].to_u64()] = false
+            s.rows = [s.rows[g] for g in 0..k if g != b]
+            s.cols = [s.cols[h] for h in 0..k if h != a]
+        }
+        return
+    }
+    let .Some(j) = new_col else { return }
+    s.active[j] = true
+    if col is .Some(a) {
+        // One column for another.
+        let own: Vec<f64> = std.slice.to_vec(s.inverse[a * k..(a + 1) * k])
+        let pivot = down[a]
+        for h in 0..k {
+            let f = (if h == a { down[h] - 1.0 } else { down[h] }) / pivot
+            learn.la.axpy(mut s.inverse[h * k..(h + 1) * k], -f, own)
+        }
+        s.active[s.cols[a].to_u64()] = false
+        s.cols[a] = j.to_u32()
+        return
+    }
+    let .Some(i) = new_row else { return }
+    // A row and a column more.
+    for a in 0..k { corner -= s.value(i, s.cols[a].to_u64()) * down[a] }
+    let next: Vec<f64> = Vec.with_capacity((k + 1) * (k + 1))
+    for a in 0..k {
+        for b in 0..k { next.push(s.inverse[a * k + b] + down[a] * across[b] / corner) }
+        next.push(-down[a] / corner)
+    }
+    for b in 0..k { next.push(-across[b] / corner) }
+    next.push(1.0 / corner)
+    s.inverse = next
+    s.rows.push(i.to_u32())
+    s.cols.push(j.to_u32())
+    s.based[i] = true
+}
+
+// The dual values of the basis rows, and the pull on every column with them.
+priv fn Simplex.price(s: Simplex) -> (Vec<f64>, Vec<f64>) {
+    let k = s.rows.len()
+    let dual = Vec.filled<f64>(k, 0.0)
+    for a in 0..k {
+        let j = s.cols[a].to_u64()
+        let own = if j == s.p { 0.0 } else if s.positive[j] { -s.penalty } else { s.penalty }
+        learn.la.axpy(mut dual, -(s.pull[j] + own), s.inverse[a * k..(a + 1) * k])
+    }
+    let pull = s.pull.clone()
+    for b in 0..k {
+        s.x.add_row(s.rows[b].to_u64(), dual[b], mut pull[0..s.p])
+        pull[s.p] = pull[s.p] + dual[b]
+    }
+    (dual, pull)
+}
+
+// Steps until every dual value lies between its ends. Gives the number of steps and whether it got there.
+priv fn Simplex.run(mut s: Simplex, mut y: Vec<f64>, max_steps: u64, seed: u32) -> (u64, bool) needs { learn.Work } {
+    let (n, p) = (s.residual.len(), s.p)
+    // How much a unit of each coefficient moves the fit, as a scale for its dual value.
+    let reach = Vec.filled<f64>(p + 1, 0.0)
+    for i in 0..n {
+        if s.x.is_sparse() {
+            let (at, val) = (s.x.row_indices(i), s.x.row_values(i))
+            for k in 0..at.len() { reach[at[k].to_u64()] += s.weights[i] * val[k].abs() }
+        } else {
+            let row = s.x.row(i)
+            for j in 0..p { reach[j] = reach[j] + s.weights[i] * row[j].abs() }
+        }
+        reach[p] = reach[p] + s.weights[i]
+    }
+    let (still, moved) = (0u64, false)
+    let banned = Vec.filled<bool>(n + p, false)
+    let clean = true
+    for step in 0..max_steps {
+        if step % 64 == 63 { if !s.refresh(y) { return (step, false) } }
+        let (dual, pull) = s.price()
+        let k = s.rows.len()
+        // The edge that goes down fastest for the way it moves the fit.
+        let (best, leave, up): (f64, Option<u64>, bool) = (0.0, .None, false)
+        for b in 0..k {
+            let i = s.rows[b].to_u64()
+            let (high, low) = (s.q * s.weights[i], (s.q - 1.0) * s.weights[i])
+            let over = std.f64.max(dual[b] - high, low - dual[b])
+            if banned[i] || over <= 1.0e-10 * s.weights[i] { continue }
+            let way: f64 = 0.0
+            for a in 0..k { way += s.inverse[a * k + b].abs() * reach[s.cols[a].to_u64()] }
+            if over / way > best {
+                best = over / way
+                leave = .Some(b)
+                up = dual[b] > high
+            }
+        }
+        for j in 0..p {
+            if s.active[j] || banned[n + j] { continue }
+            let over = pull[j].abs() - s.penalty
+            if over <= 1.0e-11 * reach[j] || reach[j] == 0.0 { continue }
+            if over / reach[j] > best {
+                best = over / reach[j]
+                leave = .Some(k + j)
+                up = pull[j] > 0.0
+            }
+        }
+        let .Some(out) = leave else {
+            // Once more with fresh numbers.
+            if clean { return (step, true) }
+            if !s.refresh(y) { return (step, false) }
+            clean = true
+            continue
+        }
+        clean = false
+        // The direction of the coefficients.
+        let sign = if up { 1.0 } else { -1.0 }
+        let way = Vec.filled<f64>(p + 1, 0.0)
+        let slope: f64 = 0.0
+        if out < k {
+            for a in 0..k { way[s.cols[a].to_u64()] = -sign * s.inverse[a * k + out] }
+            let i = s.rows[out].to_u64()
+            slope = if up { s.q * s.weights[i] - dual[out] } else { dual[out] - (s.q - 1.0) * s.weights[i] }
+        } else {
+            let j = out - k
+            let z: Vec<f64> = [s.value(i.to_u64(), j) for i in s.rows]
+            for a in 0..k { way[s.cols[a].to_u64()] = -sign * learn.la.dot(s.inverse[a * k..(a + 1) * k], z) }
+            way[j] = sign
+            slope = s.penalty - pull[j].abs()
+        }
+        let speed = s.x.scores(way[0..p], [way[p]], 1)
+        let least = 1.0e-11 * learn.la.norm_inf(speed)
+        let turns: Vec<Turn> = []
+        for i in 0..n {
+            let v = -speed[i]
+            if s.based[i] || v.abs() <= least || (v < 0.0) != s.above[i] { continue }
+            turns.push(Turn { at: std.f64.max(0.0, -s.residual[i] / v), id: i, by: s.weights[i] * v.abs() })
+        }
+        if s.penalty > 0.0 { for c in s.cols {
+            let j = c.to_u64()
+            if j == p || way[j] == 0.0 || (way[j] < 0.0) != s.positive[j] { continue }
+            turns.push(Turn { at: std.f64.max(0.0, -s.coef[j] / way[j]), id: n + j, by: 2.0 * s.penalty * way[j].abs() })
+        } }
+        let passed: Vec<Turn> = []
+        let .Some(turn) = lowest(turns, slope, mut passed) else {
+            // Rounding made this edge look better than it is.
+            banned[if out < k { s.rows[out].to_u64() } else { n + out - k }] = true
+            continue
+        }
+        let t = turn.at
+        for i in 0..n { if !s.based[i] { s.residual[i] = s.residual[i] - t * speed[i] } }
+        learn.la.axpy(mut s.coef, t, way)
+        for e in passed {
+            if e.id >= n { s.positive[e.id - n] = !s.positive[e.id - n] } else {
+                let before = s.dual(e.id)
+                s.above[e.id] = !s.above[e.id]
+                let change = s.dual(e.id) - before
+                s.add_pull(e.id, change)
+            }
+        }
+        if turn.id < n {
+            let own = s.dual(turn.id)
+            s.add_pull(turn.id, -own)
+            s.residual[turn.id] = 0.0
+        }
+        let (new_row, col): (Option<u64>, Option<u64>) = if turn.id < n { (.Some(turn.id), .None) } else { (.None, s.cols.find_index({ c => c.to_u64() == turn.id - n })) }
+        if col is .Some(_) { s.coef[turn.id - n] = 0.0 }
+        if out < k {
+            let i = s.rows[out].to_u64()
+            s.above[i] = up
+            s.residual[i] = sign * t
+            let own = s.dual(i)
+            s.add_pull(i, own)
+            s.exchange(.Some(out), col, new_row, .None)
+        } else {
+            s.positive[out - k] = up
+            s.exchange(.None, col, new_row, .Some(out - k))
+        }
+        for i in 0..n + p { banned[i] = false }
+        // Many rows can meet in one corner. Steps of length 0 could then go in a circle, so the rows are moved apart by a little.
+        still = if t == 0.0 { still + 1 } else { 0 }
+        if still > 30 && !moved {
+            moved = true
+            let rng = orge.num.Mt19937.new(seed)
+            let size = 1.0e-9 * learn.la.norm_inf(y)
+            for i in 0..n {
+                let by = size * (0.5 + 0.5 * rng.unit_f64())
+                y[i] = y[i] + if s.above[i] { by } else { -by }
+            }
+            if !s.refresh(y) { return (step, false) }
+        }
+    }
+    (max_steps, false)
+}
+
+pub fn quantile(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    d.x.require_finite()?
+    d.require_positive_weights()?
+    one_target(p, d)?
+    let q = p.num("quantile", 0.0, 1.0)?
+    if q == 0.0 || q == 1.0 { fail orge.error("${p.estimator}: quantile must be between 0 and 1") }
+    // The names are scikit-learn's. There is one solver, whose result is exact.
+    let solver = p.text("solver")
+    if solver == "revised simplex" { if d.x.is_sparse() { fail orge.error("Solver $solver does not support sparse X. Use solver 'highs' for example.") } } else { let _ = p.choice("solver", "highs highs-ds highs-ipm")? }
+    let (alpha, intercept, c) = (p.num("alpha", 0.0, std.f64.MAX)?, p.flag("fit_intercept")?, d.x.cols())
+    let keep: Vec<u32> = [i.to_u32() for i in 0..d.x.rows() if d.weights.len() == 0 || d.weights[i] > 0.0]
+    if keep.len() == 0 { fail orge.error("the weights add up to zero") }
+    let e = if keep.len() == d.x.rows() { d.around(d.x.same()) } else { d.select(keep) }
+    let n = keep.len()
+    let weights = e.full_weights()
+    let s = Simplex {
+        x: e.x, weights: weights.clone(), q, penalty: alpha * learn.la.sum(weights), p: c, rows: [], cols: [], inverse: [], coef: Vec.filled<f64>(c + 1, 0.0),
+        residual: e.y.clone(), above: [v > 0.0 for v in e.y], positive: Vec.filled<bool>(c, false), based: Vec.filled<bool>(n, false), active: Vec.filled<bool>(c, false), pull: [],
+    }
+    if intercept {
+        // Start with the quantile of the targets.
+        let (sum, total) = (0.0f64, learn.la.sum(weights))
+        let first: Option<u64> = .None
+        for i in learn.stats.order(e.y) {
+            s.above[i.to_u64()] = first is .Some(_)
+            sum += weights[i.to_u64()]
+            if first is .None && sum >= q * total { first = .Some(i.to_u64()) }
+        }
+        let start = first ?? 0
+        s.rows.push(start.to_u32())
+        s.cols.push(c.to_u32())
+        s.based[start] = true
+    }
+    let y = e.y.clone()
+    if !s.refresh(y) { fail orge.error("the data have numbers that are too large: scale them") }
+    let (steps, done) = s.run(mut y, 20 * (n + c) + 1000, 0)
+    // Without the small shifts, if there were any. That leaves the dual values as they are, so more steps are rarely needed.
+    if done && steps > 30 {
+        y = e.y.clone()
+        done = s.refresh(y)
+        if done { done = s.run(mut y, 1000, 1).1 }
+    }
+    let m = learn.model.regression(p, d, std.slice.to_vec(s.coef[0..c]), [s.coef[c]])
+    m.put_number("n_iter_", steps.to_f64())
+    if !done { m.warnings.push("Linear programming for QuantileRegressor did not succeed: it did not converge in $steps steps.") }
+    m
+}
+
+// ---- RANSACRegressor ----
+
+/// How many random subsets are needed to meet, with this probability, one without outliers.
+pub fn trials_needed(inliers: u64, n: u64, size: u64, probability: f64) -> f64 {
+    let miss = std.f64.max(std.f64.EPSILON, 1.0 - probability)
+    let bad = std.f64.max(std.f64.EPSILON, 1.0 - std.f64.pow(inliers.to_f64() / n.to_f64(), size.to_f64()))
+    if miss == 1.0 { 0.0 } else if bad == 1.0 { std.f64.INFINITY } else { (std.f64.ln(miss) / std.f64.ln(bad)).ceil().abs() }
+}
+
+// Moves a random subset of `k` elements to the front.
+priv fn draw(mut rng: orge.num.Mt19937, mut ids: [u32], k: u64) {
+    for i in 0..k {
+        let j = i + rng.below_eq(ids.len() - 1 - i)
+        ids.swap(i, j)
+    }
+}
+
+/// Fits the inner estimator to small random subsets, keeps the fit with the most rows close to it, and fits again to those rows.
+/// The model is the inner estimator's, with facts about the search. The order of the checks follows scikit-learn's `RANSACRegressor.fit`.
+pub fn ransac(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    let q = p.inner("LinearRegression")?
+    let (n, t) = (d.x.rows(), d.targets)
+    let size = d.x.cols() + 1
+    if p.is_none("min_samples") {
+        if q.estimator != "LinearRegression" { fail orge.error("`min_samples` needs to be explicitly set when estimator is not a LinearRegression.") }
+    } else {
+        let v = p.num("min_samples", 0.0, 1.0e15)?
+        size = (if v < 1.0 { v * n.to_f64() } else { v }).ceil().to_u64()
+        if size == 0 { fail orge.error("${p.estimator}: min_samples must be positive") }
+    }
+    if size > n { fail orge.error("`min_samples` may not be larger than number of samples: n_samples = $n.") }
+    let middle = learn.stats.median(d.y)
+    let limit = if p.is_none("residual_threshold") { learn.stats.median([(v - middle).abs() for v in d.y]) } else { p.num("residual_threshold", 0.0)? }
+    let squared = p.choice("loss", "absolute_error squared_error")? == "squared_error"
+    let (max_trials, max_skips) = (p.num("max_trials", 0.0)?, p.num("max_skips", 0.0)?)
+    let (enough, good, sure) = (p.num("stop_n_inliers", 0.0)?, p.num("stop_score")?, p.num("stop_probability", 0.0, 1.0)?)
+    let rng = orge.num.Mt19937.new(seed_of(p)?)
+    let ids: Vec<u32> = [i.to_u32() for i in 0..n]
+    let best: Vec<u32> = []
+    let (best_score, trials, skips) = (-std.f64.INFINITY, 0.0f64, 0.0f64)
+    while trials < max_trials {
+        trials += 1.0
+        if skips > max_skips { break }
+        draw(mut rng, mut ids, size)
+        if q.has("random_state") { q.set("random_state", "${rng.next()}")? }
+        let m = learn.fit(q, d.select(ids[0..size]))?
+        let f = m.predict(d.x)?.values
+        let close: Vec<u32> = []
+        for i in 0..n {
+            let e: f64 = 0.0
+            for k in i * t..(i + 1) * t { e += if squared { square(d.y[k] - f[k]) } else { (d.y[k] - f[k]).abs() } }
+            if e <= limit { close.push(i.to_u32()) }
+        }
+        if close.len() < std.num.max(1u64, best.len()) {
+            skips += 1.0
+            continue
+        }
+        let (real, said): (Vec<f64>, Vec<f64>) = ([], [])
+        for i in close { for k in i.to_u64() * t..(i.to_u64() + 1) * t {
+            real.push(d.y[k])
+            said.push(f[k])
+        } }
+        let score = learn.metrics.regression("r2", real, said, t, [])?
+        if close.len() == best.len() && score < best_score { continue }
+        best = close
+        best_score = score
+        max_trials = std.f64.min(max_trials, trials_needed(best.len(), n, size, sure))
+        if best.len().to_f64() >= enough || score >= good { break }
+    }
+    if best.len() == 0 {
+        if skips > max_skips {
+            fail orge.error("RANSAC skipped more iterations than `max_skips` without finding a valid consensus set. Iterations were skipped because each randomly chosen sub-sample failed the passing criteria. See estimator attributes for diagnostics (n_skips*).")
+        }
+        fail orge.error("RANSAC could not find a valid consensus set. All `max_trials` iterations were skipped because each randomly chosen sub-sample failed the passing criteria. See estimator attributes for diagnostics (n_skips*).")
+    }
+    let m = learn.fit(q, d.select(best))?
+    m.params = p.clone()
+    if skips > max_skips {
+        m.warnings.push("RANSAC found a valid consensus set but exited early due to skipping more iterations than `max_skips`. See estimator attributes for diagnostics (n_skips*).")
+    }
+    let mask = Vec.filled<f64>(n, 0.0)
+    for i in best { mask[i.to_u64()] = 1.0 }
+    m.put("inlier_mask_", [n], mask)
+    m.put_number("n_trials_", trials)
+    m.put_number("n_skips_no_inliers_", skips)
+    // Checks of data and models are functions in scikit-learn; there are none here.
+    m.put_number("n_skips_invalid_data_", 0.0)
+    m.put_number("n_skips_invalid_model_", 0.0)
+    m
+}
+
+// ---- TheilSenRegressor ----
+
+/// The number of ways to choose `k` of `n`, as a real number.
+priv fn ways(n: u64, k: u64) -> f64 {
+    let out: f64 = 1.0
+    for i in 0..std.num.min(k, n - k) { out = out * (n - i).to_f64() / (i + 1).to_f64() }
+    out.round()
+}
+
+// The least-squares solution for `n` rows of `m` values, by Householder's QR factorization; `.None` if the columns depend on each other.
+priv fn small_solve(a: Vec<f64>, b: Vec<f64>, n: u64, m: u64) -> Option<Vec<f64>> {
+    if n < m { return .None }
+    let (q, y) = (learn.la.transpose(a, n, m), b.clone())
+    let (low, high) = (std.f64.INFINITY, 0.0f64)
+    for j in 0..m {
+        let v: Vec<f64> = std.slice.to_vec(q[j * n + j..(j + 1) * n])
+        let size = learn.la.norm2(v)
+        low = std.f64.min(low, size)
+        high = std.f64.max(high, size)
+        if !(low > 1.0e-10 * high) { return .None }
+        let end = if v[0] > 0.0 { -size } else { size }
+        v[0] = v[0] - end
+        let f = 2.0 / learn.la.square_sum(v)
+        for k in j + 1..m {
+            let s = f * learn.la.dot(q[k * n + j..(k + 1) * n], v)
+            learn.la.axpy(mut q[k * n + j..(k + 1) * n], -s, v)
+        }
+        let s = f * learn.la.dot(y[j..n], v)
+        learn.la.axpy(mut y[j..n], -s, v)
+        q[j * n + j] = end
+    }
+    let j = m
+    while j > 0 {
+        j -= 1
+        y[j] = y[j] / q[j * n + j]
+        let x = y[j]
+        learn.la.axpy(mut y[0..j], -x, q[j * n..j * n + j])
+    }
+    y.truncate(m)
+    .Some(y)
+}
+
+// The shortest solution if there are several.
+priv fn small_shortest(a: Vec<f64>, b: Vec<f64>, n: u64, m: u64) -> Vec<f64> needs { learn.Work } {
+    let out = Vec.filled<f64>(m, 0.0)
+    let s = learn.la.Math.svd(learn.la.transpose(a, n, m), n, m)
+    for k in 0..s.k {
+        if s.values[k] > std.f64.EPSILON * std.num.max(n, m).to_f64() * s.values[0] { learn.la.axpy(mut out, learn.la.dot(s.u[k * n..(k + 1) * n], b) / s.values[k], s.v[k * m..(k + 1) * m]) }
+    }
+    out
+}
+
+/// One step of Weiszfeld's method, with the change of Vardi and Zhang for a point that is one of the rows, towards the point with the smallest sum of distances.
+pub fn median_step(rows: [f64], m: u64, at: [f64]) -> Vec<f64> {
+    let (sum, pull) = (Vec.filled<f64>(m, 0.0), Vec.filled<f64>(m, 0.0))
+    let (total, own) = (0.0f64, false)
+    for i in 0..rows.len() / m {
+        let row = rows[i * m..(i + 1) * m]
+        let far: f64 = 0.0
+        for j in 0..m { far += square(row[j] - at[j]) }
+        far = std.f64.sqrt(far)
+        if far < std.f64.EPSILON {
+            own = true
+            continue
+        }
+        for j in 0..m {
+            sum[j] = sum[j] + row[j] / far
+            pull[j] = pull[j] + (row[j] - at[j]) / far
+        }
+        total += 1.0 / far
+    }
+    let force = learn.la.norm2(pull)
+    // Nothing pulls: this is the median.
+    if force <= std.f64.EPSILON { return std.slice.to_vec(at) }
+    let stay = if own { std.f64.min(1.0, 1.0 / force) } else { 0.0 }
+    [(1.0 - stay) * sum[j] / total + stay * at[j] for j in 0..m]
+}
+
+// The rows of a set in full, after a 1 for the intercept if `one` is 1.
+priv fn subset(x: learn.data.Matrix, set: [u32], one: u64) -> Vec<f64> {
+    let m = x.cols() + one
+    let out = Vec.filled<f64>(set.len() * m, 1.0)
+    for i in 0..set.len() { x.fill_row(set[i].to_u64(), mut out[i * m + one..(i + 1) * m]) }
+    out
+}
+
+/// The median of the least-squares solutions for many small subsets of the rows.
+pub fn theil_sen(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    d.x.require_finite()?
+    one_target(p, d)?
+    if d.weights.len() != 0 { fail orge.error("${p.estimator} does not support sample_weight.") }
+    let (n, c, intercept) = (d.x.rows(), d.x.cols(), p.flag("fit_intercept")?)
+    let one = if intercept { 1u64 } else { 0u64 }
+    let m = c + one
+    let size = std.num.min(m, n)
+    if !p.is_none("n_subsamples") {
+        size = p.count("n_subsamples", 1)?
+        if size > n { fail orge.error("Invalid parameter since n_subsamples > n_samples ($size > $n).") }
+        if n >= c && m > size { fail orge.error("Invalid parameter since n_features${if intercept { "+1" } else { "" }} > n_subsamples ($m > $size).") }
+        if n < c && size != n { fail orge.error("Invalid parameter since n_subsamples != n_samples ($size != $n) while n_samples < n_features.") }
+    }
+    let (most, all) = (p.num("max_subpopulation", 1.0)?, std.f64.max(1.0, ways(n, size)))
+    let count = std.f64.min(most, all).floor()
+    if count * (size + m).to_f64() > 1.0e9 { fail orge.error("${p.estimator}: max_subpopulation is too large for this data") }
+    let sets = count.to_u64()
+    let chosen: Vec<u32> = Vec.with_capacity(sets * size)
+    let ids: Vec<u32> = [i.to_u32() for i in 0..n]
+    if all <= most {
+        // Every subset, in order.
+        let at: Vec<u32> = [i.to_u32() for i in 0..size]
+        for _s in 0..sets {
+            chosen.append_copy(at)
+            let i = size
+            while i > 0 && at[i - 1].to_u64() == n - size + i - 1 { i -= 1 }
+            if i == 0 { break }
+            at[i - 1] = at[i - 1] + 1
+            for k in i..size { at[k] = at[k - 1] + 1 }
+        }
+    } else {
+        let rng = orge.num.Mt19937.new(seed_of(p)?)
+        for _s in 0..sets {
+            draw(mut rng, mut ids, size)
+            for i in 0..size { chosen.push(ids[i]) }
+        }
+    }
+    let found = Vec.filled<f64>(sets * m, std.f64.NAN)
+    learn.la.pieces(mut found, 64 * m, true) { t, mut part =>
+        for s in 0..part.len() / m {
+            let set = chosen[(t * 64 + s) * size..(t * 64 + s + 1) * size]
+            if small_solve(subset(d.x, set, one), [d.y[r.to_u64()] for r in set], size, m) is .Some(w) { for j in 0..m { part[s * m + j] = w[j] } }
+        }
+    }
+    for s in 0..sets { if found[s * m].is_nan() {
+        let set = chosen[s * size..(s + 1) * size]
+        let w = small_shortest(subset(d.x, set, one), [d.y[r.to_u64()] for r in set], size, m)
+        for j in 0..m { found[s * m + j] = w[j] }
+    } }
+    let (at, steps, converged) = (Vec.filled<f64>(m, 0.0), 1u64, true)
+    if m == 1 { at[0] = learn.stats.median(found) } else {
+        let (tol, max_iter) = (p.num("tol", 0.0)?, p.count("max_iter")?)
+        for s in 0..sets { learn.la.axpy(mut at, 1.0 / count, found[s * m..(s + 1) * m]) }
+        steps = 0
+        converged = false
+        while steps < max_iter && !converged {
+            let next = median_step(found, m, at)
+            steps += 1
+            let moved: f64 = 0.0
+            for j in 0..m { moved += square(next[j] - at[j]) }
+            at = next
+            converged = moved < tol * tol || moved == 0.0
+        }
+    }
+    let out = learn.model.regression(p, d, std.slice.to_vec(at[one..m]), [if intercept { at[0] } else { 0.0 }])
+    let (total, k) = (n.to_f64(), size.to_f64())
+    out.put_number("breakdown_", 1.0 - (std.f64.pow(0.5, 1.0 / k) * (total - k + 1.0) + k - 1.0) / total)
+    out.put_number("n_subpopulation_", count)
+    out.put_number("n_iter_", steps.to_f64())
+    if !converged { out.warnings.push("Maximum number of iterations $steps reached in spatial median for TheilSen regressor: it did not converge.") }
+    out
+}

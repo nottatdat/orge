@@ -1,0 +1,234 @@
+/// Tests of coordinate descent: optimality conditions, agreement between the ways to the same optimum, and refusals.
+namespace learn.cd_tests
+
+priv struct Case { d: learn.data.Data, dense: Vec<f64>, n: u64, p: u64 }
+
+// Rows with many zeros, one constant column and targets that depend on few features.
+priv fn problem(n: u64, p: u64, targets: u64, seed: u32) -> Case fails { orge.Error } {
+    let r = orge.num.Mt19937.new(seed)
+    let x: Vec<f64> = [if i % p == 2 { 1.5 } else if r.unit_f64() < 0.4 { 0.0 } else { r.unit_f64() * 4.0 - 1.0 } for i in 0..n * p]
+    let y: Vec<f64> = [r.unit_f64() * 2.0 + 3.0 * x[i / targets * p] - (1.0 + (i % targets).to_f64()) * x[i / targets * p + 1] for i in 0..n * targets]
+    Case { d: learn.data.Data { x: learn.data.Matrix.dense(x.clone(), n, p)?, y, targets }, dense: x, n, p }
+}
+
+priv fn sparse(c: Case) -> learn.data.Data fails { orge.Error } {
+    let (at, columns, values): (Vec<u64>, Vec<u32>, Vec<f64>) = ([0], [], [])
+    for i in 0..c.n {
+        for j in 0..c.p {
+            let v = c.dense[i * c.p + j]
+            if v != 0.0 {
+                columns.push(j.to_u32())
+                values.push(v)
+            }
+        }
+        at.push(values.len())
+    }
+    let d = c.d.clone()
+    d.x = learn.data.Matrix.csr(at, columns, values, c.p)?
+    d
+}
+
+priv fn params(name: str, settings: str) -> learn.param.Params fails { orge.Error, std.NotFound } {
+    let p = learn.param.Params.of(name)?
+    for s in settings.split(" ") {
+        if s == "" { continue }
+        let half = s.split_once("=")?
+        p.set(half.before, half.after)?
+    }
+    p
+}
+
+priv fn close(a: [f64], b: [f64], by: f64) {
+    assert(a.len() == b.len())
+    for i in 0..a.len() { assert((a[i] - b[i]).abs() <= by * (1.0 + b[i].abs())) }
+}
+
+priv fn coef(m: learn.model.Model) -> Vec<f64> fails { orge.Error } {
+    let out = m.numbers("coef_")?
+    out.append_copy(m.numbers("intercept_")?)
+    out
+}
+
+// The largest violation of the optimality conditions, and the objective. With `joint`, the targets share their features.
+priv fn violation(c: Case, w: [f64], alpha: f64, ratio: f64, joint: bool, positive: bool) -> (f64, f64) {
+    let (k, total) = (c.d.targets, if c.d.weights.len() == 0 { c.n.to_f64() } else { learn.la.sum(c.d.weights) })
+    let g = Vec.filled<f64>(k * c.p, 0.0)
+    let (worst, value) = (0.0f64, 0.0f64)
+    for t in 0..k {
+        let sum: f64 = 0.0
+        for i in 0..c.n {
+            let row = c.dense[i * c.p..(i + 1) * c.p]
+            let share = if c.d.weights.len() == 0 { 1.0 } else { c.d.weights[i] }
+            let e = c.d.y[i * k + t] - learn.la.dot(row, w[t * c.p..(t + 1) * c.p]) - w[k * c.p + t]
+            sum += share * e
+            value += share * e * e / (2.0 * total)
+            learn.la.axpy(mut g[t * c.p..(t + 1) * c.p], share * e / total, row)
+        }
+        // The intercept has no penalty.
+        worst = std.num.max(worst, sum.abs() / total)
+    }
+    let group = if joint { k } else { 1 }
+    for j in 0..c.p { for first in 0..k / group {
+        let (size, pull) = (0.0f64, 0.0f64)
+        for t in first..first + group { size = std.f64.hypot(size, w[t * c.p + j]) }
+        for t in first..first + group {
+            let v = w[t * c.p + j]
+            let left = g[t * c.p + j] - alpha * (1.0 - ratio) * v
+            if size > 0.0 { worst = std.num.max(worst, (left - alpha * ratio * v / size).abs()) }
+            pull = if positive { left } else { std.f64.hypot(pull, left) }
+            value += 0.5 * alpha * (1.0 - ratio) * v * v
+            if positive { assert(v >= 0.0) }
+        }
+        if size == 0.0 { worst = std.num.max(worst, pull - alpha * ratio) }
+        value += alpha * ratio * size
+    } }
+    (worst, value)
+}
+
+test "solutions satisfy the optimality conditions, dense and sparse, with every way to the products" {
+    provide { std.tasks.PoolTasks, orge.Threads(2), learn.la.Math.Own } {
+        for (n, q) in [(40u64, 6u64), (12, 25)] { for targets in [1u64, 3] { for weighted in [false, true] {
+            let c = problem(n, q, targets, 7)?
+            if weighted { c.d.weights = [(i % 4).to_f64() for i in 0..n] }
+            let other = sparse(c)?
+            for (alpha, ratio) in [(0.05f64, 1.0f64), (0.3, 0.5), (0.2, 0.0)] { for joint in [false, true] { for positive in [false, true] {
+                if joint && positive { continue }
+                let settings = "alpha=$alpha l1_ratio=$ratio tol=1e-14 max_iter=100000"
+                let p = params(if joint { "MultiTaskElasticNet" } else { "ElasticNet" }, settings)?
+                if positive { p.set("positive", "True")? }
+                let first = coef(learn.fit(p, c.d)?)?
+                let (worst, _) = violation(c, first, alpha, ratio, joint, positive)
+                assert(worst < 1.0e-6)
+                close(coef(learn.fit(p, other)?)?, first, 1.0e-6)
+                p.set("selection", "random")?
+                close(coef(learn.fit(p, c.d)?)?, first, 1.0e-6)
+                if !joint {
+                    p.set("precompute", "True")?
+                    close(coef(learn.fit(p, c.d)?)?, first, 1.0e-6)
+                }
+            } } }
+        } } }
+    }
+}
+
+test "the duality gap bounds the distance to the optimum" {
+    provide { std.tasks.PoolTasks, orge.Threads(1), learn.la.Math.Own } {
+        let c = problem(30, 20, 2, 3)?
+        for ratio in [1.0f64, 0.4] { for joint in [false, true] {
+            let p = params(if joint { "MultiTaskElasticNet" } else { "ElasticNet" }, "alpha=0.05 l1_ratio=$ratio tol=1e-15 max_iter=100000")?
+            let (_, best) = violation(c, coef(learn.fit(p, c.d)?)?, 0.05, ratio, joint, false)
+            for tol in ["0.1", "0.01", "0.0001"] {
+                p.set("tol", tol)?
+                let m = learn.fit(p, c.d)?
+                let (_, value) = violation(c, coef(m)?, 0.05, ratio, joint, false)
+                let gap = learn.la.sum(m.numbers("dual_gap_")?)
+                assert(value - best <= gap + 1.0e-12)
+                assert(value - best >= -1.0e-12)
+            }
+        } }
+    }
+}
+
+test "screening and warm starts do not change the solution" {
+    provide { std.tasks.PoolTasks, orge.Threads(1), learn.la.Math.Own } {
+        let c = problem(25, 40, 1, 9)?
+        let p = params("Lasso", "alpha=0.1 tol=1e-14 max_iter=100000")?
+        let m = learn.fit(p, c.d)?
+        c.d.init = m.numbers("coef_")?
+        let again = learn.fit(p, c.d)?
+        assert(again.numbers("n_iter_")?[0] <= 2.0)
+        close(coef(again)?, coef(m)?, 1.0e-8)
+        for ratio in ["1", "0.5"] {
+            let q = params("enet_path", "l1_ratio=$ratio alphas=20 tol=1e-14 max_iter=100000")?
+            let first = learn.fit(q, problem(25, 40, 1, 9)?.d)?.numbers("coefs")?
+            q.set("do_screening", "False")?
+            close(learn.fit(q, problem(25, 40, 1, 9)?.d)?.numbers("coefs")?, first, 1.0e-7)
+        }
+    }
+}
+
+test "a weight of two is a repeated row and the scale of weights does not matter" {
+    provide { std.tasks.PoolTasks, orge.Threads(1), learn.la.Math.Own } {
+        let c = problem(20, 5, 1, 4)?
+        let rows: Vec<u32> = [i.to_u32() for i in 0..20]
+        for i in 0..5 { rows.push(i.to_u32()) }
+        let p = params("ElasticNet", "alpha=0.1 tol=1e-14 max_iter=100000")?
+        let first = coef(learn.fit(p, c.d.select(rows))?)?
+        for scale in [1.0f64, 1000.0] {
+            c.d.weights = [scale * if i < 5 { 2.0 } else { 1.0 } for i in 0..20]
+            close(coef(learn.fit(p, c.d)?)?, first, 1.0e-7)
+        }
+    }
+}
+
+test "cross-validation equals fitting each fold" {
+    provide { std.tasks.PoolTasks, orge.Threads(3), learn.la.Math.Own } {
+        let c = problem(24, 6, 1, 5)?
+        let m = learn.fit(params("ElasticNetCV", "l1_ratio=0.3,0.8 alphas=0.5,0.1,0.02 cv=3 tol=1e-13 max_iter=100000")?, c.d)?
+        let kept = m.numbers("mse_path_")?
+        assert(kept.len() == 18)
+        let (best, chosen) = (std.f64.INFINITY, (0.0f64, 0.0f64))
+        for i in 0..2 { for a in 0..3 {
+            let (ratio, alpha, mean) = ([0.3f64, 0.8][i], [0.5f64, 0.1, 0.02][a], 0.0f64)
+            for f in 0..3 {
+                let train: Vec<u32> = [r.to_u32() for r in 0..24 if r / 8 != f]
+                let held: Vec<u32> = [r.to_u32() for r in 0..24 if r / 8 == f]
+                let one = learn.fit(params("ElasticNet", "alpha=$alpha l1_ratio=$ratio tol=1e-13 max_iter=100000")?, c.d.select(train))?
+                let guess = one.predict(c.d.x.select(held))?.values
+                let sum: f64 = 0.0
+                for k in 0..8 { sum += (guess[k] - c.d.y[f * 8 + k]) * (guess[k] - c.d.y[f * 8 + k]) / 8.0 }
+                close([kept[(i * 3 + a) * 3 + f]], [sum], 1.0e-6)
+                mean += sum
+            }
+            if mean < best {
+                best = mean
+                chosen = (alpha, ratio)
+            }
+        } }
+        assert(m.numbers("alpha_")?[0] == chosen.0 && m.numbers("l1_ratio_")?[0] == chosen.1)
+    }
+}
+
+test "results do not depend on the number of threads" {
+    let first: Vec<f64> = []
+    for threads in [1u64, 2, 5] {
+        provide { std.tasks.PoolTasks, orge.Threads(threads), learn.la.Math.Own } {
+            let d = problem(3000, 200, 1, 6)?.d
+            let out = learn.fit(params("LassoCV", "alphas=10 cv=3")?, d)?.numbers("mse_path_")?
+            out.append_copy(coef(learn.fit(params("Lasso", "alpha=0.01")?, d)?)?)
+            if first.len() == 0 { first = out.clone() }
+            assert(out == first)
+        }
+    }
+}
+
+test "invalid input is refused and odd input does not trap" {
+    provide { std.tasks.PoolTasks, orge.Threads(1), learn.la.Math.Own } {
+        let c = problem(10, 4, 1, 1)?
+        let refused = [
+            ("Lasso", "alpha=-1"), ("Lasso", "alpha=nan"), ("Lasso", "alpha=inf"), ("ElasticNet", "l1_ratio=1.5"), ("Lasso", "tol=-1"), ("Lasso", "selection=some"), ("Lasso", "precompute=1.0,2.0"),
+            ("LassoCV", "alphas=0"), ("LassoCV", "alphas=-1.0"), ("LassoCV", "alphas=99999999999"), ("LassoCV", "cv=11"), ("LassoCV", "eps=0"), ("ElasticNetCV", "l1_ratio=0"), ("ElasticNetCV", "l1_ratio=2.0"),
+        ]
+        for (name, settings) in refused { assert (try learn.fit(params(name, settings)?, c.d)) is .Err(_) }
+        for bad in [std.f64.NAN, std.f64.INFINITY, 1.0e200] {
+            for name in ["Lasso", "MultiTaskLasso", "LassoCV", "enet_path"] {
+                let d = problem(10, 4, 1, 1)?.d
+                d.y[3] = bad
+                assert (try learn.fit(params(name, "")?, d)) is .Err(_)
+                d = problem(10, 4, 1, 1)?.d
+                d.init = [bad, 0.0, 0.0, 0.0]
+                if name == "Lasso" && !bad.is_finite() { assert (try learn.fit(params(name, "")?, d)) is .Err(_) }
+                d.init = [1.0]
+                if name == "Lasso" { assert (try learn.fit(params(name, "")?, d)) is .Err(_) }
+            }
+        }
+        // One row, and nothing but constants.
+        for name in ["Lasso", "ElasticNet", "MultiTaskLasso", "MultiTaskElasticNet", "lasso_path"] {
+            let d = learn.data.Data { x: learn.data.Matrix.dense([1.0, 2.0], 1, 2)?, y: [3.0], targets: 1 }
+            for v in learn.fit(params(name, "")?, d)?.numbers("coef_")? { assert(v.is_finite()) }
+        }
+        let flat = learn.data.Data { x: learn.data.Matrix.dense(Vec.filled<f64>(12, 0.1), 6, 2)?, y: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], targets: 1 }
+        close(coef(learn.fit(params("Lasso", "alpha=0")?, flat)?)?, [0.0, 0.0, 3.5], 1.0e-12)
+        close(coef(learn.fit(params("LassoCV", "cv=2")?, flat)?)?, [0.0, 0.0, 3.5], 1.0e-12)
+    }
+}

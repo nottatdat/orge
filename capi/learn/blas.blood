@@ -1,0 +1,140 @@
+/// The caller's BLAS and LAPACK, for instance SciPy's OpenBLAS or Intel's MKL, behind [[learn.la.Math]].
+namespace orge_learn_c.blas
+
+/// Fortran's calling convention with 32-bit integers: everything is passed by address, matrices column by column.
+/// So a matrix that we store row by row is its own transpose there, and `lower` and `upper` change places.
+/// OpenBLAS and MKL may be called from several threads at once, as two callers of our library do. Parallel work inside our library cannot: [[learn.la.Math]] is not shareable.
+shareable extern service Lib {
+    @indirect fn syrk(f: u64, mut uplo: u8, mut trans: u8, mut n: i32, mut k: i32, mut alpha: f64, @ptr a: Option<[f64]>, mut lda: i32, mut beta: f64, @ptr mut c: Option<[f64]>, mut ldc: i32)
+    @indirect fn gemm(f: u64, mut transa: u8, mut transb: u8, mut m: i32, mut n: i32, mut k: i32, mut alpha: f64, @ptr a: Option<[f64]>, mut lda: i32, @ptr b: Option<[f64]>, mut ldb: i32, mut beta: f64, @ptr mut c: Option<[f64]>, mut ldc: i32)
+    @indirect fn gemv(f: u64, mut trans: u8, mut m: i32, mut n: i32, mut alpha: f64, @ptr a: Option<[f64]>, mut lda: i32, @ptr x: Option<[f64]>, mut incx: i32, mut beta: f64, @ptr mut y: Option<[f64]>, mut incy: i32)
+    @indirect fn potrf(f: u64, mut uplo: u8, mut n: i32, @ptr mut a: Option<[f64]>, mut lda: i32, mut info: i32)
+    @indirect fn syevd(f: u64, mut jobz: u8, mut uplo: u8, mut n: i32, @ptr mut a: Option<[f64]>, mut lda: i32, @ptr mut w: Option<[f64]>, @ptr mut work: Option<[f64]>, mut lwork: i32, @ptr mut iwork: Option<[i32]>, mut liwork: i32, mut info: i32)
+    @indirect fn gesdd(f: u64, mut jobz: u8, mut m: i32, mut n: i32, @ptr mut a: Option<[f64]>, mut lda: i32, @ptr mut s: Option<[f64]>, @ptr mut u: Option<[f64]>, mut ldu: i32, @ptr mut vt: Option<[f64]>, mut ldvt: i32, @ptr mut work: Option<[f64]>, mut lwork: i32, @ptr mut iwork: Option<[i32]>, mut info: i32)
+}
+
+/// Addresses of `dsyrk`, `dgemm`, `dgemv`, `dpotrf`, `dsyevd` and `dgesdd`.
+pub const COUNT: u64 = 6
+const SYRK: u64 = 0
+const GEMM: u64 = 1
+const GEMV: u64 = 2
+const POTRF: u64 = 3
+const SYEVD: u64 = 4
+const GESDD: u64 = 5
+
+// The library is worth its call from this many multiplications on. Sides must fit its integers.
+const SMALL: u64 = 20_000
+// Numbers in a block of rows: 2 MB.
+const BLOCK: u64 = 262_144
+priv fn worth(at: Vec<u64>, work: u64, side: u64) -> bool { at.len() == COUNT && work >= SMALL && side <= 2147483647 }
+
+// Where our own kernels were clearly faster than OpenBLAS, measured by shape with 1 to 3 threads. `many` says whether there is more than one.
+priv fn own_gram(many: bool, n: u64, p: u64) -> bool { p < 16 || many && p < 100 && n * p * p >= 1_000_000 }
+priv fn own_product(n: u64, p: u64) -> bool { n * p >= 500_000 && n >= 40 * p }
+priv fn own_svd(n: u64, p: u64) -> bool { p <= 20 && n >= 50 * p }
+
+/// The functions at the addresses `at`, or our own if it is empty, for small matrices and where ours are faster. `many`: the work has more than one thread.
+pub layer Library(move at: Vec<u64>, many: bool): learn.la.Math needs { std.tasks.Tasks, Lib, std.Unsafe } {
+    fn gram(x: [f64], n: u64, p: u64, offset: [f64], scale: [f64]) -> Vec<f64> {
+        if !worth(at, n * p * p, std.num.max(n, p)) || own_gram(many, n, p) { return learn.la.gram(x, n, p, offset, scale) }
+        let g = Vec.filled<f64>(p * p, 0.0)
+        if offset.len() == 0 && scale.len() == 0 { syrk(at[SYRK], 78, p, n, x, 0.0, mut g) } else {
+            // Blocks of rows that stay in the cache, instead of a copy of everything.
+            let rows = std.num.max(256, BLOCK / p)
+            let (some, r) = (Vec.filled<f64>(std.num.min(rows, n) * p, 0.0), 0u64)
+            while r < n {
+                let m = std.num.min(rows, n - r)
+                learn.la.moved(x[r * p..(r + m) * p], p, offset, if scale.len() == 0 { scale } else { scale[r..r + m] }, mut some[0..m * p])
+                syrk(at[SYRK], 78, p, m, some[0..m * p], 1.0, mut g)
+                r += m
+            }
+        }
+        learn.la.mirror(mut g, p)
+        g
+    }
+    fn outer_gram(x: [f64], n: u64, p: u64) -> Vec<f64> {
+        if !worth(at, n * n * p, std.num.max(n, p)) { return learn.la.outer_gram(x, n, p) }
+        let g = Vec.filled<f64>(n * n, 0.0)
+        syrk(at[SYRK], 84, n, p, x, 0.0, mut g)
+        learn.la.mirror(mut g, n)
+        g
+    }
+    fn row_products(a: [f64], ra: u64, b: [f64], rb: u64, n: u64) -> Vec<f64> {
+        if !worth(at, ra * rb * n, std.num.max(n, std.num.max(ra, rb))) { return learn.la.row_products(a, ra, b, rb, n) }
+        let out = Vec.filled<f64>(ra * rb, 0.0)
+        gemm(at[GEMM], 84, 78, rb, ra, n, b, n, a, n, 0.0, mut out, rb)
+        out
+    }
+    fn times(x: [f64], n: u64, p: u64, w: [f64], b: [f64], k: u64) -> Vec<f64> {
+        if !worth(at, n * p * k, std.num.max(n, std.num.max(p, k))) || k > 1 && own_product(n, p) { return learn.la.times(x, n, p, w, b, k) }
+        let out = Vec.filled<f64>(n * k, 0.0)
+        for i in 0..n { for j in 0..k { out[i * k + j] = b[j] } }
+        if k == 1 { gemv(at[GEMV], 84, p, n, x, w, 1.0, mut out) } else { gemm(at[GEMM], 84, 78, k, n, p, w, p, x, p, 1.0, mut out, k) }
+        out
+    }
+    fn times_transposed(x: [f64], n: u64, p: u64, r: [f64], k: u64) -> Vec<f64> {
+        if !worth(at, n * p * k, std.num.max(n, std.num.max(p, k))) || (many || k == 1) && own_product(n, p) { return learn.la.times_transposed(x, n, p, r, k) }
+        let out = Vec.filled<f64>(k * p, 0.0)
+        if k == 1 { gemv(at[GEMV], 78, p, n, x, r, 0.0, mut out) } else { gemm(at[GEMM], 78, 84, p, k, n, x, p, r, k, 0.0, mut out, p) }
+        out
+    }
+    fn cholesky(mut a: [f64], n: u64) -> bool {
+        if !worth(at, n * n * n, n) || !learn.la.finite(a) { return learn.la.cholesky(mut a, n) }
+        let (u, m, lda, info) = (85u8, n.to_i32(), n.to_i32(), 0i32)
+        Lib.potrf(at[POTRF], mut u, mut m, mut .Some(a), mut lda, mut info)
+        info == 0
+    }
+    fn eigen(move a: Vec<f64>, n: u64, vectors: bool) -> learn.la.Eigen {
+        if !worth(at, n * n * n, n) || n > 20_000 || !learn.la.finite(a) { return learn.la.eigen(a, n, vectors) }
+        let (kept, w) = (a.clone(), Vec.filled<f64>(n, 0.0))
+        let (work, whole) = (Vec.filled<f64>(1 + 6 * n + 2 * n * n, 0.0), Vec.filled<i32>(3 + 5 * n, 0i32))
+        if !syevd(at[SYEVD], vectors, n, mut a, mut w, mut work, mut whole) { return learn.la.eigen(kept, n, vectors) }
+        learn.la.Eigen { values: w, vectors: if vectors { a } else { [] } }
+    }
+    fn svd(move columns: Vec<f64>, n: u64, p: u64) -> learn.la.Svd {
+        let k = std.num.min(n, p)
+        if !worth(at, n * p * k, std.num.max(n, p)) || own_svd(n, p) || k > 20_000 || !learn.la.finite(columns) { return learn.la.svd(columns, n, p) }
+        let kept = columns.clone()
+        let (s, left, right) = (Vec.filled<f64>(k, 0.0), Vec.filled<f64>(n * k, 0.0), Vec.filled<f64>(k * p, 0.0))
+        // What LAPACK's text asks for at least, and more for its blocks.
+        let (work, whole) = (Vec.filled<f64>(4 * k * k + 7 * k + std.num.max(n, p) + 64 * (n + p), 0.0), Vec.filled<i32>(8 * k, 0i32))
+        if !gesdd(at[GESDD], n, p, mut columns, mut s, mut left, mut right, mut work, mut whole) { return learn.la.svd(kept, n, p) }
+        learn.la.Svd { k, values: s, u: left, v: learn.la.transpose(right, p, k) }
+    }
+}
+
+// The half of `c` that `mirror` reads. `trans` is 78 (`N`) for the products of the `n` columns of our rows, and 84 (`T`) for those of `n` rows.
+priv fn syrk(f: u64, trans: u8, n: u64, k: u64, a: [f64], beta: f64, mut c: [f64]) needs { Lib, std.Unsafe } {
+    let (u, t, m, inner, one, by) = (76u8, trans, n.to_i32(), k.to_i32(), 1.0f64, beta)
+    let (lda, ldc) = (if trans == 78 { n.to_i32() } else { k.to_i32() }, n.to_i32())
+    Lib.syrk(f, mut u, mut t, mut m, mut inner, mut one, .Some(a), mut lda, mut by, mut .Some(c), mut ldc)
+}
+
+priv fn gemv(f: u64, trans: u8, m: u64, n: u64, a: [f64], x: [f64], beta: f64, mut y: [f64]) needs { Lib, std.Unsafe } {
+    let (t, rows, cols, one, by) = (trans, m.to_i32(), n.to_i32(), 1.0f64, beta)
+    let (lda, incx, incy) = (m.to_i32(), 1i32, 1i32)
+    Lib.gemv(f, mut t, mut rows, mut cols, mut one, .Some(a), mut lda, .Some(x), mut incx, mut by, mut .Some(y), mut incy)
+}
+
+priv fn gemm(f: u64, ta: u8, tb: u8, m: u64, n: u64, k: u64, a: [f64], la: u64, b: [f64], lb: u64, beta: f64, mut c: [f64], lc: u64) needs { Lib, std.Unsafe } {
+    let (t, u, rows, cols, inner, one, by) = (ta, tb, m.to_i32(), n.to_i32(), k.to_i32(), 1.0f64, beta)
+    let (lda, ldb, ldc) = (la.to_i32(), lb.to_i32(), lc.to_i32())
+    Lib.gemm(f, mut t, mut u, mut rows, mut cols, mut inner, mut one, .Some(a), mut lda, .Some(b), mut ldb, mut by, mut .Some(c), mut ldc)
+}
+
+// Eigenvalues to `w`, and with `vectors` the eigenvectors to the rows of `a`. False if it did not work.
+priv fn syevd(f: u64, vectors: bool, n: u64, mut a: [f64], mut w: [f64], mut work: [f64], mut whole: [i32]) -> bool needs { Lib, std.Unsafe } {
+    let (job, u, m, lda, info) = (if vectors { 86u8 } else { 78u8 }, 76u8, n.to_i32(), n.to_i32(), 0i32)
+    let (lwork, liwork) = (work.len().to_i32(), whole.len().to_i32())
+    Lib.syevd(f, mut job, mut u, mut m, mut .Some(a), mut lda, mut .Some(w), mut .Some(work), mut lwork, mut .Some(whole), mut liwork, mut info)
+    info == 0
+}
+
+// Singular values of `m` by `n` numbers in columns, with the first vectors of both sides. False if it did not work.
+priv fn gesdd(f: u64, m: u64, n: u64, mut a: [f64], mut s: [f64], mut left: [f64], mut right: [f64], mut work: [f64], mut whole: [i32]) -> bool needs { Lib, std.Unsafe } {
+    let k = std.num.min(m, n)
+    let (job, rows, cols, lda, info) = (83u8, m.to_i32(), n.to_i32(), m.to_i32(), 0i32)
+    let (ldu, ldv, lwork) = (m.to_i32(), k.to_i32(), work.len().to_i32())
+    Lib.gesdd(f, mut job, mut rows, mut cols, mut .Some(a), mut lda, mut .Some(s), mut .Some(left), mut ldu, mut .Some(right), mut ldv, mut .Some(work), mut lwork, mut .Some(whole), mut info)
+    info == 0
+}

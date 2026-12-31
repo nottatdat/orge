@@ -1,0 +1,431 @@
+/// Linear models by stochastic gradient descent: `SGDClassifier`, `SGDRegressor` and `Perceptron`.
+/// The losses, step sizes, penalties and stopping rules follow scikit-learn's `_sgd_fast` (BSD-3-Clause, see NOTICE). The L1 penalty is the cumulative one of
+/// Tsuruoka, Tsujii and Ananiadou (2009); the average uses the postponed sums of Bottou's "Stochastic Gradient Descent Tricks".
+///
+/// `Data.init` holds the coefficients and intercepts to start from. After them may follow the averages so far, in the same order. With those, the parameter `t`
+/// (the number of the next step) and `max_iter=1`, a call goes on where the last one ended: this is scikit-learn's `partial_fit`.
+namespace learn.sgd
+
+@derive(Copy, Eq)
+pub enum Kind { Hinge, SquaredHinge, Log, ModifiedHuber, Squared, Huber, Insensitive, SquaredInsensitive }
+
+/// A loss of the target `y` and the score `p`. For classes, `y` is -1 or 1.
+@derive(Copy)
+pub struct Loss {
+    kind: Kind
+    /// The margin of the hinge losses; where the Huber loss becomes linear; the errors that the insensitive losses ignore.
+    size: f64
+}
+
+pub fn Loss.value(l: Loss, y: f64, p: f64) -> f64 {
+    let z = y * p
+    match l.kind {
+        .Hinge => std.f64.max(0.0, l.size - z)
+        .SquaredHinge => square(std.f64.max(0.0, l.size - z))
+        .Log => if z > 0.0 { std.f64.log1p(std.f64.exp(-z)) } else { std.f64.log1p(std.f64.exp(z)) - z }
+        .ModifiedHuber => if z >= 1.0 { 0.0 } else if z >= -1.0 { square(1.0 - z) } else { -4.0 * z }
+        .Squared => 0.5 * square(p - y)
+        .Huber => if (p - y).abs() <= l.size { 0.5 * square(p - y) } else { l.size * ((p - y).abs() - 0.5 * l.size) }
+        .Insensitive => std.f64.max(0.0, (p - y).abs() - l.size)
+        .SquaredInsensitive => square(std.f64.max(0.0, (p - y).abs() - l.size))
+    }
+}
+
+/// The derivative of the loss by `p`.
+pub fn Loss.slope(l: Loss, y: f64, p: f64) -> f64 {
+    let (z, e) = (y * p, p - y)
+    match l.kind {
+        .Hinge => if z <= l.size { -y } else { 0.0 }
+        .SquaredHinge => if z < l.size { -2.0 * y * (l.size - z) } else { 0.0 }
+        .Log => -y * learn.model.sigmoid(-z)
+        .ModifiedHuber => if z >= 1.0 { 0.0 } else if z >= -1.0 { -2.0 * y * (1.0 - z) } else { -4.0 * y }
+        .Squared => e
+        .Huber => std.f64.clamp(e, -l.size, l.size)
+        .Insensitive => if e > l.size { 1.0 } else if e < -l.size { -1.0 } else { 0.0 }
+        .SquaredInsensitive => if e > l.size { 2.0 * (e - l.size) } else if e < -l.size { 2.0 * (e + l.size) } else { 0.0 }
+    }
+}
+
+priv fn square(x: f64) -> f64 { x * x }
+
+/// The loss that the parameters name.
+pub fn loss_of(p: learn.param.Params, classes: bool) -> Loss fails { orge.Error } {
+    if !p.has("loss") { return Loss { kind: .Hinge, size: 0.0 } }
+    let common = "squared_error huber epsilon_insensitive squared_epsilon_insensitive"
+    let name = p.choice("loss", if classes { "hinge squared_hinge perceptron log_loss modified_huber $common" } else { common })?
+    let e = p.num("epsilon", 0.0)?
+    match name {
+        "hinge" => Loss { kind: .Hinge, size: 1.0 }
+        "squared_hinge" => Loss { kind: .SquaredHinge, size: 1.0 }
+        "perceptron" => Loss { kind: .Hinge, size: 0.0 }
+        "log_loss" => Loss { kind: .Log, size: 0.0 }
+        "modified_huber" => Loss { kind: .ModifiedHuber, size: 0.0 }
+        "squared_error" => Loss { kind: .Squared, size: 0.0 }
+        "huber" => Loss { kind: .Huber, size: e }
+        "epsilon_insensitive" => Loss { kind: .Insensitive, size: e }
+        _ => Loss { kind: .SquaredInsensitive, size: e }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Rate { Constant, Optimal, Inverse, Adaptive, Passive1, Passive2 }
+
+@derive(Copy)
+priv struct Plan {
+    loss: Loss
+    rate: Rate
+    eta: f64
+    power: f64
+    alpha: f64
+    /// The strengths of the two penalties.
+    l1: f64
+    l2: f64
+    intercept: bool
+    /// Sparse data move the intercept more slowly, since it occurs in every row and the columns do not.
+    decay: f64
+    epochs: u64
+    tol: f64
+    patience: u64
+    shuffle: bool
+    /// Steps from this one on enter the average; 0 for none.
+    average: u64
+    /// The number of the first step.
+    first: f64
+    /// The share of rows held out to decide when to stop; 0 for none.
+    held: f64
+    classes: bool
+}
+
+priv fn plan(p: learn.param.Params, d: learn.data.Data, classes: bool) -> Plan fails { orge.Error } {
+    let loss = loss_of(p, classes)?
+    let rate: Rate = .Constant
+    let power: f64 = 0.0
+    if p.has("learning_rate") {
+        let name = p.choice("learning_rate", "constant optimal invscaling adaptive pa1 pa2")?
+        rate = match name {
+            "constant" => .Constant
+            "optimal" => .Optimal
+            "invscaling" => .Inverse
+            "adaptive" => .Adaptive
+            "pa1" => .Passive1
+            _ => .Passive2
+        }
+        power = p.num("power_t")?
+        let needed = if classes { "hinge" } else { "epsilon_insensitive" }
+        if name.starts_with("pa") && p.text("loss") != needed { fail orge.error("Learning rate '$name' only works with loss '$needed'.") }
+    }
+    let alpha = p.num("alpha", 0.0, std.f64.MAX)?
+    if rate == .Optimal && alpha == 0.0 { fail orge.error("alpha must be > 0 since learning_rate is 'optimal'. alpha is used to compute the optimal learning rate.") }
+    let penalty = p.choice("penalty", "None l2 l1 elasticnet")?
+    if penalty == "elasticnet" && p.is_none("l1_ratio") { fail orge.error("l1_ratio must be set when penalty is 'elasticnet'") }
+    let share = match penalty {
+        "l1" => 1.0
+        "elasticnet" => p.num("l1_ratio", 0.0, 1.0)?
+        _ => 0.0
+    }
+    let strength = if penalty == "None" { 0.0 } else { alpha }
+    let average: u64 = 0
+    if p.has("average") {
+        average = match p.text("average") {
+            "True" => 1
+            "False" => 0
+            _ => p.count("average", 1)?
+        }
+    }
+    let held: f64 = 0.0
+    if p.flag("early_stopping")? {
+        held = p.num("validation_fraction", 0.0, 1.0)?
+        if held == 0.0 || held == 1.0 { fail orge.error("${p.estimator}: validation_fraction must be between 0 and 1") }
+    }
+    Plan {
+        loss, rate, eta: p.positive("eta0")?, power, alpha, l1: share * strength, l2: (1.0 - share) * strength, intercept: p.flag("fit_intercept")?,
+        decay: if d.x.is_sparse() { 0.01 } else { 1.0 }, epochs: p.count("max_iter", 1, 1)?, tol: if p.is_none("tol") { -std.f64.INFINITY } else { p.num("tol")? },
+        patience: p.count("n_iter_no_change", 1, 1)?, shuffle: p.flag("shuffle")?, average, first: p.num("t", 1.0, 1.0e15)?, held, classes,
+    }
+}
+
+// The rows to learn from and those held out.
+priv struct Split { train: Vec<u32>, held: Vec<u32> }
+
+// Holds out random rows; of every class about the same share.
+priv fn split(n: u64, share: f64, groups: Vec<u32>, count: u64, d: learn.data.Data, mut rng: orge.num.Mt19937) -> Split fails { orge.Error } {
+    let ids: Vec<u32> = [i.to_u32() for i in 0..n]
+    if share == 0.0 { return Split { train: ids, held: [] } }
+    let wanted = std.num.min(n, (share * n.to_f64()).ceil().to_u64())
+    if wanted == n || wanted == 0 {
+        fail orge.error("Splitting $n samples into a train set and a validation set with validation_fraction=$share led to an empty set (${n - wanted} and $wanted samples). Please either change validation_fraction, increase number of samples, or disable early_stopping.")
+    }
+    let f = learn.folds.hold_out(n, wanted, groups, count, mut rng)?
+    let seen = d.weights.len() == 0
+    for r in f.held { if !seen { seen = d.weights[r.to_u64()] > 0.0 } }
+    if !seen { fail orge.error("The sample weights for validation set are all zero, consider using a different random state.") }
+    Split { train: f.train.clone(), held: f.held.clone() }
+}
+
+// The coefficients are `scale * v`. The sum of the coefficients after each step that counts for the average is `owed * v + late`.
+priv struct State {
+    v: Vec<f64>
+    scale: f64
+    /// The sums of squares and of absolute values of `v`.
+    square: f64
+    size: f64
+    late: Vec<f64>
+    owed: f64
+    /// The L1 penalty that every coefficient could have paid by now, and what each did pay.
+    due: f64
+    paid: Vec<f64>
+}
+
+priv fn State.measure(mut s: State) {
+    s.square = learn.la.square_sum(s.v)
+    s.size = learn.la.norm1(s.v)
+}
+
+// Makes the scale 1 again.
+priv fn State.rescale(mut s: State) {
+    if s.late.len() != 0 { learn.la.axpy(mut s.late, s.owed, s.v) }
+    s.owed = 0.0
+    learn.la.scale(mut s.v, s.scale)
+    s.square = s.square * s.scale * s.scale
+    s.size = s.size * s.scale
+    s.scale = 1.0
+}
+
+// `v[j] += change`, then the L1 penalty that column `j` still owes.
+@inline
+priv fn State.move_one(mut s: State, j: u64, change: f64) {
+    let old = s.v[j]
+    let w = (old + change) * s.scale
+    let cut = if w > 0.0 { std.f64.max(0.0, w - s.due - s.paid[j]) } else if w < 0.0 { std.f64.min(0.0, w + s.due - s.paid[j]) } else { w }
+    s.paid[j] = s.paid[j] + cut - w
+    let fresh = cut / s.scale
+    s.v[j] = fresh
+    s.square += fresh * fresh - old * old
+    s.size += fresh.abs() - old.abs()
+    if s.late.len() != 0 { s.late[j] = s.late[j] - s.owed * (fresh - old) }
+}
+
+// What one run gives: the coefficients and the intercept as they are and averaged, the number of steps in the average, epochs, and whether numbers got too large.
+priv struct Run { w: Vec<f64>, b: f64, mean: Vec<f64>, mean_b: f64, counted: f64, epochs: u64, failed: bool }
+
+// Learns one row of coefficients. `y` has -1 and 1 for classes; `scale` multiplies the step of each row. `init` is empty or has the coefficients, the intercept,
+// and maybe the averages of both.
+priv fn learn_one(q: Plan, x: learn.data.Matrix, y: [f64], scale: [f64], s: Split, weights: [f64], norms: [f64], init: Vec<f64>, seed: u32) -> Run {
+    let p = x.cols()
+    let zero = Vec.filled<f64>(p, 0.0)
+    let state = State { v: if init.len() == 0 { zero.clone() } else { std.slice.to_vec(init[0..p]) }, scale: 1.0, square: 0.0, size: 0.0, late: [], owed: 0.0, due: 0.0, paid: [] }
+    if q.l1 > 0.0 { state.paid = zero.clone() }
+    let b = if init.len() == 0 { 0.0 } else { init[p] }
+    // The sum behind the average goes on from the given average.
+    let begin = std.f64.max(0.0, q.first - q.average.to_f64())
+    let mean_b: f64 = 0.0
+    if q.average > 0 {
+        state.late = zero
+        if init.len() == 2 * p + 2 {
+            for j in 0..p { state.late[j] = init[p + 1 + j] * begin }
+            mean_b = init[2 * p + 1]
+        }
+    }
+    let out = Run { w: [], b: 0.0, mean: [], mean_b: 0.0, counted: 0.0, epochs: q.epochs, failed: false }
+    let order = s.train.clone()
+    let rng = orge.num.Mt19937.new(seed)
+    let (eta, t) = (q.eta, q.first)
+    // The first step has the size of typical coefficients.
+    let offset = 1.0 / (q.alpha * std.f64.sqrt(1.0 / std.f64.sqrt(q.alpha))) - 1.0
+    let passive = q.rate == .Passive1 || q.rate == .Passive2
+    let watch = s.held.len() == 0 && q.tol > -std.f64.INFINITY
+    let (best, bad) = (std.f64.INFINITY, 0u64)
+    for epoch in 0..q.epochs {
+        if q.shuffle { rng.shuffle(mut order) }
+        let total: f64 = 0.0
+        state.measure()
+        for r32 in order {
+            let r = r32.to_u64()
+            let dot = x.row_dot(r, state.v)
+            let f = state.scale * dot + b
+            if q.rate == .Optimal { eta = 1.0 / (q.alpha * (offset + t)) } else if q.rate == .Inverse { eta = q.eta / std.f64.pow(t, q.power) }
+            if watch {
+                total += q.loss.value(y[r], f)
+                if !passive { total += 0.5 * q.l2 * state.scale * state.scale * state.square + q.l1 * state.scale * state.size }
+            }
+            let step: f64 = 0.0
+            if passive {
+                let size = norms[r]
+                // A row of zeros teaches nothing.
+                if size == 0.0 && q.rate == .Passive1 { continue }
+                let l = q.loss.value(y[r], f)
+                step = if q.rate == .Passive2 { l / (size + 0.5 / q.eta) } else { std.f64.min(q.eta, l / size) }
+                if (if q.classes { y[r] } else { y[r] - f }) < 0.0 { step = -step }
+            } else {
+                let g = q.loss.slope(y[r], f)
+                // Very large slopes would make the coefficients overflow.
+                step = -eta * if g > 1.0e12 { 1.0e12 } else if g < -1.0e12 { -1.0e12 } else { g }
+            }
+            step = step * scale[r]
+            if q.l2 > 0.0 {
+                state.scale *= std.f64.max(0.0, 1.0 - eta * q.l2)
+                if state.scale < 1.0e-9 {
+                    state.rescale()
+                    dot = if state.square == 0.0 { 0.0 } else { x.row_dot(r, state.v) }
+                }
+            }
+            let c = step / state.scale
+            if q.l1 > 0.0 {
+                state.due += eta * q.l1
+                if x.is_sparse() {
+                    let (at, val) = (x.row_indices(r), x.row_values(r))
+                    for k in 0..at.len() { state.move_one(at[k].to_u64(), c * val[k]) }
+                } else {
+                    let row = x.row(r)
+                    for j in 0..p { state.move_one(j, c * row[j]) }
+                }
+            } else if c != 0.0 {
+                x.add_row(r, c, mut state.v)
+                state.square += c * (2.0 * dot + c * norms[r])
+                if state.owed != 0.0 { x.add_row(r, -state.owed * c, mut state.late) }
+            }
+            if q.intercept { b += step * q.decay }
+            if q.average > 0 && t >= q.average.to_f64() {
+                state.owed += state.scale
+                mean_b += (b - mean_b) / (t - q.average.to_f64() + 1.0)
+            }
+            t += 1.0
+        }
+        // Columns that did not occur for a while still owe a penalty.
+        if q.l1 > 0.0 { for j in 0..p { state.move_one(j, 0.0) } }
+        if !b.is_finite() || !learn.la.sum(state.v).is_finite() {
+            out.failed = true
+            out.epochs = epoch + 1
+            return out
+        }
+        // Lower is better, both for the objective and for a score with its sign changed.
+        let now = if s.held.len() == 0 { total / order.len().to_f64() } else { -held_score(q, x, y, weights, s.held, state, b) }
+        bad = if now > best - q.tol { bad + 1 } else { 0 }
+        if now < best { best = now }
+        if bad >= q.patience {
+            if q.rate == .Adaptive && eta > 1.0e-6 {
+                eta = eta / 5.0
+                bad = 0
+            } else {
+                out.epochs = epoch + 1
+                break
+            }
+        }
+    }
+    state.rescale()
+    out.counted = if q.average > 0 { std.f64.max(0.0, t - q.average.to_f64()) } else { 0.0 }
+    if out.counted > 0.0 { learn.la.scale(mut state.late, 1.0 / out.counted) }
+    out.w = state.v
+    out.b = b
+    out.mean = state.late
+    out.mean_b = mean_b
+    out
+}
+
+// The accuracy or R2 on the rows held out.
+priv fn held_score(q: Plan, x: learn.data.Matrix, y: [f64], weights: [f64], held: Vec<u32>, s: State, b: f64) -> f64 {
+    let f: Vec<f64> = [s.scale * x.row_dot(r.to_u64(), s.v) + b for r in held]
+    let w: Vec<f64> = if weights.len() == 0 { [] } else { [weights[r.to_u64()] for r in held] }
+    if !q.classes { return learn.metrics.regression("r2", [y[r.to_u64()] for r in held], f, 1, w) catch { _ => std.f64.NAN } }
+    let real: Vec<u32> = [if y[r.to_u64()] > 0.0 { 1u32 } else { 0u32 } for r in held]
+    let said: Vec<u32> = [if v > 0.0 { 1u32 } else { 0u32 } for v in f]
+    learn.metrics.classification("accuracy", real, said, 2, w) catch { _ => std.f64.NAN }
+}
+
+priv fn seed_of(p: learn.param.Params) -> u32 fails { orge.Error } { (p.count("random_state")? & 0xffff_ffff).to_u32() }
+
+// Learns `outputs` rows of coefficients. Row `k` has the targets `y[k * n..]` and the factors `scale[k * n..]`.
+priv fn train(p: learn.param.Params, d: learn.data.Data, q: Plan, y: Vec<f64>, scale: Vec<f64>, outputs: u64, groups: Vec<u32>, classes: u64, link: learn.model.Link) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    let (n, c) = (d.x.rows(), d.x.cols())
+    let part = outputs * (c + 1)
+    if d.init.len() != 0 && d.init.len() != part && d.init.len() != 2 * part { fail orge.error("there are ${d.init.len()} numbers to start from, expected $part or ${2 * part}") }
+    for v in d.init { if !v.is_finite() { fail orge.error("a number to start from is NaN or infinite") } }
+    let rng = orge.num.Mt19937.new(seed_of(p)?)
+    let s = split(n, q.held, groups, classes, d, mut rng)?
+    let seeds: Vec<u32> = [rng.next() for _k in 0..outputs]
+    let norms: Vec<f64> = []
+    for i in 0..n { norms.push(if d.x.is_sparse() { learn.la.square_sum(d.x.row_values(i)) } else { learn.la.square_sum(d.x.row(i)) }) }
+    let runs = learn.la.tasks(outputs, true, { k =>
+        let init: Vec<f64> = []
+        let from: u64 = 0
+        while from < d.init.len() {
+            learn.la.append(mut init, d.init[from + k * c..from + (k + 1) * c])
+            init.push(d.init[from + outputs * c + k])
+            from += part
+        }
+        learn_one(q, d.x, y[k * n..(k + 1) * n], scale[k * n..(k + 1) * n], s, d.weights, norms, init, seeds[k])
+    })
+    let (coef, intercept, epochs): (Vec<f64>, Vec<f64>, u64) = ([], [], 0)
+    let (plain, plain_b, mean, mean_b): (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) = ([], [], [], [])
+    for r in runs {
+        if r.failed { fail learn.sag.overflow(r.epochs - 1) }
+        epochs = std.num.max(epochs, r.epochs)
+        let use_mean = r.counted > 0.0
+        coef.append_copy(if use_mean { r.mean } else { r.w })
+        intercept.push(if use_mean { r.mean_b } else { r.b })
+        if q.average > 0 {
+            plain.append_copy(r.w)
+            plain_b.push(r.b)
+            mean.append_copy(r.mean)
+            mean_b.push(r.mean_b)
+        }
+    }
+    let m = learn.model.Model.new(p, d, .Linear(learn.model.Linear { outputs, coef, intercept, link }))
+    m.put_number("n_iter_", epochs.to_f64())
+    m.put_number("t_", q.first + epochs.to_f64() * n.to_f64())
+    if q.average > 0 {
+        m.put("standard_coef_", [outputs, c], plain)
+        m.put("standard_intercept_", [outputs], plain_b)
+        m.put("average_coef_", [outputs, c], mean)
+        m.put("average_intercept_", [outputs], mean_b)
+    }
+    if q.tol > -std.f64.INFINITY && epochs == q.epochs { m.warnings.push("Maximum number of iteration reached before convergence. Consider increasing max_iter to improve the fit.") }
+    m
+}
+
+pub fn regressor(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    d.x.require_finite()?
+    d.require_positive_weights()?
+    if d.targets != 1 { fail orge.error("${p.estimator} takes one target only") }
+    train(p, d, plan(p, d, false)?, d.y, d.full_weights(), 1, [], 1, .Identity)?
+}
+
+pub fn classifier(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    d.x.require_finite()?
+    d.require_positive_weights()?
+    if d.targets != 1 { fail orge.error("${p.estimator} takes one target only") }
+    let q = plan(p, d, true)?
+    let (n, codes, classes) = (d.x.rows(), learn.data.encode(d.y, 1, 0).0, learn.data.encode(d.y, 1, 0).1)
+    if !p.is_none("classes") {
+        // Rows of some classes may come later.
+        classes = p.nums("classes")?
+        for k in 1..classes.len() { if !(classes[k - 1] < classes[k]) { fail orge.error("classes must be in ascending order") } }
+        for i in 0..n {
+            let at = std.slice.partition_point(classes, { c => c < d.y[i] })
+            if at == classes.len() || classes[at] != d.y[i] { fail orge.error("the label ${d.y[i]} is not in classes") }
+            codes[i] = at.to_u32()
+        }
+    }
+    let k = classes.len()
+    if k < 2 { fail orge.error("The number of classes has to be greater than one; got $k class") }
+    let counts = Vec.filled<f64>(k, 0.0)
+    for c in codes { counts[c.to_u64()] += 1.0 }
+    if p.text("class_weight") == "balanced" { for c in counts { if c == 0.0 { fail orge.error("class_weight 'balanced' needs rows of every class") } } }
+    let factors = learn.data.class_factors(p.text("class_weight"), classes, counts)?
+    for f in factors { if !(f >= 0.0) || f.is_infinite() { fail orge.error("class weights must not be negative") } }
+    let outputs = if k == 2 { 1u64 } else { k }
+    let (y, scale): (Vec<f64>, Vec<f64>) = ([], [])
+    for o in 0..outputs {
+        // Two classes: the second is the positive one. More: each against the rest, whose weight stays 1.
+        let good = if k == 2 { 1u64 } else { o }
+        for i in 0..n {
+            let own = codes[i] == good
+            y.push(if own { 1.0 } else { -1.0 })
+            scale.push((if d.weights.len() == 0 { 1.0 } else { d.weights[i] }) * if own { factors[good] } else if k == 2 { factors[0] } else { 1.0 })
+        }
+    }
+    let link: learn.model.Link = if q.loss.kind == .Log { .Sigmoid } else if q.loss.kind == .ModifiedHuber { .Huber } else { .Labels }
+    let m = train(p, d, q, y, scale, outputs, codes, k, link)?
+    m.classes = [classes]
+    m
+}

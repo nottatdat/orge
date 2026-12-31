@@ -1,0 +1,112 @@
+/// Tests of the dense linear algebra.
+namespace learn.la_tests
+
+priv fn noise(n: u64, seed: u32) -> Vec<f64> {
+    let r = orge.num.Mt19937.new(seed)
+    [r.unit_f64() * 2.0 - 1.0 for _i in 0..n]
+}
+
+priv fn close(a: [f64], b: [f64], tol: f64) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !((a[i] - b[i]).abs() <= tol) { return false } }
+    true
+}
+
+// A B with A n x k, B k x m, by the definition.
+priv fn times(a: [f64], b: [f64], n: u64, k: u64, m: u64) -> Vec<f64> {
+    let out = Vec.filled<f64>(n * m, 0.0)
+    for i in 0..n { for j in 0..m { for l in 0..k { out[i * m + j] += a[i * k + l] * b[l * m + j] } } }
+    out
+}
+
+test "gram matrices equal the definition" {
+    provide { std.tasks.PoolTasks } {
+        for shape in [(1u64, 1u64), (5, 3), (700, 30), (300, 65), (5000, 9), (330, 270)] {
+            let (n, p) = shape
+            let x = noise(n * p, 1)
+            let y = noise(n * 5, 2)
+            let xt = learn.la.transpose(x, n, p)
+            assert close(learn.la.gram(x, n, p, [], []), times(xt, x, p, n, p), 1.0e-9)
+            let (mean, root) = (noise(p, 3), noise(n, 4))
+            let moved: Vec<f64> = [(x[i] - mean[i % p]) * root[i / p] for i in 0..n * p]
+            assert close(learn.la.gram(x, n, p, mean, root), times(learn.la.transpose(moved, n, p), moved, p, n, p), 1.0e-9)
+            assert close(learn.la.outer_gram(x, n, p), times(x, xt, n, p, n), 1.0e-10)
+            assert close(learn.la.row_products(xt, p, learn.la.transpose(y, n, 5), 5, n), times(xt, y, p, n, 5), 1.0e-10)
+            let w = noise(5 * p, 5)
+            assert close(learn.la.times(x, n, p, w, [0.0; 5], 5), times(x, learn.la.transpose(w, 5, p), n, p, 5), 1.0e-10)
+            assert close(learn.la.transpose(learn.la.times_transposed(x, n, p, y, 5), 5, p), times(xt, y, p, n, 5), 1.0e-9)
+        }
+    }
+}
+
+test "the Cholesky factor solves systems and refuses indefinite matrices" {
+    provide { std.tasks.PoolTasks } {
+        for n in [1u64, 7, 48, 49, 200] {
+            let x = noise(2 * n * n, 3)
+            let g = learn.la.gram(x, 2 * n, n, [], [])
+            let l = g.clone()
+            assert learn.la.cholesky(mut l, n)
+            let want = noise(n, 4)
+            let b = times(g, want, n, n, 1)
+            learn.la.cholesky_solve(l, n, mut b)
+            assert close(b, want, 1.0e-6)
+            g[0] = -1.0
+            assert !learn.la.cholesky(mut g, n)
+        }
+    }
+}
+
+// Whether `k` rows of `n` values are orthogonal and of length 1.
+priv fn orthonormal(a: Vec<f64>, k: u64, n: u64) -> bool {
+    for i in 0..k { for j in 0..i + 1 { if (learn.la.dot(a[i * n..(i + 1) * n], a[j * n..(j + 1) * n]) - (if i == j { 1.0 } else { 0.0 })).abs() > 1.0e-12 { return false } } }
+    true
+}
+
+test "eigenvalues and vectors rebuild the matrix" {
+    provide { std.tasks.PoolTasks } {
+        for n in [1u64, 2, 3, 10, 80, 150] {
+            let x = noise(n * n, 5)
+            let a: Vec<f64> = [x[i / n * n + i % n] + x[i % n * n + i / n] for i in 0..n * n]
+            let e = learn.la.eigen(a.clone(), n, true)
+            let scaled: Vec<f64> = [e.vectors[i] * e.values[i / n] for i in 0..n * n]
+            assert close(times(learn.la.transpose(e.vectors, n, n), scaled, n, n, n), a, 1.0e-11)
+            for i in 1..n { assert e.values[i - 1] <= e.values[i] }
+            assert orthonormal(e.vectors, n, n)
+        }
+        // Rank one, and a matrix of zeros.
+        let e = learn.la.eigen(Vec.filled<f64>(9, 1.0), 3, true)
+        assert close(e.values, [0.0, 0.0, 3.0], 1.0e-12)
+        assert close(learn.la.eigen(Vec.filled<f64>(9, 0.0), 3, true).values, [0.0, 0.0, 0.0], 0.0)
+    }
+}
+
+test "singular values rebuild the matrix" {
+    provide { std.tasks.PoolTasks } {
+        for shape in [(1u64, 1u64), (6, 4), (4, 6), (90, 40), (40, 90), (200, 130)] {
+            let (n, p) = shape
+            let x = noise(n * p, 6)
+            if p == 6 { for i in 0..n { x[i * p + 1] = x[i * p] } }
+            let s = learn.la.svd(learn.la.transpose(x, n, p), n, p)
+            let k = s.k
+            assert k == std.num.min(n, p)
+            let scaled: Vec<f64> = [s.v[i] * s.values[i / p] for i in 0..k * p]
+            assert close(times(learn.la.transpose(s.u, k, n), scaled, n, k, p), x, 1.0e-12)
+            for i in 1..k { assert s.values[i - 1] >= s.values[i] }
+            assert orthonormal(s.u, k, n) && orthonormal(s.v, k, p)
+        }
+        // Rank two, columns of zeros, only zeros, and values of very different sizes.
+        for kind in 0..4u64 {
+            let (n, p) = (50u64, 40u64)
+            let (a, b) = (noise(n * 2, 7), noise(p * 2, 8))
+            let x = Vec.filled<f64>(n * p, 0.0)
+            if kind == 0 { for i in 0..n { for j in 0..p { x[i * p + j] = a[2 * i] * b[2 * j] + a[2 * i + 1] * b[2 * j + 1] } } }
+            if kind == 1 { for i in 0..n { for j in 0..p { x[i * p + j] = if j % 3 == 0 { 0.0 } else { a[(i * j) % n] } } } }
+            if kind == 3 { for i in 0..n { for j in 0..p { x[i * p + j] = noise(1, (i * p + j).to_u32())[0] * std.f64.pow(10.0, -(j.to_f64())) } } }
+            let s = learn.la.svd(learn.la.transpose(x, n, p), n, p)
+            let scaled: Vec<f64> = [s.v[i] * s.values[i / p] for i in 0..p * p]
+            assert close(times(learn.la.transpose(s.u, p, n), scaled, n, p, p), x, 1.0e-12)
+            assert orthonormal(s.u, p, n) && orthonormal(s.v, p, p)
+            if kind == 0 { assert s.values[1] > 0.01 && s.values[2] < 1.0e-13 * s.values[0] }
+        }
+    }
+}

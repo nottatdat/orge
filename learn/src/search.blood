@@ -1,0 +1,107 @@
+/// Cross-validation, grid search, and training on scaled features.
+namespace learn.search
+
+/// Trains on features with mean 0 and variance 1 and returns the linear model for the features as they are, so that nothing has to be scaled for predictions.
+/// Sparse data and models without an intercept are scaled but not centred. Only the coefficients are turned back: other attributes, such as those along a path,
+/// belong to the scaled features.
+pub fn fit_scaled(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    d.check()?
+    d.require_positive_weights()?
+    if p.estimator == "BayesianRidge" || p.estimator == "ARDRegression" { fail orge.error("${p.estimator} keeps the covariance of its coefficients, which scale=1 would not turn back") }
+    d.x.require_finite()?
+    let (n, cols, w) = (d.x.rows(), d.x.cols(), d.full_weights())
+    let centre = !d.x.is_sparse() && (!p.has("fit_intercept") || p.flag("fit_intercept")?)
+    let total = learn.la.sum(w)
+    if total <= 0.0 { fail orge.error("all weights are zero") }
+    let (mean, spread) = (d.x.means(w), Vec.filled<f64>(cols, 0.0))
+    let row = Vec.filled<f64>(cols, 0.0)
+    for r in 0..n {
+        d.x.fill_row(r, mut row)
+        for j in 0..cols { spread[j] = spread[j] + w[r] / total * (row[j] - mean[j]) * (row[j] - mean[j]) }
+    }
+    for j in 0..cols {
+        let s = std.f64.sqrt(spread[j])
+        // As good as constant.
+        spread[j] = if s <= 10.0 * std.f64.EPSILON * mean[j].abs() || s == 0.0 { 1.0 } else { s }
+        if !centre { mean[j] = 0.0 }
+    }
+    let scaled = d.around(d.x.same())
+    if d.x.is_sparse() {
+        let (indptr, indices, values): (Vec<u64>, Vec<u32>, Vec<f64>) = ([0], [], [])
+        for r in 0..n {
+            let (js, vs) = (d.x.row_indices(r), d.x.row_values(r))
+            for k in 0..js.len() { values.push(vs[k] / spread[js[k].to_u64()]) }
+            for v in js { indices.push(v) }
+            indptr.push(indices.len())
+        }
+        scaled.x = learn.data.Matrix.csr(indptr, indices, values, cols)?
+    } else {
+        let values = std.slice.to_vec(d.x.all())
+        for r in 0..n { for j in 0..cols { values[r * cols + j] = (values[r * cols + j] - mean[j]) / spread[j] } }
+        scaled.x = learn.data.Matrix.dense(values, n, cols)?
+    }
+    let m = learn.fit(p, scaled)?
+    let l = match m.body {
+        .Linear(l) => l.clone()
+        // Trees do not depend on the scale of a feature.
+        _ => return learn.fit(p, d)?
+    }
+    for k in 0..l.outputs { for j in 0..cols {
+        let c = l.coef[k * cols + j] / spread[j]
+        l.coef[k * cols + j] = c
+        l.intercept[k] = l.intercept[k] - c * mean[j]
+    } }
+    m.set_linear(l.coef.clone(), l.intercept.clone())?
+    m
+}
+
+/// The scores on every fold of the models trained on the others. Without `scoring`, scikit-learn's `score` of the estimator.
+pub fn cross(p: learn.param.Params, d: learn.data.Data, folds: Vec<learn.folds.Fold>, scoring: str = "None", scaled: bool = false) -> Vec<f64> needs { learn.Work } fails { orge.Error } {
+    d.check()?
+    let out: Vec<f64> = []
+    for f in folds {
+        let part = d.select(f.train)
+        let m = if scaled { fit_scaled(p, part)? } else { learn.fit(p, part)? }
+        out.push(learn.score(m, d.select(f.held), scoring)?)
+    }
+    out
+}
+
+/// A parameter and the values to try.
+pub struct Axis { name: str, values: Vec<str> }
+
+pub struct Search {
+    points: Vec<learn.param.Params>
+    /// The score of every point on every fold.
+    scores: Vec<Vec<f64>>
+    /// The point with the best mean, the first if there are several.
+    best: u64
+}
+
+/// Tries all combinations; the last parameter changes fastest.
+pub fn grid(p: learn.param.Params, axes: Vec<Axis>, d: learn.data.Data, folds: Vec<learn.folds.Fold>, scoring: str = "None", scaled: bool = false) -> Search needs { learn.Work } fails { orge.Error } {
+    let count: u64 = 1
+    for a in axes {
+        if a.values.len() == 0 || a.values.len() > 1_000_000 / count { fail orge.error("the grid is empty or too large") }
+        count *= a.values.len()
+    }
+    let s = Search { points: [], scores: [], best: 0 }
+    let top = -std.f64.INFINITY
+    for i in 0..count {
+        let (q, rest) = (p.clone(), i)
+        for b in 0..axes.len() {
+            let a = axes[axes.len() - 1 - b]
+            q.set(a.name, a.values[rest % a.values.len()])?
+            rest = rest / a.values.len()
+        }
+        let v = cross(q, d, folds, scoring, scaled)?
+        let mean = learn.la.sum(v) / v.len().to_f64()
+        if mean > top {
+            top = mean
+            s.best = i
+        }
+        s.points.push(q)
+        s.scores.push(v)
+    }
+    s
+}

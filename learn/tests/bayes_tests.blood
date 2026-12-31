@@ -1,0 +1,162 @@
+namespace learn.bayes_tests
+
+fn problem(n: u64, p: u64, seed: u32) -> learn.data.Data fails { orge.Error } {
+    let rng = orge.num.Mt19937.new(seed)
+    let x: Vec<f64> = [rng.unit_f64() * 4.0 - 2.0 + (i % p).to_f64() for i in 0..n * p]
+    let y: Vec<f64> = [rng.unit_f64() + x[i * p] * 2.0 - x[i * p + 1] for i in 0..n]
+    learn.data.Data { x: learn.data.Matrix.dense(x, n, p)?, y }
+}
+
+fn close(a: [f64], b: [f64], by: f64) {
+    assert(a.len() == b.len())
+    for i in 0..a.len() { assert((a[i] - b[i]).abs() <= by * (1.0 + b[i].abs())) }
+}
+
+fn number(m: learn.model.Model, name: str) -> f64 fails { orge.Error } { m.numbers(name)?[0] }
+
+fn params(text: str) -> learn.param.Params fails { orge.Error } {
+    let words: Vec<str> = [w.clone() for w in text.split(" ")]
+    let p = learn.param.Params.of(words[0])?
+    for i in 1..words.len() {
+        let pair: Vec<str> = [w.clone() for w in words[i].split("=")]
+        p.set(pair[0], pair[1])?
+    }
+    p
+}
+
+// Checks that sigma (alpha X'X + diag(lambda)) = I for the kept columns, with X centred, and coef = alpha sigma X'y.
+fn check_posterior(d: learn.data.Data, m: learn.model.Model, by: f64) fails { orge.Error } {
+    let (n, p) = (d.x.rows(), d.x.cols())
+    let (lambda, sigma, offset, alpha, coef) = (m.numbers("lambda_")?, m.numbers("sigma_")?, m.numbers("X_offset_")?, number(m, "alpha_")?, m.numbers("coef_")?)
+    let keep: Vec<u64> = [j for j in 0..p if lambda.len() == 1 || lambda[j] < 1.0e4]
+    let k = keep.len()
+    assert(sigma.len() == k * k)
+    let middle = learn.la.sum(d.y) / n.to_f64()
+    let (h, goal) = (Vec.filled<f64>(k * k, 0.0), Vec.filled<f64>(k, 0.0))
+    for i in 0..n {
+        let row: Vec<f64> = [d.x.row(i)[j] - offset[j] for j in keep]
+        for a in 0..k {
+            goal[a] = goal[a] + alpha * row[a] * (d.y[i] - middle)
+            for b in 0..k { h[a * k + b] = h[a * k + b] + alpha * row[a] * row[b] }
+        }
+    }
+    for a in 0..k { h[a * k + a] = h[a * k + a] + if lambda.len() == 1 { lambda[0] } else { lambda[keep[a]] } }
+    for a in 0..k {
+        for b in 0..k {
+            let v: f64 = 0.0
+            for c in 0..k { v += sigma[a * k + c] * h[c * k + b] }
+            assert((v - if a == b { 1.0 } else { 0.0 }).abs() < by)
+        }
+        assert((learn.la.dot(sigma[a * k..(a + 1) * k], goal) - coef[keep[a]]).abs() < by)
+    }
+    for j in 0..p { if !keep.contains(j) { assert(coef[j] == 0.0) } }
+}
+
+test "means and covariance are those of the posterior" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+        for name in ["BayesianRidge", "ARDRegression"] { for (n, p) in [(40u64, 5u64), (12u64, 20u64), (10u64, 10u64)] {
+            let d = problem(n, p, 1)?
+            check_posterior(d, learn.fit(params(name)?, d)?, 1.0e-6)?
+        } }
+    } }
+}
+
+test "the precisions of bayesian ridge are a fixed point" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(1), learn.la.Math.Own } {
+        let d = problem(50, 4, 2)?
+        let m = learn.fit(params("BayesianRidge tol=1e-14 max_iter=5000")?, d)?
+        let (alpha, lambda, sigma, coef) = (number(m, "alpha_")?, number(m, "lambda_")?, m.numbers("sigma_")?, m.numbers("coef_")?)
+        let known: f64 = 4.0
+        for j in 0..4 { known -= lambda * sigma[j * 5] }
+        let f = m.predict(d.x)?.values
+        learn.la.axpy(mut f, -1.0, d.y)
+        assert((lambda * (learn.la.square_sum(coef) + 2.0e-6) / (known + 2.0e-6) - 1.0).abs() < 1.0e-9)
+        assert((alpha * (learn.la.square_sum(f) + 2.0e-6) / (50.0 - known + 2.0e-6) - 1.0).abs() < 1.0e-9)
+    } }
+}
+
+test "ard drops columns without influence" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(1), learn.la.Math.Own } {
+        let d = problem(200, 6, 3)?
+        let m = learn.fit(params("ARDRegression threshold_lambda=1000")?, d)?
+        let k = std.f64.sqrt(m.numbers("sigma_")?.len().to_f64()).round().to_u64()
+        assert(k >= 2 && k < 6)
+        // Everything can go.
+        let none = learn.fit(params("ARDRegression threshold_lambda=1e-9")?, d)?
+        assert(none.numbers("sigma_")?.len() == 0)
+        assert(learn.la.norm_inf(none.numbers("coef_")?) == 0.0)
+        for v in none.predict(d.x, "std")?.values { assert((v * v * number(none, "alpha_")? - 1.0).abs() < 1.0e-12) }
+    } }
+}
+
+test "deviations follow the definition" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+        let d = problem(30, 4, 4)?
+        for text in ["BayesianRidge", "ARDRegression", "RANSACRegressor estimator=ARDRegression min_samples=20"] {
+            let m = learn.fit(params(text)?, d)?
+            let (sigma, offset, got, lambda) = (m.numbers("sigma_")?, m.numbers("X_offset_")?, m.predict(d.x, "std")?.values, m.numbers("lambda_")?)
+            let keep: Vec<u64> = [j for j in 0..4 if lambda.len() == 1 || lambda[j] < 1.0e4]
+            for i in 0..30 {
+                let v = 1.0 / number(m, "alpha_")?
+                let row: Vec<f64> = [d.x.row(i)[j] - offset[j] for j in keep]
+                for a in 0..row.len() { for b in 0..row.len() { v += row[a] * sigma[a * row.len() + b] * row[b] } }
+                assert((got[i] * got[i] / v - 1.0).abs() < 1.0e-10)
+            }
+        }
+    } }
+}
+
+test "bayes: a weight is a repeated row, sparse is dense, threads change nothing" {
+    provide { std.tasks.PoolTasks, learn.la.Math.Own } {
+        let d = problem(40, 5, 5)?
+        let rows: Vec<u32> = [i.to_u32() for i in 0..40]
+        for i in 0..9 { rows.push(i.to_u32()) }
+        let heavy = d.clone()
+        heavy.weights = [if i < 9 { 2.0 } else { 1.0 } for i in 0..40]
+        let thin = d.clone()
+        thin.x = learn.data.Matrix.csr([i * 5 for i in 0..41], [(i % 5).to_u32() for i in 0..200], std.slice.to_vec(d.x.all()), 5)?
+        for name in ["BayesianRidge", "ARDRegression"] {
+            let p = params("$name compute_score=True")?
+            let one = d.clone()
+            let (first, scores): (Vec<f64>, Vec<f64>) = ([], [])
+            provide { orge.Threads(1), learn.la.Math.Own } {
+                let m = learn.fit(p, one)?
+                first = m.numbers("coef_")?
+                scores = m.numbers("scores_")?
+                close(learn.fit(p, thin)?.numbers("coef_")?, first, 1.0e-9)
+                if name == "BayesianRidge" {
+                    let (a, b) = (learn.fit(p, heavy)?, learn.fit(p, d.select(rows))?)
+                    for fact in ["coef_", "intercept_", "sigma_", "alpha_", "lambda_", "scores_"] { close(a.numbers(fact)?, b.numbers(fact)?, 1.0e-7) }
+                }
+            }
+            provide { orge.Threads(4), learn.la.Math.Own } {
+                let m = learn.fit(p, one)?
+                for j in 0..5 { assert(m.numbers("coef_")?[j] == first[j]) }
+                for j in 0..scores.len() { assert(m.numbers("scores_")?[j] == scores[j]) }
+            }
+        }
+    }
+}
+
+test "bayes: invalid input is refused" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(1), learn.la.Math.Own } {
+        let d = problem(10, 3, 6)?
+        for text in ["BayesianRidge alpha_1=-1", "BayesianRidge max_iter=0", "BayesianRidge tol=0", "ARDRegression lambda_2=-1", "ARDRegression max_iter=0"] { assert(try { learn.fit(params(text)?, d)?; false } catch { _ => true }) }
+        let m = learn.fit(params("ARDRegression")?, d)?
+        assert(try { m.predict(problem(4, 2, 1)?.x, "std")?; false } catch { _ => true })
+        for name in ["BayesianRidge", "ARDRegression"] {
+            let e = d.clone()
+            e.x = learn.data.Matrix.dense([std.f64.INFINITY for _i in 0..30], 10, 3)?
+            assert(try { learn.fit(params(name)?, e)?; false } catch { _ => true })
+            // Numbers near the end of the range, constant targets, and no priors: an error or a finite model.
+            e.x = learn.data.Matrix.dense([1.0e200 * v for v in d.x.all()], 10, 3)?
+            let _ = try { learn.fit(params(name)?, e)?; false } catch { _ => true }
+            let flat = d.clone()
+            flat.y = Vec.filled<f64>(10, 3.0)
+            for priors in ["", " alpha_1=0 alpha_2=0 lambda_1=0 lambda_2=0"] {
+                let finite = try { learn.la.norm_inf(learn.fit(params("$name$priors")?, flat)?.numbers("coef_")?).is_finite() } catch { _ => true }
+                assert(finite)
+            }
+        }
+    } }
+}

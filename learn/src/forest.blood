@@ -1,0 +1,640 @@
+/// Single trees, random forests and extra-trees: from parameters to grown trees, and predictions of trees together.
+namespace learn.forest
+
+/// How the trees of a model come to one prediction.
+@derive(Copy, Eq, Show)
+pub enum How {
+    /// The mean of the values of the leaves.
+    Mean
+    /// Every tree votes for its likeliest class.
+    Vote
+    /// The median of the trees' predictions.
+    Median
+}
+
+pub struct Trees {
+    trees: Vec<learn.tree.Tree>
+    /// One per tree for votes and medians; empty for means.
+    weights: Vec<f64> = []
+    how: How = .Mean
+    /// The number of categories of every feature, 0 for numbers; or empty if all are numbers.
+    categories: Vec<u32> = []
+}
+
+// From here on a number becomes infinite in single precision.
+const TOO_LARGE: f64 = 3.4028235677973366e38
+const LARGE: str = "Input X contains infinity or a value too large for dtype('float32')."
+
+// ---- Training ----
+
+/// The columns of the data in single precision, and the number of categories of each column.
+pub fn features(p: learn.param.Params, d: learn.data.Data, best: bool, infinite: bool = false) -> learn.grow.Features needs { std.tasks.Tasks } fails { orge.Error } {
+    // Dense data directly, column by column, in single precision.
+    let c = if d.x.is_sparse() { d.x.columns() } else { learn.data.Columns { rows: d.x.rows(), cols: d.x.cols(), sparse: false, values: [], indptr: [], indices: [] } }
+    let values: Vec<f32> = [v.to_f32() for v in c.values]
+    if !c.sparse && c.rows * c.cols > 0 {
+        values = Vec.filled<f32>(c.rows * c.cols, 0.0f32)
+        let all = d.x.all()
+        std.tasks.par_for_chunks_mut(mut values, c.rows) { j, mut column => for i in 0..column.len() { column[i] = all[i * c.cols + j].to_f32() } }
+    }
+    if !infinite { for v in values { if v.is_infinite() { fail orge.error(LARGE.clone()) } } }
+    if c.sparse && d.x.has_nan() { fail orge.error("missing values are not supported in sparse data") }
+    let categories = Vec.filled<u32>(c.cols, 0u32)
+    for v in p.nums("categorical_features")? {
+        if !(v >= 0.0 && v < c.cols.to_f64()) { fail orge.error("categorical_features names column $v") }
+        if c.sparse { fail orge.error("Categorical features not supported with sparse inputs") }
+        let (j, limit, top) = (v.to_u64(), if best { 256.0f32 } else { 16777216.0f32 }, 0.0f32)
+        for x in values[j * c.rows..(j + 1) * c.rows] {
+            if x.is_nan() { continue }
+            if !(x >= 0.0 && x < limit) || x != x.floor() { fail orge.error("Values for categorical features should be integers in [0, ${limit.to_u64() - 1}]. Found $x.") }
+            top = std.num.max(top, x)
+        }
+        categories[j] = top.to_u32() + 1
+    }
+    learn.grow.Features { rows: c.rows, cols: c.cols, sparse: c.sparse, values, indptr: c.indptr, indices: c.indices, categories }
+}
+
+/// The targets as numbers or class numbers, and the classes of every target.
+pub fn target(d: learn.data.Data, classifier: bool) -> (learn.grow.Target, Vec<Vec<f64>>) {
+    if !classifier { return (learn.grow.Target { y: d.y.clone(), codes: [] }, []) }
+    let (codes, classes): (Vec<u32>, Vec<Vec<f64>>) = (Vec.filled<u32>(d.y.len(), 0u32), [])
+    for t in 0..d.targets {
+        let (one, labels) = learn.data.encode(d.y, d.targets, t)
+        for i in 0..one.len() { codes[i * d.targets + t] = one[i] }
+        classes.push(labels)
+    }
+    (learn.grow.Target { y: [], codes }, classes)
+}
+
+// A count, or a share of `n` if the text has a point or an exponent.
+priv fn part_of(p: learn.param.Params, name: str, n: u64, least: u64) -> u64 fails { orge.Error } {
+    if !p.is_share(name) { return p.count(name, least)? }
+    (p.num(name, 0.0, 1.0)? * n.to_f64()).ceil().to_u64()
+}
+
+/// The rules for growing from the parameters of a tree. `weight` is the weight of all rows.
+pub fn settings(p: learn.param.Params, d: learn.data.Data, x: learn.grow.Features, classes: Vec<Vec<f64>>, best: bool, weight: f64) -> learn.grow.Settings fails { orge.Error } {
+    let classifier = classes.len() > 0
+    let criterion: learn.grow.Criterion = match p.choice("criterion", if classifier { "gini entropy log_loss" } else { "squared_error absolute_error poisson" })? {
+        "gini" => .Gini
+        "entropy" | "log_loss" => .Entropy
+        "squared_error" => .Squared
+        "absolute_error" => .Absolute
+        _ => .Poisson
+    }
+    if criterion == .Poisson {
+        for v in d.y { if v < 0.0 { fail orge.error("Some value(s) of y are negative which is not allowed for Poisson regression.") } }
+        let strictly = if p.has("n_estimators") { "strictly " } else { "" }
+        if learn.la.sum(d.y) <= 0.0 { fail orge.error("Sum of y is not ${strictly}positive which is necessary for Poisson regression.") }
+    }
+    let min_leaf = std.num.max(1, part_of(p, "min_samples_leaf", x.rows, 1)?)
+    let min_split = std.num.max(std.num.max(2, part_of(p, "min_samples_split", x.rows, 2)?), 2 * min_leaf)
+    let monotone: Vec<i8> = []
+    let signs = p.nums("monotonic_cst")?
+    if signs.len() > 0 {
+        if d.targets > 1 { fail orge.error("Monotonicity constraints are not supported with multiple outputs.") }
+        if signs.len() != x.cols { fail orge.error("monotonic_cst has shape ${signs.len()} but the input data X has ${x.cols} features.") }
+        if classifier { if classes[0].len() > 2 { fail orge.error("Monotonicity constraints are not supported with multiclass classification") } }
+        for j in 0..x.cols {
+            let s = signs[j]
+            if s != 0.0 && s.abs() != 1.0 { fail orge.error("monotonic_cst must be None or an array-like of -1, 0 or 1, but got [$s]") }
+            if s != 0.0 && x.categories[j] > 0 { fail orge.error("Categorical features cannot have monotonic constraints.") }
+            // A tree counts the share of the first class, which falls when that of the second rises.
+            monotone.push(if s == 0.0 { 0i8 } else if s > 0.0 == classifier { -1i8 } else { 1i8 })
+        }
+        if classifier { if classes[0].len() < 2 { monotone.clear() } }
+    }
+    let categorical = false
+    for c in x.categories { if c > 0 { categorical = true } }
+    if categorical && best {
+        if d.targets > 1 { fail orge.error("Categorical features with splitter='best' are not supported with multi-output targets.") }
+        if classifier { if classes[0].len() > 2 { fail orge.error("Categorical features with splitter='best' are only supported for binary classification. Found ${classes[0].len()} classes.") } }
+    }
+    if categorical && criterion == .Absolute { fail orge.error("Categorical features are not supported with criterion='absolute_error'.") }
+    learn.grow.Settings {
+        criterion, best, max_features: tried(p, x.cols)?, max_depth: p.count("max_depth", 1, 0x7fff_ffff)?, min_split, min_leaf, min_leaf_weight: p.num("min_weight_fraction_leaf", 0.0, 0.5)? * weight,
+        max_leaves: p.count("max_leaf_nodes", 2)?, min_decrease: p.num("min_impurity_decrease", 0.0)?, monotone, classes: [c.len() for c in classes], targets: d.targets,
+    }
+}
+
+// The number of features to look at for every split.
+pub fn tried(p: learn.param.Params, n: u64) -> u64 fails { orge.Error } {
+    match p.text("max_features") {
+        "None" => n
+        "sqrt" => std.num.max(1, std.f64.sqrt(n.to_f64()).to_u64())
+        "log2" => std.num.max(1, std.f64.log2(n.to_f64()).to_u64())
+        _ => if !p.is_share("max_features") { std.num.min(n, p.count("max_features", 1)?) } else { std.num.max(1, (p.num("max_features", 0.0, 1.0)? * n.to_f64()).to_u64()) }
+    }
+}
+
+pub fn known(x: learn.grow.Features) -> Vec<u32> {
+    for c in x.categories { if c > 0 { return x.categories.clone() } }
+    []
+}
+
+/// `DecisionTreeClassifier`, `DecisionTreeRegressor`, `ExtraTreeClassifier` and `ExtraTreeRegressor`.
+pub fn single(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { std.tasks.Tasks } fails { orge.Error } {
+    let best = p.choice("splitter", "best random")? == "best"
+    let x = features(p, d, best)?
+    let (t, classes) = target(d, p.has("class_weight"))
+    d.require_positive_weights()?
+    let w = if p.has("class_weight") { learn.data.class_weighted(p, d)? } else { d.weights.clone() }
+    if w.len() == 0 { w = Vec.filled<f64>(x.rows, 1.0) }
+    let s = settings(p, d, x, classes, best, learn.la.sum(w))?
+    let alpha = p.num("ccp_alpha", 0.0)?
+    let tree = learn.grow.grow(x, t, s, w, seed_of(p.count("random_state")?, 0))?
+    if alpha > 0.0 { tree = tree.pruned(alpha) }
+    let m = learn.model.Model.new(p, d, .Trees(Trees { trees: [tree], categories: known(x) }))
+    m.classes = classes
+    m.put_number("max_features_", s.max_features.to_f64())
+    m
+}
+
+/// The path of cost-complexity pruning of the tree that `p` describes.
+pub fn pruning_path(p: learn.param.Params, d: learn.data.Data) -> learn.tree.Path needs { std.tasks.Tasks } fails { orge.Error } {
+    let q = p.clone()
+    q.set("ccp_alpha", "0.0")?
+    match single(q, d)?.body {
+        .Trees(t) => t.trees[0].pruning_path()
+        _ => fail orge.error("this is not a tree")
+    }
+}
+
+/// A seed for the part `i` of a model, so that the parts do not depend on how many there are.
+pub fn seed_of(seed: u64, i: u64) -> u32 {
+    let x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(i.wrapping_mul(0xbf58_476d_1ce4_e5b9)).wrapping_add(0x94d0_49bb_1331_11eb)
+    x = (x ^ x >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    x = (x ^ x >> 27).wrapping_mul(0x94d0_49bb_1331_11eb)
+    (x >> 32 ^ x & 0xffff_ffff).to_u32()
+}
+
+/// Draws `k` rows of `n` with replacement, with chances in proportion to the weights if there are any.
+pub fn bootstrap(mut rng: orge.num.Mt19937, n: u64, k: u64, weights: [f64]) -> Vec<u32> {
+    if weights.len() == 0 { return [rng.below_eq(n - 1).to_u32() for _i in 0..k] }
+    let sums: Vec<f64> = Vec.with_capacity(n)
+    let sum: f64 = 0.0
+    for w in weights {
+        sum += w
+        sums.push(sum)
+    }
+    let out: Vec<u32> = Vec.with_capacity(k)
+    for _i in 0..k {
+        let u = rng.unit_f64() * sum
+        out.push(std.num.min(std.slice.partition_point(sums, { s => s <= u }), n - 1).to_u32())
+    }
+    out
+}
+
+/// How many rows to draw: `max_samples` is None for as many as there are, a number of rows, or a share of their weight.
+pub fn draws(p: learn.param.Params, n: u64, w: [f64], mut warnings: Vec<str>) -> u64 fails { orge.Error } {
+    if p.is_none("max_samples") { return n }
+    if !p.is_share("max_samples") { return p.count("max_samples", 1)? }
+    let share = p.positive("max_samples")?
+    let total = if w.len() == 0 { n.to_f64() } else { learn.la.sum(w) }
+    let k = share * total
+    if !(k < 4294967295.0) { fail orge.error("max_samples asks for $k rows") }
+    let out = std.num.max(1, k.to_u64())
+    if out.to_f64() < std.num.max(10.0, std.f64.pow(n.to_f64(), 1.0 / 3.0)) {
+        let what = if w.len() == 0 { "the number of samples is $n" } else { "the total sum of sample weights is $total" }
+        warnings.push("Using the fractional value max_samples=$share when $what results in a low number ($out) of bootstrap samples. We recommend passing `max_samples` as an integer instead.")
+    }
+    out
+}
+
+/// Adds the predictions of trees for rows they have not seen.
+pub struct Held { sums: Vec<f64>, count: Vec<u64>, width: u64 }
+
+pub fn Held.of(rows: u64, width: u64) -> Held { Held { sums: Vec.filled<f64>(rows * width, 0.0), count: Vec.filled<u64>(rows, 0u64), width } }
+
+pub fn Held.add(mut h: Held, r: u64, v: [f64]) {
+    let w = h.width
+    h.count[r] = h.count[r] + 1
+    learn.la.axpy(mut h.sums[r * w..(r + 1) * w], 1.0, v)
+}
+
+/// Stores the means and their score in the model.
+pub fn Held.put(h: Held, mut m: learn.model.Model, y: [f64], codes: [u32]) fails { orge.Error } {
+    let (n, w, targets) = (h.count.len(), h.width, m.targets)
+    let (f, missing) = (h.sums.clone(), false)
+    for i in 0..n {
+        if h.count[i] == 0 { missing = true } else { for c in 0..w { f[i * w + c] = f[i * w + c] / h.count[i].to_f64() } }
+    }
+    if missing {
+        let (what, oob) = if m.params.has("estimator") { ("estimators", "oob") } else { ("trees", "OOB") }
+        m.warnings.push("Some inputs do not have OOB scores. This probably means too few $what were used to compute any reliable $oob estimates.")
+    }
+    if m.classes.len() == 0 {
+        m.put_number("oob_score_", learn.metrics.regression("r2", y, f, targets, [])?)
+        m.put("oob_prediction_", [n, w], f)
+        return
+    }
+    // The share of rows with the right class; for several targets, of rows with all of them right.
+    let right: u64 = 0
+    for i in 0..n {
+        let (first, ok) = (0u64, true)
+        for t in 0..targets {
+            let k = m.classes[t].len()
+            if learn.model.largest(f[i * w + first..i * w + first + k]) != codes[i * targets + t].to_u64() { ok = false }
+            first += k
+        }
+        if ok { right += 1 }
+    }
+    m.put_number("oob_score_", right.to_f64() / n.to_f64())
+    m.put("oob_decision_function_", [n, w], f)
+}
+
+// The plan of a forest that all its trees share.
+priv struct Plan { x: learn.grow.Features, t: learn.grow.Target, classes: Vec<Vec<f64>>, w: Vec<f64>, best: bool, boot: bool, draws: u64, seed: u64, per_draw: bool }
+
+priv fn plan(p: learn.param.Params, d: learn.data.Data, mut warnings: Vec<str>) -> Plan needs { std.tasks.Tasks } fails { orge.Error } {
+    let best = p.estimator.starts_with("RandomForest")
+    let x = features(p, d, best)?
+    let (t, classes) = target(d, p.has("class_weight"))
+    d.require_positive_weights()?
+    let boot = p.flag("bootstrap")?
+    let (w, per_draw) = (d.weights.clone(), false)
+    if p.has("class_weight") {
+        let q = p.clone()
+        if p.text("class_weight") == "balanced_subsample" {
+            per_draw = boot
+            q.set("class_weight", if boot { "None" } else { "balanced" })?
+        }
+        w = learn.data.class_weighted(q, d, true)?
+    }
+    if !boot && !p.is_none("max_samples") { fail orge.error("`max_sample` cannot be set if `bootstrap=False`. Either switch to `bootstrap=True` or set `max_sample=None`.") }
+    let count = if boot { draws(p, x.rows, w, mut warnings)? } else { 0u64 }
+    if boot && w.len() > 0 { if learn.la.sum(w) <= 0.0 { fail orge.error("all weights are zero") } }
+    Plan { x, t, classes, w, best, boot, draws: count, seed: p.count("random_state")?, per_draw }
+}
+
+// The rows that tree `i` draws.
+priv fn Plan.drawn(f: Plan, i: u64) -> Vec<u32> {
+    let rng = orge.num.Mt19937.new(seed_of(f.seed, 2 * i))
+    bootstrap(mut rng, f.x.rows, f.draws, f.w)
+}
+
+/// Questions about how a forest treats the data: `samples` for the rows that every tree draws, `weights` for the weights of the rows with those of their classes.
+pub fn ask(what: str, p: learn.param.Params, d: learn.data.Data) -> Vec<Vec<f64>> needs { std.tasks.Tasks } fails { orge.Error } {
+    let ignored: Vec<str> = []
+    let f = plan(p, d, mut ignored)?
+    if what == "weights" { return [if f.w.len() == 0 { Vec.filled<f64>(f.x.rows, 1.0) } else { f.w.clone() }] }
+    if !f.boot { return [[r.to_f64() for r in 0..f.x.rows] for _i in 0..p.count("n_estimators", 1)?] }
+    [[r.to_f64() for r in f.drawn(i)] for i in 0..p.count("n_estimators", 1)?]
+}
+
+/// `RandomForest*` and `ExtraTrees*`. The trees of `old` stay, and only the missing ones are grown.
+pub fn forest(p: learn.param.Params, d: learn.data.Data, old: Option<learn.model.Model>) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    let warnings: Vec<str> = []
+    let f = plan(p, d, mut warnings)?
+    let (count, oob, alpha) = (p.count("n_estimators", 1)?, p.flag("oob_score")?, p.num("ccp_alpha", 0.0)?)
+    if oob && !f.boot { fail orge.error("Out of bag estimation only available if bootstrap=True") }
+    let trees: Vec<learn.tree.Tree> = []
+    let kept: Vec<learn.model.Fact> = []
+    if old is .Some(o) { if o.body is .Trees(t) {
+        if o.features != f.x.cols || o.classes != f.classes || o.targets != d.targets { fail orge.error("the data does not fit the forest to continue") }
+        trees = t.trees.clone()
+        for a in o.facts { if a.name.starts_with("oob_") { kept.push(a.clone()) } }
+    } }
+    let done = trees.len()
+    if done > count { fail orge.error("n_estimators=$count must be larger or equal to len(estimators_)=$done when warm_start==True") }
+    if done == count { warnings.push("Warm-start fitting without increasing n_estimators does not fit new trees.") }
+    let total = if f.boot { f.draws.to_f64() } else if f.w.len() == 0 { f.x.rows.to_f64() } else { learn.la.sum(f.w) }
+    let s = settings(p, d, f.x, f.classes, f.best, total)?
+    let made = learn.la.tasks(count - done, true, { k => f.tree(s, done + k, alpha) })
+    for t in move made { match move t {
+        .Ok(v) => trees.push(v)
+        .Err(e) => fail e
+    } }
+    let m = learn.model.Model.new(p, d, .Trees(Trees { trees, categories: known(f.x) }))
+    m.classes = f.classes.clone()
+    m.warnings = warnings
+    if oob { if done == count && kept.len() > 0 { m.facts = kept } else { f.held(mut m, d)? } }
+    m
+}
+
+// Tree `i` is the one that a tree estimator with this `random_state` grows.
+pub fn tree_seed(seed: u64, i: u64) -> u64 { seed_of(seed, 2 * i + 1).to_u64() }
+
+priv fn Plan.tree(f: Plan, s: learn.grow.Settings, i: u64, alpha: f64) -> Result<learn.tree.Tree, orge.Error> {
+    let w = f.w.clone()
+    if f.boot {
+        w = Vec.filled<f64>(f.x.rows, 0.0)
+        let rows = f.drawn(i)
+        for r in rows { w[r.to_u64()] = w[r.to_u64()] + 1.0 }
+        if f.per_draw { f.balance(mut w) }
+    } else if w.len() == 0 { w = Vec.filled<f64>(f.x.rows, 1.0) }
+    let own = s.clone()
+    // The least weight of a leaf is a share of the weight of this tree's rows.
+    if f.per_draw && s.min_leaf_weight > 0.0 { own.min_leaf_weight = s.min_leaf_weight / f.draws.to_f64() * learn.la.sum(w) }
+    let t = learn.grow.grow(f.x, f.t, own, w, seed_of(tree_seed(f.seed, i), 0)) catch { e => return .Err(e) }
+    .Ok(if alpha > 0.0 { t.pruned(alpha) } else { t })
+}
+
+// Multiplies the counts of the drawn rows so that all classes among them weigh the same.
+priv fn Plan.balance(f: Plan, mut w: Vec<f64>) {
+    let (targets, counts) = (f.classes.len(), w.clone())
+    for t in 0..targets {
+        let sums = Vec.filled<f64>(f.classes[t].len(), 0.0)
+        for i in 0..w.len() {
+            let c = f.t.codes[i * targets + t].to_u64()
+            sums[c] = sums[c] + counts[i]
+        }
+        let present: f64 = 0.0
+        for s in sums { if s > 0.0 { present += 1.0 } }
+        for i in 0..w.len() {
+            let s = sums[f.t.codes[i * targets + t].to_u64()]
+            if s > 0.0 { w[i] = w[i] * f.draws.to_f64() / (present * s) }
+        }
+    }
+}
+
+// Predictions for each row by the trees that did not draw it.
+priv fn Plan.held(f: Plan, mut m: learn.model.Model, d: learn.data.Data) needs { learn.Work } fails { orge.Error } {
+    let .Trees(body) = m.body else { return }
+    let t = body.clone()
+    let leaves = learn.la.tasks(t.trees.len(), true, { i =>
+        let seen = Vec.filled<bool>(f.x.rows, false)
+        for r in f.drawn(i) { seen[r.to_u64()] = true }
+        let out: Vec<(u32, u32)> = []
+        let row = Vec.filled<f32>(f.x.cols, 0.0f32)
+        for r in 0..f.x.rows { if !seen[r] {
+            t.fill(d.x, r, mut row)
+            out.push((r.to_u32(), t.trees[i].leaf(row).to_u32()))
+        } }
+        out
+    })
+    let w = t.trees[0].width
+    let h = Held.of(f.x.rows, w)
+    for i in 0..leaves.len() { for e in leaves[i] { h.add(e.0.to_u64(), t.trees[i].value[e.1.to_u64() * w..(e.1.to_u64() + 1) * w]) } }
+    h.put(mut m, d.y, f.t.codes)?
+}
+
+// ---- Prediction ----
+
+/// Row `r` in single precision. A category that the training did not see counts as missing.
+pub fn Trees.fill(t: Trees, x: learn.data.Matrix, r: u64, mut out: Vec<f32>) {
+    if x.is_sparse() {
+        for j in 0..out.len() { out[j] = 0.0 }
+        let (at, v) = (x.row_indices(r), x.row_values(r))
+        for k in 0..at.len() { out[at[k].to_u64()] = v[k].to_f32() }
+    } else {
+        let v = x.row(r)
+        for j in 0..out.len() { out[j] = v[j].to_f32() }
+    }
+    for j in 0..t.categories.len() { if t.categories[j] > 0 {
+        if !(out[j] >= 0.0 && out[j] < t.categories[j].to_f32() && out[j] == out[j].floor()) { out[j] = std.f32.NAN }
+    } }
+}
+
+/// Refuses values that are infinite in single precision.
+pub fn require_single(x: learn.data.Matrix) fails { orge.Error } { if learn.la.largest(x.all()) >= TOO_LARGE { fail orge.error(LARGE.clone()) } }
+
+/// Whether no feature has categories.
+pub fn Trees.numbers(t: Trees) -> bool {
+    for c in t.categories { if c > 0 { return false } }
+    true
+}
+
+/// The rows from `first` on in single precision, as many as fit into `out`. False if a value is infinite or too large.
+pub fn Trees.fill_block(t: Trees, x: learn.data.Matrix, first: u64, mut out: Vec<f32>) -> bool {
+    let cols = x.cols()
+    if x.is_sparse() && t.numbers() {
+        std.slice.fill(mut out, 0.0f32)
+        let fine = true
+        for i in 0..out.len() / cols {
+            let (at, v) = (x.row_indices(first + i), x.row_values(first + i))
+            for k in 0..at.len() {
+                out[i * cols + at[k].to_u64()] = v[k].to_f32()
+                if v[k].abs() >= TOO_LARGE { fine = false }
+            }
+        }
+        return fine
+    }
+    if !t.numbers() {
+        // Categories that are not known become missing, so the numbers are looked at first.
+        let fine = true
+        let row = Vec.filled<f32>(cols, 0.0f32)
+        for i in 0..out.len() / cols {
+            if learn.la.largest(x.row(first + i)) >= TOO_LARGE { fine = false }
+            t.fill(x, first + i, mut row)
+            let _ = std.slice.copy_from(mut out[i * cols..(i + 1) * cols], row)
+        }
+        return fine
+    }
+    let v = x.all()[first * cols..first * cols + out.len()]
+    for i in 0..out.len() { out[i] = v[i].to_f32() }
+    learn.la.largest(v) < TOO_LARGE
+}
+
+const PART: u64 = 512
+
+/// What the first `count` trees say about one row, given its leaf in each tree: means of leaf values, votes between the classes, or a median.
+priv fn Trees.combine(t: Trees, leaves: [u32], count: u64, mut out: [f64]) {
+    match t.how {
+        .Mean => {
+            for i in 0..count {
+                let tree = t.trees.get_view(i) ?? continue
+                let at = leaves[i].to_u64() * tree.width
+                for c in 0..out.len() { out[c] += tree.value[at + c] }
+            }
+            for c in 0..out.len() { out[c] = out[c] / count.to_f64() }
+        }
+        .Vote => {
+            let sum: f64 = 0.0
+            for i in 0..count {
+                let tree = t.trees.get_view(i) ?? continue
+                let at = leaves[i].to_u64() * tree.width
+                let best = learn.model.largest(tree.value[at..at + tree.width])
+                let w = t.weights[i]
+                sum += w
+                for c in 0..out.len() { out[c] += if c == best { w } else { -w / (out.len() - 1).to_f64() } }
+            }
+            for c in 0..out.len() { out[c] = out[c] / sum }
+        }
+        .Median => {
+            let v: Vec<f64> = Vec.with_capacity(count)
+            for i in 0..count {
+                let tree = t.trees.get_view(i) ?? continue
+                v.push(tree.value[leaves[i].to_u64()])
+            }
+            out[0] = learn.stats.first_quantile(v, t.weights[0..count], 0.5)
+        }
+    }
+}
+
+pub fn Trees.width(t: Trees) -> u64 { t.trees[0].width }
+
+/// The importance of every feature: the mean over the trees, as shares.
+pub fn Trees.importances(t: Trees, features: u64) -> Vec<f64> {
+    let out = Vec.filled<f64>(features, 0.0)
+    for i in 0..t.trees.len() { if t.trees[i].nodes.len() > 1 { learn.la.axpy(mut out, if t.weights.len() > 0 { t.weights[i] } else { 1.0 }, t.trees[i].importances(features)) } }
+    let sum = learn.la.sum(out)
+    if sum > 0.0 { learn.la.scale(mut out, 1.0 / sum) }
+    out
+}
+
+/// Predictions of a model of trees; see [[learn.model.Model.predict]]. `apply` gives the leaf of every tree, `path` pairs of a row and a node on its way,
+/// where the nodes of all trees are numbered one after the other. `staged_` before a kind gives the results of the first tree, of the first two and so on.
+pub fn predict(m: learn.model.Model, t: Trees, x: learn.data.Matrix, kind: str) -> learn.model.Array needs { learn.Work } fails { orge.Error } {
+    let (n, count) = (x.rows(), t.trees.len())
+    if x.is_sparse() && x.has_nan() { fail orge.error("missing values are not supported in sparse data") }
+    if kind == "path" {
+        require_single(x)?
+        return path(t, x)?
+    }
+    let staged = kind.starts_with("staged_")
+    let what = if staged { kind[7..].clone() } else { kind.clone() }
+    let k = if kind == "apply" { count } else { shape_of(m, t, what)? }
+    let width = if staged { k * count } else { k }
+    let numbers = t.numbers()
+    let parts = learn.la.tasks((n + PART - 1) / PART, n * (count + x.cols()) > 100_000, { p =>
+        let rows = std.num.min(PART, n - p * PART)
+        let part = Vec.filled<f64>(rows * width, 0.0)
+        let (block, own, raw) = (Vec.filled<f32>(rows * x.cols(), 0.0f32), Vec.filled<u32>(rows, 0u32), Vec.filled<f64>(t.width(), 0.0))
+        if !t.fill_block(x, p * PART, mut block) {
+            let none: Vec<f64> = []
+            return (none, true)
+        }
+        // The leaf of every row in every tree.
+        let leaves = Vec.filled<u32>(rows * count, 0u32)
+        for j in 0..count {
+            let tree = t.trees.get_view(j) ?? continue
+            tree.leaves_of(block, x.cols(), numbers, mut own)
+            for i in 0..rows { leaves[i * count + j] = own[i] }
+        }
+        for i in 0..rows {
+            if kind == "apply" {
+                for j in 0..count { part[i * width + j] = leaves[i * count + j].to_f64() }
+                continue
+            }
+            for s in 0..if staged { count } else { 1 } {
+                std.slice.fill(mut raw, 0.0)
+                t.combine(leaves[i * count..(i + 1) * count], if staged { s + 1 } else { count }, mut raw)
+                finish(m, t, what, raw, mut part[i * width + s * k..i * width + (s + 1) * k])
+            }
+        }
+        (part, false)
+    })
+    let values: Vec<f64> = Vec.with_capacity(n * width)
+    for part in parts {
+        if part.1 { fail orge.error(LARGE.clone()) }
+        values.append_copy(part.0)
+    }
+    learn.model.Array { shape: if staged { [n, count, k] } else { [n, k] }, values }
+}
+
+priv fn shape_of(m: learn.model.Model, t: Trees, kind: str) -> u64 fails { orge.Error } {
+    let classes = m.classes.len() > 0
+    match kind {
+        "predict" => if classes { m.classes.len() } else { t.width() }
+        "proba" | "log_proba" => if classes { t.width() } else { fail learn.model.unknown(m, kind) }
+        "decision" => if t.how == .Vote { if t.width() == 2 { 1 } else { t.width() } } else { fail learn.model.unknown(m, kind) }
+        _ => fail learn.model.unknown(m, kind)
+    }
+}
+
+priv fn finish(m: learn.model.Model, t: Trees, kind: str, raw: [f64], mut out: [f64]) {
+    match kind {
+        "decision" => if raw.len() == 1 { out[0] = 0.0 } else if raw.len() == 2 { out[0] = raw[1] - raw[0] } else { let _ = std.slice.copy_from(mut out, raw) }
+        "predict" => {
+            if m.classes.len() == 0 {
+                let _ = std.slice.copy_from(mut out, raw)
+                return
+            }
+            let first: u64 = 0
+            for k in 0..m.classes.len() {
+                let n = m.classes[k].len()
+                out[k] = m.classes[k][learn.model.largest(raw[first..first + n])]
+                first += n
+            }
+        }
+        _ => {
+            if t.how == .Vote {
+                if raw.len() == 1 { out[0] = 1.0 } else {
+                    let s: Vec<f64> = [if raw.len() == 2 { v } else { v / (raw.len() - 1).to_f64() } for v in raw]
+                    learn.model.softmax(s, mut out)
+                }
+            } else { let _ = std.slice.copy_from(mut out, raw) }
+            if kind == "log_proba" { for c in 0..out.len() { out[c] = std.f64.ln(out[c]) } }
+        }
+    }
+}
+
+priv fn path(t: Trees, x: learn.data.Matrix) -> learn.model.Array fails { orge.Error } {
+    let out: Vec<f64> = []
+    let row = Vec.filled<f32>(x.cols(), 0.0f32)
+    for r in 0..x.rows() {
+        t.fill(x, r, mut row)
+        let first: u64 = 0
+        for tree in t.trees {
+            let i: u64 = 0
+            while true {
+                out.push(r.to_f64())
+                out.push((first + i).to_f64())
+                let n = tree.nodes[i]
+                if n.kind == .Leaf { break }
+                i = (if tree.goes_left(n, row[n.feature.to_u64()]) { n.left } else { n.right }).to_u64()
+            }
+            first += tree.nodes.len()
+        }
+    }
+    learn.model.Array { shape: [out.len() / 2, 2], values: out }
+}
+
+/// The fitted attributes of trees. The names after `tree_.` are those of scikit-learn's `Tree`; they belong to the first tree.
+pub fn fact(m: learn.model.Model, t: Trees, name: str) -> Option<learn.model.Array> {
+    if name == "feature_importances_" { return .Some(learn.model.Array { shape: [m.features], values: t.importances(m.features) }) }
+    if name == "trees" { return .Some(learn.model.Array { shape: [], values: [t.trees.len().to_f64()] }) }
+    if name == "random_state" {
+        let seed = m.params.count("random_state") catch { _ => return .None }
+        return .Some(learn.model.Array { shape: [], values: [seed.to_f64()] })
+    }
+    if !name.starts_with("tree_.") || t.trees.len() == 0 { return .None }
+    let tree = t.trees[0].clone()
+    let n = tree.nodes.len()
+    let list: Vec<f64> = match name[6..].clone() {
+        "children_left" => [child(d, d.left) for d in tree.nodes]
+        "children_right" => [child(d, d.right) for d in tree.nodes]
+        "feature" => [if d.kind == .Leaf { -2.0 } else { d.feature.to_f64() } for d in tree.nodes]
+        "threshold" => [if d.kind == .Number { d.threshold } else { -2.0 } for d in tree.nodes]
+        "missing_go_to_left" => [if d.missing_left { 1.0 } else { 0.0 } for d in tree.nodes]
+        // 0 for a threshold, 1 for a set of categories, 2 for a hash of the category.
+        "split_kind" => [if d.kind == .Set { 1.0 } else if d.kind == .Hash { 2.0 } else { 0.0 } for d in tree.nodes]
+        "split_extra" => [d.extra.to_f64() for d in tree.nodes]
+        "impurity" => tree.impurity
+        "n_node_samples" => tree.samples
+        "weighted_n_node_samples" => tree.weight
+        "value" => return .Some(learn.model.Array { shape: [n, tree.width], values: tree.value })
+        "importances" => return .Some(learn.model.Array { shape: [m.features], values: tree.importances(m.features, false) })
+        "max_depth" => return .Some(learn.model.Array { shape: [], values: [tree.depth.to_f64()] })
+        // 256 numbers, 0 or 1, for every set.
+        "sets" => return .Some(learn.model.Array { shape: [tree.sets.len(), 256], values: [if tree.sets[i / 256].has(i % 256) { 1.0 } else { 0.0 } for i in 0..tree.sets.len() * 256] })
+        _ => return .None
+    }
+    .Some(learn.model.Array { shape: [n], values: list })
+}
+
+priv fn child(d: learn.tree.Node, c: u32) -> f64 { if d.kind == .Leaf { -1.0 } else { c.to_f64() } }
+
+/// Tree `i` of a model as a model of its own.
+pub fn part(m: learn.model.Model, i: u64) -> learn.model.Model fails { orge.Error } {
+    let boosted = m.body is .Boosted(_)
+    let t = match m.body {
+        .Trees(own) => own.clone()
+        .Boosted(b) => b.trees.clone()
+        _ => fail orge.error("${m.params.estimator} has no trees")
+    }
+    if i >= t.trees.len() { fail orge.error("there is no tree $i") }
+    if boosted {
+        let one = learn.model.Model { params: learn.param.Params.of("DecisionTreeRegressor")?, features: m.features, feature_names: m.feature_names.clone(), targets: 1, body: .Trees(Trees { trees: [t.trees[i].clone()], categories: t.categories.clone() }) }
+        return one
+    }
+    let kind = if m.classes.len() > 0 { "Classifier" } else { "Regressor" }
+    let first = if m.params.estimator.starts_with("Extra") { "ExtraTree" } else { "DecisionTree" }
+    let p = if m.params.has("estimator") { m.params.inner("$first$kind")? } else { learn.param.Params.of("$first$kind")? }
+    p.set("random_state", "${tree_seed(m.params.count("random_state")?, i)}")?
+    learn.model.Model {
+        params: p, features: m.features, feature_names: m.feature_names.clone(), targets: m.targets, classes: m.classes.clone(), class_names: m.class_names.clone(),
+        body: .Trees(Trees { trees: [t.trees[i].clone()], categories: t.categories.clone() })
+    }
+}

@@ -1,0 +1,634 @@
+/// Models that take in one feature after another: least angle regression, the lasso along its path, and orthogonal matching pursuit.
+namespace learn.lars
+
+// ---- What the walks read ----
+
+/// Centred features, as columns or as the products of all pairs.
+pub struct Features {
+    n: u64
+    p: u64
+    /// The columns one after another; empty with a Gram matrix.
+    x: Vec<f64>
+    gram: Vec<f64>
+}
+
+pub fn Features.of(c: learn.centred.Centred, move gram: Vec<f64>) -> Features fails { orge.Error } {
+    let (n, p) = (c.rows(), c.cols())
+    if c.x.is_sparse() { fail orge.error("this estimator takes dense data only") }
+    if gram.len() != 0 { return Features { n, p, x: [], gram } }
+    let x = c.x.columns().values
+    if c.offset.len() != 0 { for j in 0..p { for i in 0..n { x[j * n + i] -= c.offset[j] } } }
+    Features { n, p, x, gram }
+}
+
+priv fn Features.product(f: Features, i: u64, j: u64) -> f64 {
+    if f.gram.len() != 0 { return f.gram[i * f.p + j] }
+    learn.la.dot(f.x[i * f.n..(i + 1) * f.n], f.x[j * f.n..(j + 1) * f.n])
+}
+
+// The sum of the columns in `list`, each times its number in `d`.
+priv fn Features.combine(f: Features, list: [u64], d: [f64]) -> Vec<f64> {
+    let v = Vec.filled<f64>(f.n, 0.0)
+    for k in 0..list.len() { learn.la.axpy(mut v, d[k], f.x[list[k] * f.n..(list[k] + 1) * f.n]) }
+    v
+}
+
+// The products of all columns with `v`.
+priv fn Features.against(f: Features, v: [f64]) -> Vec<f64> needs { learn.Work } {
+    let out = Vec.filled<f64>(f.p, 0.0)
+    learn.la.pieces(mut out, 64, f.x.len() > 500_000) { piece, mut some =>
+        for k in 0..some.len() { some[k] = learn.la.dot(f.x[(piece * 64 + k) * f.n..(piece * 64 + k + 1) * f.n], v) }
+    }
+    out
+}
+
+// The products of all columns with the combination of those in `list`.
+priv fn Features.along(f: Features, list: [u64], d: [f64]) -> Vec<f64> needs { learn.Work } {
+    if f.gram.len() == 0 { return f.against(f.combine(list, d)) }
+    let out = Vec.filled<f64>(f.p, 0.0)
+    for k in 0..list.len() { learn.la.axpy(mut out, d[k], f.gram[list[k] * f.p..(list[k] + 1) * f.p]) }
+    out
+}
+
+/// The lower triangular factor of the products of the chosen features, which gains and loses features one by one.
+priv struct Factor { rows: Vec<Vec<f64>> }
+
+// Adds a feature by its products with those before it and with itself. False, and no change, if it depends on them. The new pivot is at least `eps`.
+priv fn Factor.add(mut f: Factor, move products: Vec<f64>, own: f64, eps: f64) -> bool {
+    for i in 0..f.rows.len() { products[i] = (products[i] - learn.la.dot(f.rows[i][0..i], products[0..i])) / f.rows[i][i] }
+    let left = own - learn.la.square_sum(products)
+    let pivot = std.num.max(std.f64.sqrt(std.num.max(left, 0.0)), eps)
+    if !(pivot > 1.0e-7 * std.f64.sqrt(own)) || !pivot.is_finite() { return false }
+    products.push(pivot)
+    f.rows.push(products)
+    true
+}
+
+// Rotations bring the rows below the lost one back to triangular form.
+priv fn Factor.remove(mut f: Factor, at: u64) {
+    let _ = f.rows.remove(at) ?? []
+    let m = f.rows.len()
+    for j in at..m {
+        let (a, b) = (f.rows[j][j], f.rows[j][j + 1])
+        let r = std.f64.hypot(a, b)
+        for k in j..m {
+            let (x, y) = (f.rows[k][j], f.rows[k][j + 1])
+            f.rows[k][j] = (a * x + b * y) / r
+            f.rows[k][j + 1] = (a * y - b * x) / r
+        }
+        f.rows[j].truncate(j + 1)
+    }
+}
+
+priv fn Factor.solve(f: Factor, mut b: [f64]) {
+    let m = f.rows.len()
+    for i in 0..m { b[i] = (b[i] - learn.la.dot(f.rows[i][0..i], b[0..i])) / f.rows[i][i] }
+    let i = m
+    while i > 0 {
+        i -= 1
+        b[i] = b[i] / f.rows[i][i]
+        let v = b[i]
+        learn.la.axpy(mut b[0..i], -v, f.rows[i][0..i])
+    }
+}
+
+// ---- Least angle regression ----
+
+/// What to walk. With `lasso`, a feature leaves when its coefficient reaches zero, and the corners are lasso solutions. `positive` allows no negative coefficient and needs `lasso`.
+pub struct Walk { lasso: bool, positive: bool = false, max_iter: u64, alpha_min: f64 = 0.0, eps: f64 }
+
+/// The corners of a path from the largest penalty down: a row of coefficients for each, and the features in use at the end in the order in which they came.
+pub struct Corners { alphas: Vec<f64>, coefs: Vec<f64>, active: Vec<u64>, warnings: Vec<str> }
+
+/// Corners closer together than this share of the first correlation are rounding errors.
+const NOISE: f64 = 1.0e-10
+
+/// All chosen features have the same absolute correlation with the residuals, the level, and all others have less. A step moves the coefficients in the direction that keeps it so
+/// (Efron and others, "Least Angle Regression"), until another feature reaches the level or, for the lasso, a coefficient reaches zero. `xy` is `X'y`, and `n` turns levels into penalties.
+pub fn walk(f: Features, xy: [f64], n: f64, o: Walk) -> Corners needs { learn.Work } fails { orge.Error } {
+    if o.positive && !o.lasso { fail orge.error("Positive constraint not supported for 'lar' coding method.") }
+    let pull: Vec<f64> = std.slice.to_vec(xy)
+    let level: f64 = 0.0
+    for v in pull {
+        if !v.is_finite() { fail orge.error("the data are too large: their products are not finite") }
+        level = std.num.max(level, if o.positive { v } else { v.abs() })
+    }
+    // Correlations closer than `tie` are equal but for rounding errors.
+    let (end, noise, tie) = (o.alpha_min * n, NOISE * level, 1.0e-12 * level)
+    let w = Vec.filled<f64>(f.p, 0.0)
+    let out = Corners { alphas: [std.num.max(level, end) / n], coefs: w.clone(), active: [], warnings: [] }
+    if level <= end { return out }
+    let (list, signs, factor): (Vec<u64>, Vec<f64>, Factor) = ([], [], Factor { rows: [] })
+    let used = Vec.filled<bool>(f.p, false)
+    // Features that depend on the chosen ones, and those that left at this corner.
+    let (banned, left) = (Vec.filled<bool>(f.p, false), Vec.filled<bool>(f.p, false))
+    for step in 1..o.max_iter + 1 {
+        for j in 0..f.p {
+            let size = if o.positive { pull[j] } else { pull[j].abs() }
+            if used[j] || banned[j] || left[j] || !(level - size <= tie) { continue }
+            if !factor.add([f.product(i, j) for i in list], f.product(j, j), o.eps) {
+                banned[j] = true
+                if out.warnings.len() == 0 {
+                    out.warnings.push("Regressors in active set degenerate. Dropping a regressor, after ${step - 1} iterations, i.e. alpha=${level / n}, with an active set of ${list.len()} regressors. Reduce max_iter or increase eps parameters.")
+                }
+                continue
+            }
+            used[j] = true
+            list.push(j)
+            signs.push(if pull[j] < 0.0 { -1.0 } else { 1.0 })
+        }
+        let d = signs.clone()
+        factor.solve(mut d)
+        if o.lasso {
+            // Of several features that arrive together, some may have to wait: their coefficients would start with the wrong sign.
+            loop {
+                let wrong: Option<u64> = .None
+                for k in 0..list.len() { if w[list[k]] == 0.0 && d[k] * signs[k] < 0.0 { wrong = .Some(k) } }
+                let .Some(k) = wrong else { break }
+                let j = leave(mut list, mut signs, mut factor, k)
+                used[j] = false
+                left[j] = true
+                d = signs.clone()
+                factor.solve(mut d)
+            }
+        }
+        if list.len() == 0 { break }
+        let a = f.along(list, d)
+        // The level falls by the length of the step.
+        let (by, last) = (level - end, true)
+        for j in 0..f.p {
+            if used[j] || banned[j] { continue }
+            for side in [1.0f64, -1.0] {
+                let closing = 1.0 - side * a[j]
+                if !(closing > 0.0) || (side < 0.0 && o.positive) { continue }
+                let g = std.num.max(level - side * pull[j], 0.0) / closing
+                // A feature that just left is still at the level, and falls below it now.
+                if g < by && !(left[j] && level - side * pull[j] <= tie) {
+                    by = g
+                    last = false
+                }
+            }
+        }
+        if level - by <= end + noise {
+            by = level - end
+            last = true
+        }
+        let leaving: Vec<u64> = []
+        if o.lasso { for k in 0..list.len() {
+            let z = -w[list[k]] / d[k]
+            if !(z > 0.0 && z <= by) { continue }
+            if z < by { leaving.clear() }
+            by = z
+            leaving.push(k)
+            last = false
+        } }
+        level -= by
+        for j in 0..f.p {
+            pull[j] -= by * a[j]
+            left[j] = false
+        }
+        for k in 0..list.len() {
+            let v = w[list[k]] + by * d[k]
+            if !v.is_finite() { fail orge.error("the coefficients are not finite: the features depend on each other") }
+            w[list[k]] = v
+            pull[list[k]] = signs[k] * level
+        }
+        leaving.reverse()
+        for k in leaving {
+            let j = leave(mut list, mut signs, mut factor, k)
+            w[j] = 0.0
+            used[j] = false
+            left[j] = true
+        }
+        // What depended on a feature that left may be of use now.
+        if leaving.len() != 0 { for j in 0..f.p { banned[j] = false } }
+        out.alphas.push(if last { o.alpha_min } else { level / n })
+        learn.la.append(mut out.coefs, w)
+        if last { break }
+    }
+    out.active = list
+    out
+}
+
+// Takes out the feature at place `k` and gives its number.
+priv fn leave(mut list: Vec<u64>, mut signs: Vec<f64>, mut factor: Factor, k: u64) -> u64 {
+    let _ = signs.remove(k) ?? 0.0
+    factor.remove(k)
+    list.remove(k) ?? 0
+}
+
+priv fn walk_of(p: learn.param.Params, max_iter: u64, alpha_min: f64) -> Walk fails { orge.Error } {
+    if alpha_min.is_infinite() { fail orge.error("${p.estimator}: alpha must be finite") }
+    Walk { lasso: p.estimator.starts_with("Lasso"), positive: p.has("positive") && p.flag("positive")?, max_iter, alpha_min, eps: p.num("eps", 0.0)? }
+}
+
+// The steps that the parameters allow.
+priv fn most(p: learn.param.Params) -> u64 fails { orge.Error } { if p.has("n_nonzero_coefs") { p.count("n_nonzero_coefs", 1)? } else { p.count("max_iter", 0, 500)? } }
+
+/// `Lars` and `LassoLars`.
+pub fn least_angle(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    let y = d.y.clone()
+    if !p.is_none("jitter") {
+        let (size, rng) = (p.num("jitter", 0.0)?, orge.num.Mt19937.new(p.count("random_state")?.to_u32()))
+        if size.is_infinite() { fail orge.error("${p.estimator}: jitter must be finite") }
+        for i in 0..d.x.rows() {
+            let by = size * rng.unit_f64()
+            for t in 0..d.targets { y[i * d.targets + t] += by }
+        }
+    }
+    along_path(p, d, y, if p.has("alpha") { p.num("alpha", 0.0)? } else { 0.0 }, p.flag("fit_path")?)?
+}
+
+// Facts of several targets have the number of the target behind their names, because the paths have different lengths.
+priv fn along_path(p: learn.param.Params, d: learn.data.Data, y: [f64], alpha: f64, keep: bool) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    d.x.require_finite()?
+    let o = walk_of(p, most(p)?, alpha)?
+    let c = learn.centred.make(d.x, y, d.targets, [], p.flag("fit_intercept")?)?
+    let warnings: Vec<str> = []
+    let f = Features.of(c, learn.cd.gram(p, c, mut warnings)?)?
+    let xy = c.cross()
+    let (coef, steps, facts): (Vec<f64>, Vec<f64>, Vec<learn.model.Fact>) = ([], [], [])
+    for t in 0..d.targets {
+        let r = walk(f, xy[t * f.p..(t + 1) * f.p], f.n.to_f64(), o)?
+        let k = r.alphas.len()
+        let tail = if d.targets == 1 { "" } else { ".$t" }
+        learn.la.append(mut coef, r.coefs[(k - 1) * f.p..k * f.p])
+        steps.push((k - 1).to_f64())
+        if keep {
+            facts.push(learn.model.Fact { name: "alphas_$tail", value: learn.model.Array { shape: [k], values: r.alphas.clone() } })
+            facts.push(learn.model.Fact { name: "active_$tail", value: learn.model.Array { shape: [r.active.len()], values: [j.to_f64() for j in r.active] } })
+            facts.push(learn.model.Fact { name: "coef_path_$tail", value: learn.model.Array { shape: [f.p, k], values: learn.la.transpose(r.coefs, k, f.p) } })
+        } else { facts.push(learn.model.Fact { name: "alphas_$tail", value: learn.model.Array { shape: [1], values: [r.alphas[k - 1]] } }) }
+        for w in r.warnings { warnings.push(w.clone()) }
+    }
+    let b = c.intercepts(coef)
+    let m = learn.model.regression(p, d, coef, b)
+    m.facts = facts
+    m.put("n_iter_", if d.targets == 1 { [] } else { [d.targets] }, steps)
+    m.warnings = warnings
+    m
+}
+
+/// `lars_path`, and `lars_path_gram` with `X'X` as the features and `X'y` as the target. Without intercept.
+/// Facts: `alphas`, `active`, `coefs` (features, corners).
+pub fn whole_path(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    d.x.require_finite()?
+    if d.targets != 1 { fail orge.error("${p.estimator} takes one target") }
+    let o = Walk {
+        lasso: p.choice("method", "lar lasso")? == "lasso", positive: p.flag("positive")?, max_iter: p.count("max_iter", 0, 500)?, alpha_min: p.num("alpha_min", 0.0)?, eps: p.num("eps", 0.0)?,
+    }
+    if o.alpha_min.is_infinite() { fail orge.error("alpha_min must be finite") }
+    let warnings: Vec<str> = []
+    let r = Corners { alphas: [], coefs: [], active: [], warnings: [] }
+    if p.has("n_samples") { r = walk(square(d)?, d.y, p.count("n_samples", 1)?.to_f64(), o)? } else {
+        let c = learn.centred.make(d.x, d.y, 1, [], false)?
+        let f = Features.of(c, learn.cd.gram(p, c, mut warnings)?)?
+        r = walk(f, c.cross(), f.n.to_f64(), o)?
+    }
+    let (k, q) = (r.alphas.len(), d.x.cols())
+    let m = learn.model.regression(p, d, std.slice.to_vec(r.coefs[(k - 1) * q..k * q]), [0.0])
+    m.put("alphas", [k], r.alphas.clone())
+    m.put("active", [r.active.len()], [j.to_f64() for j in r.active])
+    m.put("coefs", [q, k], learn.la.transpose(r.coefs, k, q))
+    warnings.append_cloned(r.warnings)
+    m.warnings = warnings
+    m
+}
+
+// Data that are a Gram matrix.
+priv fn square(d: learn.data.Data) -> Features fails { orge.Error } {
+    let p = d.x.cols()
+    if d.x.is_sparse() { fail orge.error("the Gram matrix must be dense") }
+    if d.x.rows() != p { fail orge.error("The shapes of the inputs Gram and Xy do not match.") }
+    Features { n: 0, p, x: [], gram: std.slice.to_vec(d.x.all()) }
+}
+
+// One fold: the penalties at the corners, the mean squared residual on the rows left out at each, and the mean product of the residuals at neighbouring corners.
+priv struct Tried { alphas: Vec<f64>, squares: Vec<f64>, mixed: Vec<f64>, warnings: Vec<str>, failure: Option<orge.Error> = .None }
+
+// Folds run in parallel, where only our own kernels may be used.
+priv fn fold_alone(p: learn.param.Params, d: learn.data.Data, f: learn.folds.Fold, o: Walk) -> Tried needs { std.tasks.Tasks } fails { orge.Error } {
+    provide { learn.la.Math.Own } { try_fold(p, d, f, o)? }
+}
+
+priv fn try_fold(p: learn.param.Params, d: learn.data.Data, f: learn.folds.Fold, o: Walk) -> Tried needs { learn.Work } fails { orge.Error } {
+    let (part, held) = (d.select(f.train), d.select(f.held))
+    let c = learn.centred.make(part.x, part.y, 1, [], p.flag("fit_intercept")?)?
+    let out = Tried { alphas: [], squares: [], mixed: [], warnings: [] }
+    let x = Features.of(c, learn.cd.gram(p, c, mut out.warnings)?)?
+    let r = walk(x, c.cross(), x.n.to_f64(), o)?
+    let (k, n) = (r.alphas.len(), held.x.rows())
+    let b: Vec<f64> = []
+    for a in 0..k { b.append_copy(c.intercepts(r.coefs[a * x.p..(a + 1) * x.p])) }
+    let guess = held.x.scores(r.coefs, b, k)
+    for a in 0..k {
+        let (own, next) = (0.0f64, 0.0f64)
+        for i in 0..n {
+            let e = guess[i * k + a] - held.y[i]
+            own += e * e
+            if a + 1 < k { next += e * (guess[i * k + a + 1] - held.y[i]) }
+        }
+        out.squares.push(own / n.to_f64())
+        out.mixed.push(next / n.to_f64())
+    }
+    out.alphas = r.alphas.clone()
+    out.warnings.append_cloned(r.warnings)
+    out
+}
+
+// The mean squared error at any penalty: between two corners the residuals change along a line.
+priv fn Tried.at(t: Tried, alpha: f64) -> f64 {
+    let after = std.slice.partition_point(t.alphas, { a => a > alpha })
+    if after == 0 { return t.squares[0] }
+    if after == t.alphas.len() { return t.squares[after - 1] }
+    let s = (t.alphas[after - 1] - alpha) / (t.alphas[after - 1] - t.alphas[after])
+    std.num.max(0.0, (1.0 - s) * (1.0 - s) * t.squares[after - 1] + 2.0 * s * (1.0 - s) * t.mixed[after - 1] + s * s * t.squares[after])
+}
+
+/// `LarsCV` and `LassoLarsCV`: the penalty with the smallest error over the folds, among the corners of all folds.
+pub fn cross_validated(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    d.x.require_finite()?
+    if d.targets != 1 { fail orge.error("${p.estimator} takes one target") }
+    let o = walk_of(p, most(p)?, 0.0)?
+    let limit = p.count("max_n_alphas", 1, 1000)?
+    let (q, warnings): (learn.param.Params, Vec<str>) = (p.clone(), [])
+    if p.text("precompute").contains(",") {
+        warnings.push("Parameter \"precompute\" cannot be an array in ${p.estimator}. Automatically switch to \"auto\" instead.")
+        q.set("precompute", "auto")?
+    }
+    let folds = learn.folds.make(p.text("cv"), d, false)?
+    let tried = learn.la.tasks(folds.len(), true, { i =>
+        provide { std.tasks.Tasks.Deterministic } {
+            try { fold_alone(q, d, folds[i], o)? } catch { e => Tried { alphas: [], squares: [], mixed: [], warnings: [], failure: .Some(e) } }
+        }
+    })
+    let every: Vec<f64> = []
+    for t in tried {
+        if t.failure is .Some(e) { fail e.clone() }
+        learn.la.append(mut every, t.alphas)
+        if warnings.len() == 0 { for w in t.warnings { warnings.push(w.clone()) } }
+    }
+    std.slice.sort_f64(mut every)
+    every.dedup()
+    let stride = std.num.max(1, every.len() / limit)
+    let alphas: Vec<f64> = [every[i] for i in 0..every.len() if i % stride == 0]
+    let (errors, best): (Vec<f64>, (f64, f64)) = ([], (std.f64.INFINITY, alphas[0]))
+    for a in alphas {
+        let sum: f64 = 0.0
+        for t in tried {
+            let e = t.at(a)
+            errors.push(e)
+            sum += e
+        }
+        if sum < best.0 { best = (sum, a) }
+    }
+    let m = along_path(q, d, d.y, best.1, true)?
+    m.params = p.clone()
+    m.put_number("alpha_", best.1)
+    m.put("mse_path_", [alphas.len(), folds.len()], errors)
+    m.put("cv_alphas_", [alphas.len()], alphas)
+    warnings.append_cloned(m.warnings)
+    m.warnings = warnings
+    m
+}
+
+/// `LassoLarsIC`: the corner with the best information criterion, where a corner has as many degrees of freedom as coefficients.
+pub fn by_criterion(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    d.x.require_finite()?
+    if d.targets != 1 { fail orge.error("${p.estimator} takes one target") }
+    let price = if p.choice("criterion", "aic bic")? == "aic" { 2.0 } else { std.f64.ln(d.x.rows().to_f64()) }
+    let intercept = p.flag("fit_intercept")?
+    let c = learn.centred.make(d.x, d.y, 1, [], intercept)?
+    let warnings: Vec<str> = []
+    let f = Features.of(c, learn.cd.gram(p, c, mut warnings)?)?
+    let r = walk(f, c.cross(), f.n.to_f64(), walk_of(p, most(p)?, 0.0)?)?
+    let noise: f64 = 0.0
+    if p.is_none("noise_variance") {
+        let taken = f.p + if intercept { 1 } else { 0 }
+        if f.n <= taken {
+            fail orge.error("You are using ${p.estimator} in the case where the number of samples is smaller than the number of features. In this setting, getting a good estimate for the variance of the noise is not possible. Provide an estimate of the noise variance in the constructor.")
+        }
+        let w = if p.flag("positive")? { learn.least.nonnegative(c.gram(), c.cross(), f.p) } else { learn.least.solve(c, f.n.to_f64() * std.f64.EPSILON).coef }
+        noise = squares_left(c, w) / (f.n - taken).to_f64()
+    } else { noise = p.num("noise_variance", 0.0)? }
+    // A perfect fit has no noise.
+    let floor = std.num.max(noise, 1.0e-300)
+    let k = r.alphas.len()
+    let (values, best): (Vec<f64>, u64) = ([], 0u64)
+    for a in 0..k {
+        let w = r.coefs[a * f.p..(a + 1) * f.p]
+        let free: f64 = 0.0
+        for v in w { if v.abs() > std.f64.EPSILON { free += 1.0 } }
+        values.push(f.n.to_f64() * std.f64.ln(std.f64.TAU * floor) + squares_left(c, w) / floor + price * free)
+        if values[a] < values[best] { best = a }
+    }
+    let coef: Vec<f64> = std.slice.to_vec(r.coefs[best * f.p..(best + 1) * f.p])
+    let b = c.intercepts(coef)
+    let m = learn.model.regression(p, d, coef, b)
+    m.put_number("alpha_", r.alphas[best])
+    m.put_number("noise_variance_", noise)
+    m.put_number("n_iter_", (k - 1).to_f64())
+    m.put("criterion_", [k], values)
+    m.put("alphas_", [k], r.alphas.clone())
+    warnings.append_cloned(r.warnings)
+    m.warnings = warnings
+    m
+}
+
+priv fn squares_left(c: learn.centred.Centred, w: [f64]) -> f64 needs { learn.Work } {
+    let r = c.times(w)
+    learn.la.axpy(mut r, -1.0, c.y)
+    learn.la.square_sum(r)
+}
+
+// ---- Orthogonal matching pursuit ----
+
+const PREMATURE: str = "Orthogonal matching pursuit ended prematurely due to linear dependence in the dictionary. The requested precision might not have been met."
+
+/// When to stop: at a number of features, or as soon as the squared residuals add up to `tol`.
+pub struct Aim { atoms: u64, tol: Option<f64> }
+
+/// The coefficients at the end; with `keep`, those after every feature too, a row for each.
+priv struct Pursued { coef: Vec<f64>, path: Vec<f64>, atoms: u64, early: bool }
+
+// Takes the feature with the largest product with the residuals, then fits all chosen ones again, and so on. `y` is needed without a Gram matrix, `yy` is its square.
+priv fn pursue(f: Features, xy: [f64], y: [f64], yy: f64, aim: Aim, keep: bool) -> Pursued needs { learn.Work } fails { orge.Error } {
+    let pull: Vec<f64> = std.slice.to_vec(xy)
+    let most = if aim.tol is .Some(_) { f.p } else { aim.atoms }
+    let (list, factor): (Vec<u64>, Factor) = ([], Factor { rows: [] })
+    let used = Vec.filled<bool>(f.p, false)
+    let out = Pursued { coef: Vec.filled<f64>(f.p, 0.0), path: [], atoms: 0, early: true }
+    let first: f64 = 0.0
+    while list.len() < most {
+        let (best, size) = (0u64, 0.0f64)
+        for j in 0..f.p {
+            if pull[j].is_nan() || pull[j].is_infinite() { fail orge.error("the data are too large: their products are not finite") }
+            if !used[j] && pull[j].abs() > size {
+                best = j
+                size = pull[j].abs()
+            }
+        }
+        if list.len() == 0 { first = size }
+        // Nothing but rounding errors is left, or the best feature depends on the others.
+        if size <= 1.0e-10 * first || !factor.add([f.product(i, best) for i in list], f.product(best, best), 0.0) { return out }
+        used[best] = true
+        list.push(best)
+        let w: Vec<f64> = [xy[j] for j in list]
+        factor.solve(mut w)
+        for k in 0..list.len() { out.coef[list[k]] = w[k] }
+        out.atoms = list.len()
+        if keep { learn.la.append(mut out.path, out.coef) }
+        let left = yy
+        if f.gram.len() == 0 {
+            let r = f.combine(list, w)
+            for i in 0..f.n { r[i] = y[i] - r[i] }
+            left = learn.la.square_sum(r)
+            pull = f.against(r)
+        } else {
+            pull = f.along(list, w)
+            for j in 0..f.p { pull[j] = xy[j] - pull[j] }
+            for k in 0..list.len() { left -= w[k] * xy[list[k]] }
+        }
+        if aim.tol is .Some(tol) { if left <= tol {
+            out.early = false
+            return out
+        } }
+    }
+    out.early = aim.tol is .Some(_)
+    out
+}
+
+priv fn aim_of(p: learn.param.Params, features: u64) -> Aim fails { orge.Error } {
+    if !p.is_none("tol") { return Aim { atoms: features, tol: .Some(p.num("tol", 0.0)?) } }
+    let atoms = p.count("n_nonzero_coefs", 1, std.num.max(features / 10, 1))?
+    if atoms > features { fail orge.error("The number of atoms cannot be more than the number of features") }
+    Aim { atoms, tol: .None }
+}
+
+// Every target by itself. `squares` has `y'y` of every target.
+priv fn pursue_all(f: Features, xy: [f64], y: [f64], squares: [f64], aim: Aim, keep: bool) -> Vec<Pursued> needs { learn.Work } fails { orge.Error } {
+    let out: Vec<Pursued> = []
+    for t in 0..squares.len() {
+        let own: [f64] = if y.len() == 0 { y } else { y[t * f.n..(t + 1) * f.n] }
+        out.push(pursue(f, xy[t * f.p..(t + 1) * f.p], own, squares[t], aim, keep)?)
+    }
+    out
+}
+
+priv fn joined(all: Vec<Pursued>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for r in all { learn.la.append(mut out, r.coef) }
+    out
+}
+
+priv fn pursued(p: learn.param.Params, d: learn.data.Data, all: Vec<Pursued>, move intercepts: Vec<f64>) -> learn.model.Model {
+    let m = learn.model.regression(p, d, joined(all), intercepts)
+    m.put("n_iter_", if all.len() == 1 { [] } else { [all.len()] }, [r.atoms.to_f64() for r in all])
+    for r in all { if r.early && m.warnings.len() == 0 { m.warnings.push(PREMATURE.clone()) } }
+    m
+}
+
+priv fn squares_of(y: [f64], n: u64, targets: u64) -> Vec<f64> { [learn.la.square_sum(y[t * n..(t + 1) * n]) for t in 0..targets] }
+
+/// `OrthogonalMatchingPursuit`.
+pub fn matching_pursuit(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    d.x.require_finite()?
+    let aim = aim_of(p, d.x.cols())?
+    let c = learn.centred.make(d.x, d.y, d.targets, [], p.flag("fit_intercept")?)?
+    let warnings: Vec<str> = []
+    let f = Features.of(c, learn.cd.gram(p, c, mut warnings)?)?
+    let all = pursue_all(f, c.cross(), c.y, squares_of(c.y, f.n, d.targets), aim, false)?
+    let m = pursued(p, d, all, c.intercepts(joined(all)))
+    if aim.tol is .None { m.put_number("n_nonzero_coefs_", aim.atoms.to_f64()) }
+    m
+}
+
+/// `orthogonal_mp`, and `orthogonal_mp_gram` with `X'X` as the features, `X'y` as the targets and `y'y` as the parameter `norms_squared`. Without intercept.
+/// With `return_path`, the fact `path` has the coefficients after every feature (targets, features, steps), as many steps as all targets have.
+pub fn whole_pursuit(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    d.x.require_finite()?
+    let keep = p.flag("return_path")?
+    let (q, aim) = (d.x.cols(), aim_of(p, d.x.cols())?)
+    if p.has("norms_squared") {
+        let squares = p.nums("norms_squared")?
+        if squares.len() == 0 {
+            if aim.tol is .Some(_) { fail orge.error("Gram OMP needs the precomputed norms in order to evaluate the error sum of squares.") }
+            squares = Vec.filled<f64>(d.targets, 0.0)
+        }
+        if squares.len() != d.targets { fail orge.error("there are ${squares.len()} norms for ${d.targets} targets") }
+        return with_path(p, d, pursue_all(square(d)?, learn.la.transpose(d.y, q, d.targets), [], squares, aim, keep)?, keep)
+    }
+    let c = learn.centred.make(d.x, d.y, d.targets, [], false)?
+    let warnings: Vec<str> = []
+    let f = Features.of(c, learn.cd.gram(p, c, mut warnings)?)?
+    with_path(p, d, pursue_all(f, c.cross(), c.y, squares_of(c.y, f.n, d.targets), aim, keep)?, keep)
+}
+
+priv fn with_path(p: learn.param.Params, d: learn.data.Data, all: Vec<Pursued>, keep: bool) -> learn.model.Model {
+    let m = pursued(p, d, all, Vec.filled<f64>(d.targets, 0.0))
+    if !keep { return m }
+    let (q, steps) = (d.x.cols(), all[0].atoms)
+    for r in all { steps = std.num.min(steps, r.atoms) }
+    let values: Vec<f64> = []
+    for r in all { values.append_copy(learn.la.transpose(r.path[0..steps * q], steps, q)) }
+    m.put("path", [all.len(), q, steps], values)
+    m
+}
+
+/// `OrthogonalMatchingPursuitCV`: the number of features with the smallest error over the folds.
+pub fn matching_pursuit_cv(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    d.x.require_finite()?
+    if d.targets != 1 { fail orge.error("${p.estimator} takes one target") }
+    let q = d.x.cols()
+    let asked = p.count("max_iter")?
+    let atoms = if asked == 0 { std.num.min(std.num.max(q / 10, 5), q) } else { asked }
+    if atoms > q { fail orge.error("The number of atoms cannot be more than the number of features") }
+    let intercept = p.flag("fit_intercept")?
+    let folds = learn.folds.make(p.text("cv"), d, false)?
+    let tried = learn.la.tasks(folds.len(), true, { i =>
+        provide { std.tasks.Tasks.Deterministic } {
+            try { sizes_alone(d, folds[i], atoms, intercept)? } catch { e => Sizes { errors: [], early: false, failure: .Some(e) } }
+        }
+    })
+    // Only as many features as every fold could take.
+    let common = atoms
+    for t in tried {
+        if t.failure is .Some(e) { fail e.clone() }
+        common = std.num.min(common, t.errors.len())
+    }
+    let best = (std.f64.INFINITY, 1u64)
+    for k in 0..common {
+        let sum: f64 = 0.0
+        for t in tried { sum += t.errors[k] }
+        if sum < best.0 { best = (sum, k + 1) }
+    }
+    let one = learn.param.Params.of("OrthogonalMatchingPursuit")?
+    one.set("n_nonzero_coefs", "${best.1}")?
+    one.set("fit_intercept", p.text("fit_intercept"))?
+    let m = matching_pursuit(one, d)?
+    m.params = p.clone()
+    for t in tried { if t.early && m.warnings.len() == 0 { m.warnings.push(PREMATURE.clone()) } }
+    m
+}
+
+priv struct Sizes { errors: Vec<f64>, early: bool, failure: Option<orge.Error> = .None }
+
+// Folds run in parallel, where only our own kernels may be used.
+priv fn sizes_alone(d: learn.data.Data, fold: learn.folds.Fold, atoms: u64, intercept: bool) -> Sizes needs { std.tasks.Tasks } fails { orge.Error } {
+    provide { learn.la.Math.Own } { errors_by_size(d, fold, atoms, intercept)? }
+}
+
+priv fn errors_by_size(d: learn.data.Data, fold: learn.folds.Fold, atoms: u64, intercept: bool) -> Sizes needs { learn.Work } fails { orge.Error } {
+    let (part, held) = (d.select(fold.train), d.select(fold.held))
+    let c = learn.centred.make(part.x, part.y, 1, [], intercept)?
+    let f = Features.of(c, [])?
+    let r = pursue(f, c.cross(), c.y, learn.la.square_sum(c.y), Aim { atoms, tol: .None }, true)?
+    let errors: Vec<f64> = []
+    for k in 0..r.atoms {
+        let w = r.path[k * f.p..(k + 1) * f.p]
+        let guess = held.x.scores(w, c.intercepts(w), 1)
+        learn.la.axpy(mut guess, -1.0, held.y)
+        errors.push(learn.la.square_sum(guess) / held.y.len().to_f64())
+    }
+    Sizes { errors, early: r.early }
+}

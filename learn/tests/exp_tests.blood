@@ -1,0 +1,29 @@
+namespace learn.exp_tests
+
+test "four numbers at once equal the functions for one" {
+    let rng = orge.num.Mt19937.new(3)
+    let worst: f64 = 0.0
+    for i in 0..20000u64 {
+        let size = [1.0e-9f64, 0.1, 1.0, 10.0, 40.0, 700.0][i % 6]
+        let x: [f64; 4] = [size * (2.0 * rng.unit_f64() - 1.0), size * (2.0 * rng.unit_f64() - 1.0), -size, size]
+        let v = std.simd.f64x4.from_array(x)
+        assert learn.exp.fits(v)
+        let e = std.simd.f64x4.to_array(learn.exp.exp4(v))
+        let (l, p, q) = learn.exp.logistic4(v)
+        let (l, p, q) = (std.simd.f64x4.to_array(l), std.simd.f64x4.to_array(p), std.simd.f64x4.to_array(q))
+        for k in 0..4 {
+            for pair in [(e[k], std.f64.exp(x[k])), (l[k], learn.glm.softplus(x[k])), (p[k], learn.model.sigmoid(x[k])), (q[k], learn.model.sigmoid(-x[k]))] {
+                worst = std.num.max(worst, (pair.0 - pair.1).abs() / pair.1)
+            }
+        }
+    }
+    assert worst < 1.0e-15
+}
+
+test "numbers that are too large or not numbers do not fit" {
+    for bad in [701.0f64, -701.0, std.f64.NAN, std.f64.INFINITY, -std.f64.INFINITY] { for at in 0..4 {
+        let x: [f64; 4] = [0.0, 1.0, 2.0, 3.0]
+        x[at] = bad
+        assert !learn.exp.fits(std.simd.f64x4.from_array(x))
+    } }
+}

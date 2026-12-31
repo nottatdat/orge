@@ -1,0 +1,119 @@
+/// Folds for cross-validation, the same as scikit-learn's where nothing is shuffled.
+namespace learn.folds
+
+pub struct Fold { train: Vec<u32>, held: Vec<u32> }
+
+/// The folds that `cv` describes: `None` for 5, or a number. Classes are spread evenly over the folds if `stratified`.
+pub fn make(cv: str, d: learn.data.Data, stratified: bool) -> Vec<Fold> fails { orge.Error } {
+    if d.folds.len() != 0 { return d.folds.clone() }
+    let k = if cv == "None" { 5u64 } else { std.num.parse_u64(cv) catch { _ => fail orge.error("cv must be a number of folds, not `$cv`") } }
+    if stratified && d.targets == 1 { return by_class(d.y, k)? }
+    plain(d.x.rows(), k)?
+}
+
+/// Consecutive folds, or random ones with a seed.
+pub fn plain(n: u64, k: u64, shuffle: Option<u32> = .None) -> Vec<Fold> fails { orge.Error } {
+    check(n, k)?
+    let ids: Vec<u32> = [i.to_u32() for i in 0..n]
+    if shuffle is .Some(seed) {
+        let rng = orge.num.Mt19937.new(seed)
+        rng.shuffle(mut ids)
+    }
+    let of = Vec.filled<u32>(n, 0u32)
+    let at: u64 = 0
+    for f in 0..k { for _i in 0..n / k + if f < n % k { 1u64 } else { 0u64 } {
+        of[ids[at].to_u64()] = f.to_u32()
+        at += 1
+    } }
+    split(of, k)
+}
+
+priv fn check(n: u64, k: u64) fails { orge.Error } {
+    if k < 2 { fail orge.error("cross-validation needs at least 2 folds, not $k") }
+    if k > n { fail orge.error("Cannot have number of splits n_splits=$k greater than the number of samples: n_samples=$n.") }
+}
+
+/// Folds with about the same share of every class, by scikit-learn's rule.
+pub fn by_class(y: [f64], k: u64, shuffle: Option<u32> = .None) -> Vec<Fold> fails { orge.Error } {
+    let n = y.len()
+    check(n, k)?
+    let (codes, classes) = learn.data.encode(y, 1, 0)
+    // Classes are numbered by their first appearance.
+    let rank = Vec.filled<u32>(classes.len(), 0xffff_ffffu32)
+    let known: u32 = 0
+    let counts = Vec.filled<u64>(classes.len(), 0u64)
+    for c in codes {
+        if rank[c.to_u64()] == 0xffff_ffff {
+            rank[c.to_u64()] = known
+            known += 1
+        }
+        counts[rank[c.to_u64()].to_u64()] += 1
+    }
+    let most: u64 = 0
+    for c in counts { most = std.num.max(most, c) }
+    if most < k { fail orge.error("n_splits=$k cannot be greater than the number of members in each class.") }
+    // Fold f gets the rows f, f + k, ... of the labels in ascending order.
+    let share = Vec.filled<u64>(k * classes.len(), 0u64)
+    let at: u64 = 0
+    for c in 0..classes.len() { for _i in 0..counts[c] {
+        share[at % k * classes.len() + c] += 1
+        at += 1
+    } }
+    let waiting: Vec<Vec<u32>> = []
+    for c in 0..classes.len() {
+        let list: Vec<u32> = []
+        // From the back, because the list is emptied from its end.
+        for i in 0..k { for _j in 0..share[(k - 1 - i) * classes.len() + c] { list.push((k - 1 - i).to_u32()) } }
+        if shuffle is .Some(seed) {
+            let rng = orge.num.Mt19937.new(seed ^ c.to_u32())
+            rng.shuffle(mut list)
+        }
+        waiting.push(list)
+    }
+    let of: Vec<u32> = []
+    for c in codes { of.push(waiting[rank[c.to_u64()].to_u64()].try_pop() ?? 0) }
+    split(of, k)
+}
+
+priv fn split(of: Vec<u32>, k: u64) -> Vec<Fold> {
+    let out: Vec<Fold> = []
+    for f in 0..k { out.push(Fold { train: [i.to_u32() for i in 0..of.len() if of[i] != f], held: [i.to_u32() for i in 0..of.len() if of[i] == f] }) }
+    out
+}
+
+/// Holds out `wanted` random rows of `n`. With several groups, every group has about the same share of them.
+pub fn hold_out(n: u64, wanted: u64, groups: Vec<u32>, count: u64, mut rng: orge.num.Mt19937) -> Fold fails { orge.Error } {
+    let ids: Vec<u32> = [i.to_u32() for i in 0..n]
+    rng.shuffle(mut ids)
+    let left = Vec.filled<u64>(count, 0u64)
+    if count == 1 { left[0] = wanted } else {
+        let sizes = Vec.filled<u64>(count, 0u64)
+        for g in groups { sizes[g.to_u64()] += 1 }
+        for g in 0..count { if sizes[g] < 2 { fail orge.error("The least populated classes in y have only ${sizes[g]} member. The minimum number of groups for any class cannot be less than 2. Classes with too few members are: [$g.0]") } }
+        if wanted < count || n - wanted < count { fail orge.error("The train_size = ${n - wanted} and the test_size = $wanted must both be at least the number of classes = $count") }
+        let given: u64 = 0
+        let rest = Vec.filled<f64>(count, 0.0)
+        for k in 0..count {
+            let exact = sizes[k].to_f64() * wanted.to_f64() / n.to_f64()
+            left[k] = exact.floor().to_u64()
+            rest[k] = left[k].to_f64() - exact
+            given += left[k]
+        }
+        // The largest remainders get one more.
+        for k in learn.stats.order(rest) { if given < wanted {
+            left[k.to_u64()] += 1
+            given += 1
+        } }
+    }
+    let out = Fold { train: [], held: [] }
+    for i in ids {
+        let g = if count == 1 { 0u64 } else { groups[i.to_u64()].to_u64() }
+        if left[g] > 0 {
+            left[g] -= 1
+            out.held.push(i)
+        } else { out.train.push(i) }
+    }
+    out.train.sort()
+    out.held.sort()
+    out
+}

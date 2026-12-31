@@ -1,0 +1,131 @@
+namespace learn.glm_tests
+
+fn data(n: u64, p: u64, classes: u64, seed: u32, sparse: bool = false) -> learn.data.Data fails { orge.Error } {
+    let rng = orge.num.Mt19937.new(seed)
+    let x: Vec<f64> = [if rng.unit_f64() < 0.4 { 0.0 } else { rng.unit_f64() * 2.0 - 1.0 } for _i in 0..n * p]
+    let y: Vec<f64> = []
+    for i in 0..n {
+        let v = x[i * p] * 1.5 - x[i * p + 1] + rng.unit_f64() * 2.0 - 1.0
+        y.push(if classes == 0 { std.f64.exp(v) } else { std.num.clamp((v + 1.5) / 3.0 * classes.to_f64(), 0.0, classes.to_f64() - 0.5).floor() })
+    }
+    let m = learn.data.Matrix.dense(x, n, p)?
+    if sparse {
+        let (ptr, idx, val): (Vec<u64>, Vec<u32>, Vec<f64>) = ([0], [], [])
+        for i in 0..n {
+            for j in 0..p { if m.row(i)[j] != 0.0 {
+                idx.push(j.to_u32())
+                val.push(m.row(i)[j])
+            } }
+            ptr.push(val.len())
+        }
+        m = learn.data.Matrix.csr(ptr, idx, val, p)?
+    }
+    learn.data.Data { x: m, y }
+}
+
+fn params(name: str, set: Vec<(str, str)>) -> learn.param.Params fails { orge.Error } {
+    let p = learn.param.Params.of(name)?
+    for s in set { p.set(s.0, s.1)? }
+    p
+}
+
+fn coef(m: learn.model.Model) -> Vec<f64> fails { orge.Error } {
+    let out = m.numbers("coef_")?
+    out.append_copy(m.numbers("intercept_")?)
+    out
+}
+
+fn close(a: [f64], b: [f64], by: f64) {
+    assert a.len() == b.len()
+    for i in 0..a.len() { assert (a[i] - b[i]).abs() <= by * (1.0 + b[i].abs()) }
+}
+
+test "gradients of all families equal finite differences" {
+    provide { std.tasks.PoolTasks, learn.la.Math.Own } {
+        let families: Vec<(learn.glm.Family, u64)> = [(.Binomial, 2), (.Multinomial, 3), (.Log(0.0), 0), (.Log(1.0), 0), (.Log(1.5), 0), (.Log(2.0), 0), (.Log(3.0), 0), (.Same(0.0), 0), (.Same(1.0), 0), (.Same(1.5), 0), (.Same(2.0), 0), (.Same(-1.0), 0)]
+        for (family, classes) in families {
+            let d = data(25, 3, classes, 11)?
+            let k = if classes == 3 { 3u64 } else { 1u64 }
+            let q = learn.glm.Glm { x: d.x, y: d.y.clone(), s: Vec.filled<f64>(25, 0.04), family, outputs: k, intercept: true, l1: 0.0, l2: 0.3 }
+            let w: Vec<f64> = [if i < 3 * k { 0.1 * (i % 4).to_f64() - 0.1 } else { 1.0 + 0.2 * i.to_f64() } for i in 0..4 * k]
+            let g = q.slope(w)
+            for i in 0..w.len() {
+                let (a, b) = (w.clone(), w.clone())
+                a[i] = a[i] + 1.0e-5
+                b[i] = b[i] - 1.0e-5
+                close([(q.objective(a) - q.objective(b)) / 2.0e-5], [g[i]], 1.0e-7)
+            }
+        }
+    }
+}
+
+test "all logistic solvers reach the same optimum" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+        for classes in [2u64, 3u64] { for sparse in [false, true] {
+            let d = data(60, 4, classes, 5, sparse)?
+            d.weights = [1.0 + (i % 3).to_f64() for i in 0..60]
+            for ratio in ["0.0", "0.6", "1.0"] {
+                let solvers: Vec<str> = if ratio == "0.0" { ["lbfgs", "newton-cg", "newton-cholesky", "newton-cd", "newton-cd-gram", "sag", "saga"] } else { ["newton-cd", "newton-cd-gram", "saga"] }
+                let first: Vec<f64> = []
+                for s in solvers {
+                    let m = learn.fit(params("LogisticRegression", [("solver", s.clone()), ("l1_ratio", ratio.clone()), ("alpha", "2.0"), ("tol", if s.starts_with("sag") { "1e-10" } else { "1e-9" }), ("max_iter", "20000")])?, d)?
+                    let w = coef(m)?
+                    if first.len() == 0 { first = w.clone() }
+                    close(w, first, 2.0e-6)
+                }
+            }
+        } }
+    } }
+}
+
+test "logistic regression meets its optimality conditions" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+        for classes in [2u64, 4u64] {
+            let d = data(80, 6, classes, 9)?
+            let w = coef(learn.fit(params("LogisticRegression", [("l1_ratio", "0.5"), ("alpha", "3.0"), ("tol", "1e-10")])?, d)?)?
+            let k = if classes == 2 { 1u64 } else { classes }
+            let q = learn.glm.Glm {
+                x: d.x, y: d.y.clone(), s: Vec.filled<f64>(80, 1.0 / 80.0), family: if classes == 2 { .Binomial } else { .Multinomial }, outputs: k, intercept: true, l1: 1.5 / 80.0, l2: 1.5 / 80.0,
+            }
+            assert q.optimality(w) <= 1.0e-10
+        }
+    } }
+}
+
+test "weights act like repeated rows for generalized linear models" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(1), learn.la.Math.Own } {
+        for name in ["PoissonRegressor", "GammaRegressor", "TweedieRegressor", "LogisticRegression"] {
+            let d = data(30, 3, if name == "LogisticRegression" { 2 } else { 0 }, 21)?
+            let rows: Vec<u32> = [i.to_u32() for i in 0..30]
+            for i in 0..10 { rows.push(i.to_u32()) }
+            let twice = d.select(rows)
+            let heavy = d.around(d.x.same())
+            heavy.weights = [if i < 10 { 2.0 } else { 1.0 } for i in 0..30]
+            let p = params(name, [("tol", "1e-10"), ("max_iter", "1000")])?
+            close(coef(learn.fit(p, heavy)?)?, coef(learn.fit(p, twice)?)?, 1.0e-7)
+        }
+    } }
+}
+
+test "generalized linear models do not depend on the number of threads" {
+    let first: Vec<f64> = []
+    for t in [1u64, 2u64, 3u64] {
+        provide { std.tasks.PoolTasks } { provide { orge.Threads(t), learn.la.Math.Own } {
+            let w = coef(learn.fit(params("LogisticRegression", [("alpha", "0.1")])?, data(9000, 8, 3, 2)?)?)?
+            if first.len() == 0 { first = w.clone() }
+            for i in 0..w.len() { assert w[i] == first[i] }
+        } }
+    }
+}
+
+test "invalid targets of generalized linear models are refused" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(1), learn.la.Math.Own } {
+        let d = data(10, 2, 0, 3)?
+        d.y[2] = 0.0
+        assert(try { learn.fit(params("GammaRegressor", [])?, d)?; false } catch { _ => true })
+        d.y[2] = -1.0
+        assert(try { learn.fit(params("PoissonRegressor", [])?, d)?; false } catch { _ => true })
+        d.y = Vec.filled<f64>(10, 1.0)
+        assert(try { learn.fit(params("LogisticRegression", [])?, d)?; false } catch { _ => true })
+    } }
+}

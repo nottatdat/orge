@@ -1,0 +1,221 @@
+/// The `orge-learn` command.
+namespace orge_learn_cli
+
+const HELP: str = "orge-learn: linear models, decision trees and forests
+
+usage: orge-learn COMMAND key=value ...
+
+commands
+  train       train a model: estimator=NAME data=FILE label=COLUMN model=OUT [parameters]
+  predict     predict with a model: model=FILE data=FILE [kind=predict|proba|log_proba|decision|apply|std] [out=FILE]
+  score       score a model on data: model=FILE data=FILE label=COLUMN [scoring=NAME]
+  cv          cross-validate: estimator=NAME data=FILE label=COLUMN [folds=5] [scoring=NAME] [parameters]
+              with grid.PARAMETER=a|b|c, every combination is tried; model=OUT then saves the best one, trained on all data
+  show        print the fitted attributes of a model, or one of them: model=FILE [name=coef_]
+  rules       print a tree as text: model=FILE [tree=0]
+  estimators  list the estimators with their parameters and defaults
+  help        print this text
+
+data: .csv, otherwise LibSVM text
+  label=NAME      target column by name or number from 0; several with commas. Text in it means class names
+  weight=NAME     column with row weights
+  ignore=A,B      columns to leave out
+  header=auto     yes, no or auto
+  delimiter=,     one character, or tab
+  cols=N          for LibSVM: the number of features
+  one_based=1     for LibSVM: features are counted from 1
+
+parameters are those of scikit-learn, such as alpha=0.1 or max_depth=4. estimator__max_depth=2 reaches the estimator inside another one.
+  inner=NAME      the estimator inside bagging, AdaBoost or RANSAC
+  scale=1         train linear models on features with mean 0 and variance 1; the model is for the features as they are
+  threads=N       at most N threads"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, learn.la.Math.Own } {
+        run(std.os.args()) catch { e => {
+            std.sys.Stdio.eprintln("orge-learn: ${e.message}")
+            1
+        } }
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") catch { _ => {} } }
+
+priv fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { orge.Error } { std.sys.Fs.read(path) catch { _ => fail orge.error("cannot read `$path`") } }
+
+priv fn save(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { orge.Error } { std.sys.Fs.write_atomic(path, data) catch { _ => fail orge.error("cannot write `$path`") } }
+
+priv struct Job {
+    estimator: str = ""
+    data: str = ""
+    model: str = ""
+    out: str = ""
+    kind: str = "predict"
+    name: str = ""
+    scoring: str = "None"
+    folds: str = "5"
+    tree: str = "0"
+    cols: str = "0"
+    one_based: bool = false
+    scale: bool = false
+    threads: str = "0"
+    layout: learn.table.Layout = learn.table.Layout {}
+    // Parameters of the estimator, and those of the grid.
+    given: Vec<(str, str)> = []
+    axes: Vec<learn.search.Axis> = []
+}
+
+priv fn yes(key: str, value: str) -> bool fails { orge.Error } { if value == "1" { true } else if value == "0" { false } else { fail orge.error("$key must be 0 or 1") } }
+
+priv fn whole(key: str, value: str) -> u64 fails { orge.Error } { std.num.parse_u64(value) catch { _ => fail orge.error("$key must be a whole number, not `$value`") } }
+
+priv fn Job.set(mut j: Job, key: str, value: str) fails { orge.Error } {
+    match key {
+        "estimator" => j.estimator = value.clone()
+        "data" => j.data = value.clone()
+        "model" => j.model = value.clone()
+        "out" => j.out = value.clone()
+        "kind" => j.kind = value.clone()
+        "name" => j.name = value.clone()
+        "scoring" => j.scoring = value.clone()
+        "folds" => j.folds = value.clone()
+        "tree" => j.tree = value.clone()
+        "cols" => j.cols = value.clone()
+        "threads" => j.threads = value.clone()
+        "one_based" => j.one_based = yes(key, value)?
+        "scale" => j.scale = yes(key, value)?
+        "label" => j.layout.label = value.clone()
+        "weight" => j.layout.weight = value.clone()
+        "ignore" => j.layout.ignore = value.clone()
+        "header" => j.layout.header = value.clone()
+        "delimiter" => j.layout.delimiter = if value == "tab" { "\t" } else { value.clone() }
+        "inner" => j.given.push(("estimator", value.clone()))
+        _ => if key.starts_with("grid.") { j.axes.push(learn.search.Axis { name: key[5..].clone(), values: [v.clone() for v in value.split("|")] }) } else { j.given.push((key.clone(), value.clone())) }
+    }
+}
+
+priv fn Job.params(j: Job) -> learn.param.Params fails { orge.Error } {
+    if j.estimator.len() == 0 { fail orge.error("no estimator given: use estimator=NAME") }
+    let p = learn.param.Params.of(j.estimator)?
+    for (k, v) in j.given { p.set(k, v)? }
+    // `scoring` is also a parameter of the estimators that cross-validate by themselves.
+    if j.scoring != "None" && p.has("scoring") { p.set("scoring", j.scoring)? }
+    p
+}
+
+priv fn Job.load(j: Job, need_label: bool) -> learn.data.Data needs { std.sys.Fs } fails { orge.Error } {
+    if j.data.len() == 0 { fail orge.error("no data given: use data=FILE") }
+    let bytes = read(j.data)?
+    if !j.data.ends_with(".csv") { return learn.table.read_libsvm(bytes, whole("cols", j.cols)?, j.one_based)? }
+    if need_label && j.layout.label.len() == 0 { fail orge.error("no target given: use label=COLUMN") }
+    learn.table.read_csv(bytes.to_str() catch { _ => fail orge.error("`${j.data}` is not a text file") }, j.layout)?
+}
+
+priv fn Job.open(j: Job) -> learn.model.Model needs { std.sys.Fs } fails { orge.Error } {
+    if j.model.len() == 0 { fail orge.error("no model given: use model=FILE") }
+    learn.file.read(read(j.model)?)?
+}
+
+priv fn Job.fit(j: Job, p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work, std.sys.Stdio } fails { orge.Error } {
+    let m = if j.scale { learn.search.fit_scaled(p, d)? } else { learn.fit(p, d)? }
+    for w in m.warnings { std.sys.Stdio.eprintln("warning: $w") }
+    m
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, learn.Work } fails { orge.Error } {
+    if args.len() < 1 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+        say(HELP)
+        return if args.len() < 1 { 2 } else { 0 }
+    }
+    let j = Job {}
+    for i in 1..args.len() {
+        let eq = args[i].find("=") ?? fail orge.error("expected key=value, found `${args[i]}`")
+        j.set(args[i][0..eq].clone(), args[i][eq + 1..].clone())?
+    }
+    let threads = whole("threads", j.threads)?
+    if threads > 0 { provide { orge.Threads(threads), learn.la.Math.Own } { command(args[0], j)? } } else { command(args[0], j)? }
+    0
+}
+
+priv fn command(name: str, j: Job) needs { std.sys.Fs, std.sys.Stdio, learn.Work } fails { orge.Error } {
+    if name != "train" && name != "cv" { for (k, _) in j.given { fail orge.error("unknown argument `$k`") } }
+    if name != "cv" && j.axes.len() > 0 { fail orge.error("grid. works with cv only") }
+    match name {
+        "train" => train(j)?
+        "predict" => predict(j)?
+        "score" => {
+            let m = j.open()?
+            say("${learn.score(m, learn.table.matched(m, j.load(true)?)?, j.scoring)?}")
+        }
+        "cv" => cv(j)?
+        "show" => show(j)?
+        "rules" => {
+            let m = j.open()?
+            std.sys.Stdio.write_out(learn.export.rules(learn.forest.part(m, whole("tree", j.tree)?)?)?) catch { _ => {} }
+        }
+        "estimators" => for line in learn.registry.TABLE.split("\n") { if line.trim().len() > 0 { say(line.trim()) } }
+        _ => fail orge.error("unknown command `$name`; `orge-learn help` lists the commands")
+    }
+}
+
+priv fn train(j: Job) needs { std.sys.Fs, std.sys.Stdio, learn.Work } fails { orge.Error } {
+    let p = j.params()?
+    if j.model.len() == 0 { fail orge.error("no place for the model given: use model=FILE") }
+    let d = j.load(true)?
+    let m = j.fit(p, d)?
+    save(j.model, learn.file.write(m))?
+    say("score on the training data: ${learn.score(m, d)?}")
+}
+
+priv fn predict(j: Job) needs { std.sys.Fs, std.sys.Stdio, learn.Work } fails { orge.Error } {
+    let m = j.open()?
+    let d = j.load(false)?
+    // Targets in the data are not used, and may be classes that the model does not know.
+    d.class_names = []
+    let a = m.predict(learn.table.matched(m, d)?.x, j.kind)?
+    let (rows, out) = (a.shape[0], "")
+    let width = a.values.len() / std.num.max(1, rows)
+    let names = j.kind == "predict" && m.is_classifier()
+    for r in 0..rows {
+        for c in 0..width {
+            if c > 0 { out.push(",") }
+            let v = a.values[r * width + c]
+            out.push(if names { learn.model.label(m, v) } else { "$v" })
+        }
+        out.push("\n")
+    }
+    if j.out.len() > 0 { save(j.out, std.bytes.of_str(out))? } else { std.sys.Stdio.write_out(out) catch { _ => {} } }
+}
+
+priv fn cv(j: Job) needs { std.sys.Fs, std.sys.Stdio, learn.Work } fails { orge.Error } {
+    let p = j.params()?
+    let d = j.load(true)?
+    d.check()?
+    let classifier = p.estimator.contains("Classifier") || p.estimator.starts_with("LogisticRegression") || p.estimator == "Perceptron"
+    let folds = learn.folds.make(j.folds, d, classifier)?
+    let s = learn.search.grid(p, j.axes, d, folds, j.scoring, j.scale)?
+    for i in 0..s.points.len() {
+        let v = s.scores[i]
+        let mean = learn.la.sum(v) / v.len().to_f64()
+        let square: f64 = 0.0
+        for x in v { square += (x - mean) * (x - mean) }
+        let point = ""
+        for a in j.axes { point.push("${a.name}=${s.points[i].text(a.name)} ") }
+        say("${point}mean=$mean std=${std.f64.sqrt(square / v.len().to_f64())}${if i == s.best && s.points.len() > 1 { " best" } else { "" }}")
+    }
+    if j.model.len() > 0 { save(j.model, learn.file.write(j.fit(s.points[s.best], d)?))? }
+}
+
+priv fn show(j: Job) needs { std.sys.Fs, std.sys.Stdio, learn.Work } fails { orge.Error } {
+    let m = j.open()?
+    if j.name.len() == 0 {
+        say(m.params.estimator)
+        for line in m.params.show().split("\n") { if line.len() > 0 { say("  $line") } }
+    }
+    let names: Vec<str> = if j.name.len() > 0 { [j.name.clone()] } else { m.fact_names() }
+    for name in names {
+        let a = m.fact(name) ?? fail orge.error("the model has no $name")
+        // Long arrays only if asked for.
+        if j.name.len() == 0 && a.values.len() > 20 { say("$name: shape ${a.shape}") } else { say("$name: ${a.values}") }
+    }
+}

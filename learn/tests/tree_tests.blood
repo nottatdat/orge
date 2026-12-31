@@ -1,0 +1,331 @@
+/// Decision trees and forests. The ideas of the tests marked with (sk) are from scikit-learn's test suite.
+namespace learn.tree_tests
+
+priv fn table(mut rng: orge.num.Mt19937, n: u64, p: u64, steps: u64) -> Vec<f64> { [(rng.unit_f64() * steps.to_f64()).floor() / 4.0 for _i in 0..n * p] }
+
+priv fn params(name: str, lines: str) -> learn.param.Params fails { orge.Error } { learn.param.Params.read(name, lines)? }
+
+priv fn fit(name: str, lines: str, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } { learn.fit(params(name, lines)?, d)? }
+
+priv fn ask(m: learn.model.Model, x: learn.data.Matrix, kind: str) -> Vec<f64> needs { learn.Work } fails { orge.Error } { m.predict(x, kind)?.values.clone() }
+
+priv fn only(m: learn.model.Model) -> learn.tree.Tree fails { orge.Error } {
+    match m.body {
+        .Trees(t) => t.trees[0].clone()
+        _ => fail orge.error("not a tree")
+    }
+}
+
+priv fn close(a: [f64], b: [f64], tol: f64) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !((a[i] - b[i]).abs() <= tol) { return false } }
+    true
+}
+
+// The impurity of the leaves, weighted.
+priv fn loss(t: learn.tree.Tree) -> f64 {
+    let s: f64 = 0.0
+    for i in 0..t.nodes.len() { if t.nodes[i].kind == .Leaf { s += t.weight[i] * t.impurity[i] } }
+    s
+}
+
+// The least squared error of a split by trying all of them, with `min_leaf` rows on each side.
+priv fn best_by_hand(x: [f64], y: [f64], n: u64, p: u64, min_leaf: u64) -> f64 {
+    let best = std.f64.INFINITY
+    for j in 0..p { for c in 0..n {
+        let at = x[c * p + j]
+        let (l, r): (Vec<f64>, Vec<f64>) = ([], [])
+        for i in 0..n { if x[i * p + j] <= at { l.push(y[i]) } else { r.push(y[i]) } }
+        if l.len() < min_leaf || r.len() < min_leaf { continue }
+        let e: f64 = 0.0
+        for side in [l, r] {
+            let m = learn.la.sum(side) / side.len().to_f64()
+            for v in side { e += (v - m) * (v - m) }
+        }
+        best = std.num.min(best, e)
+    } }
+    best
+}
+
+test "a split of depth 1 is the best of all" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+    let rng = orge.num.Mt19937.new(3)
+    for round in 0..20 {
+        let (n, p) = (30u64, 3u64)
+        let x = table(mut rng, n, p, 12)
+        let y: Vec<f64> = [rng.unit_f64() + x[i * p] for i in 0..n]
+        let leaf = round % 4 + 1
+        let d = learn.data.Data { x: learn.data.Matrix.dense(x.clone(), n, p)?, y: y.clone() }
+        let t = only(fit("DecisionTreeRegressor", "max_depth=1\nmin_samples_leaf=$leaf", d)?)?
+        assert (loss(t) - best_by_hand(x, y, n, p, leaf)).abs() < 1.0e-9
+    }
+    } }
+}
+
+test "weights are repeated rows, and rows of weight 0 are absent" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+    let rng = orge.num.Mt19937.new(5)
+    let (n, p) = (60u64, 3u64)
+    let x = table(mut rng, n, p, 1000000)
+    let w: Vec<f64> = [rng.below_eq(3).to_f64() for _i in 0..n]
+    for name in ["DecisionTreeRegressor", "DecisionTreeClassifier"] {
+        for criterion in (if name == "DecisionTreeRegressor" { "squared_error absolute_error poisson" } else { "gini entropy" }).split(" ") {
+            let y: Vec<f64> = [if name == "DecisionTreeRegressor" { rng.unit_f64() } else { rng.below_eq(2).to_f64() } for _i in 0..n]
+            let rows: Vec<u32> = []
+            for i in 0..n { for _k in 0..w[i].to_u64() { rows.push(i.to_u32()) } }
+            let d = learn.data.Data { x: learn.data.Matrix.dense(x.clone(), n, p)?, y }
+            let repeated = d.select(rows)
+            let heavy = d.around(d.x.same())
+            heavy.weights = w.clone()
+            let (a, b) = (only(fit(name, "criterion=$criterion\nmin_weight_fraction_leaf=0.1", heavy)?)?, only(fit(name, "criterion=$criterion\nmin_weight_fraction_leaf=0.1", repeated)?)?)
+            assert a.nodes.len() == b.nodes.len()
+            for i in 0..a.nodes.len() { assert a.nodes[i].feature == b.nodes[i].feature && a.nodes[i].threshold == b.nodes[i].threshold }
+            assert close(a.value, b.value, 1.0e-12) && close(a.weight, b.weight, 1.0e-9)
+        }
+    }
+    } }
+}
+
+test "sparse data gives the tree of dense data" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+    let rng = orge.num.Mt19937.new(8)
+    let (n, p) = (80u64, 4u64)
+    let x: Vec<f64> = [if rng.below_eq(2) == 0 { rng.unit_f64() - 0.5 } else { 0.0 } for _i in 0..n * p]
+    let (ptr, idx, val): (Vec<u64>, Vec<u32>, Vec<f64>) = ([0], [], [])
+    for i in 0..n {
+        for j in 0..p { if x[i * p + j] != 0.0 {
+            idx.push(j.to_u32())
+            val.push(x[i * p + j])
+        } }
+        ptr.push(idx.len())
+    }
+    // The sums for the zeros of a sparse column come from subtraction. With these targets and weights all sums are exact, so equally good splits stay equally good.
+    let y: Vec<f64> = [rng.below_eq(1023).to_f64() / 1024.0 for _i in 0..n]
+    let dense = learn.data.Data { x: learn.data.Matrix.dense(x, n, p)?, y: y.clone() }
+    let sparse = learn.data.Data { x: learn.data.Matrix.csr(ptr, idx, val, p)?, y }
+    for weighted in [false, true] {
+        if weighted {
+            dense.weights = [(rng.below_eq(3) + 1).to_f64() for _i in 0..n]
+            sparse.weights = dense.weights.clone()
+        }
+        for lines in ["", "criterion=absolute_error", "criterion=poisson\nmin_samples_leaf=3", "splitter=random", "max_leaf_nodes=9", "min_samples_leaf=7", "max_features=2\nmin_weight_fraction_leaf=0.05"] {
+            let (a, b) = (only(fit("DecisionTreeRegressor", lines, dense)?)?, only(fit("DecisionTreeRegressor", lines, sparse)?)?)
+            std.test.assert_eq(lines, a.nodes.len(), b.nodes.len())
+            for i in 0..a.nodes.len() { assert a.nodes[i].feature == b.nodes[i].feature && a.nodes[i].threshold == b.nodes[i].threshold && a.nodes[i].missing_left == b.nodes[i].missing_left }
+            assert close(a.value, b.value, 0.0) && close(a.samples, b.samples, 0.0)
+        }
+    }
+    // Classes: whole numbers are exact anyway.
+    dense.y = [(v * 3.0).floor() for v in dense.y]
+    sparse.y = dense.y.clone()
+    for lines in ["", "criterion=entropy\nmin_samples_leaf=3", "splitter=random\nmax_leaf_nodes=9"] {
+        let (a, b) = (only(fit("DecisionTreeClassifier", lines, dense)?)?, only(fit("DecisionTreeClassifier", lines, sparse)?)?)
+        for i in 0..a.nodes.len() { assert a.nodes[i].feature == b.nodes[i].feature && a.nodes[i].threshold == b.nodes[i].threshold }
+        assert close(a.value, b.value, 0.0)
+    }
+    } }
+}
+
+test "both ways to grow give equally good trees" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+    let rng = orge.num.Mt19937.new(13)
+    let (n, p) = (120u64, 4u64)
+    let d = learn.data.Data { x: learn.data.Matrix.dense(table(mut rng, n, p, 1000), n, p)?, y: [rng.below_eq(1).to_f64() for _i in 0..n] }
+    let (a, b) = (only(fit("DecisionTreeClassifier", "min_samples_leaf=4", d)?)?, only(fit("DecisionTreeClassifier", "min_samples_leaf=4\nmax_leaf_nodes=120", d)?)?)
+    assert a.leaves() == b.leaves() && (loss(a) - loss(b)).abs() < 1.0e-9
+    // The first splits are those with the largest gain.
+    let last = std.f64.INFINITY
+    for k in 2..12 {
+        let e = loss(only(fit("DecisionTreeClassifier", "min_samples_leaf=4\nmax_leaf_nodes=$k", d)?)?)
+        assert e <= last
+        last = e
+    }
+    } }
+}
+
+test "pruning removes the subtrees that are not worth their leaves" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+    let rng = orge.num.Mt19937.new(21)
+    let (n, p) = (150u64, 3u64)
+    let d = learn.data.Data { x: learn.data.Matrix.dense(table(mut rng, n, p, 1000), n, p)?, y: [rng.unit_f64() for _i in 0..n] }
+    let whole = only(fit("DecisionTreeRegressor", "", d)?)?
+    let path = learn.forest.pruning_path(params("DecisionTreeRegressor", "")?, d)?
+    for i in 1..path.alphas.len() { assert path.alphas[i] >= path.alphas[i - 1] - 1.0e-15 && path.impurities[i] >= path.impurities[i - 1] - 1.0e-12 }
+    for i in [3u64, path.alphas.len() / 2, path.alphas.len() - 2] {
+        let alpha = (path.alphas[i] + path.alphas[i + 1]) / 2.0
+        let t = only(fit("DecisionTreeRegressor", "ccp_alpha=$alpha", d)?)?
+        t.check(p)?
+        assert (loss(t) / n.to_f64() - path.impurities[i]).abs() < 1.0e-12
+        // No other subtree of the path is better for this penalty.
+        let cost = loss(t) / n.to_f64() + alpha * t.leaves().to_f64()
+        for k in 0..path.alphas.len() - 1 {
+            let u = whole.pruned(path.alphas[k])
+            assert cost <= loss(u) / n.to_f64() + alpha * u.leaves().to_f64() + 1.0e-12
+        }
+    }
+    } }
+}
+
+test "missing values go where the loss is least" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+    let nan = std.f64.NAN
+    let d = learn.data.Data { x: learn.data.Matrix.dense([nan, 2.0, nan, 4.0, 5.0, 6.0], 6, 1)?, y: [1.0, 5.0, 1.0, 1.1, 1.0, 1.1] }
+    let m = fit("DecisionTreeRegressor", "", d)?
+    assert close(ask(m, d.x, "predict")?, d.y, 1.0e-12)
+    // Only the lack of a value tells the targets apart.
+    let e = learn.data.Data { x: learn.data.Matrix.dense([nan, 3.0, nan, 3.0], 4, 1)?, y: [0.0, 1.0, 0.0, 1.0] }
+    assert close(ask(fit("DecisionTreeClassifier", "", e)?, e.x, "predict")?, e.y, 0.0)
+    } }
+}
+
+test "monotone trees never fall in a rising feature (sk)" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+    let rng = orge.num.Mt19937.new(34)
+    let (n, p) = (300u64, 2u64)
+    let x: Vec<f64> = [rng.unit_f64() for _i in 0..n * p]
+    let y: Vec<f64> = [if rng.unit_f64() < 0.5 + 0.3 * std.f64.sin(9.0 * x[2 * i]) + 0.2 * x[2 * i + 1] { 1.0 } else { 0.0 } for i in 0..n]
+    let d = learn.data.Data { x: learn.data.Matrix.dense(x, n, p)?, y }
+    for name in ["DecisionTreeRegressor", "DecisionTreeClassifier", "ExtraTreesRegressor", "RandomForestClassifier"] {
+        for lines in ["monotonic_cst=1,-1", "monotonic_cst=1,-1\nmax_leaf_nodes=20"] {
+            let m = fit(name, lines, d)?
+            let classes = m.is_classifier()
+            for other in [0.1f64, 0.5, 0.9] {
+                let (up, down): (Vec<f64>, Vec<f64>) = ([], [])
+                for k in 0..101 {
+                    let v = k.to_f64() / 100.0
+                    up.push(v)
+                    up.push(other)
+                    down.push(other)
+                    down.push(v)
+                }
+                let a = ask(m, learn.data.Matrix.dense(up, 101, 2)?, if classes { "proba" } else { "predict" })?
+                let b = ask(m, learn.data.Matrix.dense(down, 101, 2)?, if classes { "proba" } else { "predict" })?
+                let (step, at) = if classes { (2u64, 1u64) } else { (1u64, 0u64) }
+                for k in 1..101 { assert a[k * step + at] >= a[(k - 1) * step + at] - 1.0e-12 && b[k * step + at] <= b[(k - 1) * step + at] + 1.0e-12 }
+            }
+        }
+    }
+    } }
+}
+
+test "categories are parted into two sets" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+    let c: Vec<f64> = [(i * 7 % 10).to_f64() for i in 0..40u64]
+    let y: Vec<f64> = [if v == 1.0 || v == 4.0 || v == 8.0 { 1.0 } else { 0.0 } for v in c]
+    let d = learn.data.Data { x: learn.data.Matrix.dense(c, 40, 1)?, y: y.clone() }
+    let m = fit("DecisionTreeClassifier", "categorical_features=0", d)?
+    assert only(m)?.nodes.len() == 3 && close(ask(m, d.x, "predict")?, y, 0.0)
+    // Unknown categories count as missing.
+    assert ask(m, learn.data.Matrix.dense([-1.0, 10.0, 3.5, 1.0e30], 4, 1)?, "predict")?.len() == 4
+    assert learn.export.rules(m)?.contains("feature_0 in {0, 2, 3, 5, 6, 7, 9}")
+    } }
+}
+
+test "the rules of a tree (sk)" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+    let x = [-2.0f64, 0.0, -1.0, 0.0, -1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 2.0, 0.0]
+    let d = learn.data.Data { x: learn.data.Matrix.dense([v for v in x], 6, 2)?, y: [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0] }
+    let m = fit("DecisionTreeClassifier", "max_depth=2", d)?
+    std.test.assert_eq_str("names", learn.export.rules(m, ["a", "b"])?, "|--- a <= 0.00\n|   |--- class: -1.0\n|--- a >  0.00\n|   |--- class: 1.0\n")
+    std.test.assert_eq_str("weights", learn.export.rules(m, [], ["no", "yes"], learn.export.Layout { decimals: 3, spacing: 1, show_weights: true })?, "|- feature_0 <= 0.000\n| |- weights: [3.000, 0.000] class: no\n|- feature_0 >  0.000\n| |- weights: [0.000, 3.000] class: yes\n")
+    } }
+}
+
+test "forests: threads, continuing, files and held-out rows" {
+    let rng = orge.num.Mt19937.new(55)
+    let (n, p) = (200u64, 5u64)
+    let x: Vec<f64> = [rng.unit_f64() for _i in 0..n * p]
+    let y: Vec<f64> = [if x[i * p] + x[i * p + 1] + 0.2 * rng.unit_f64() > 1.1 { 7.0 } else if x[i * p + 2] > 0.7 { 3.0 } else { -2.0 } for i in 0..n]
+    let d = learn.data.Data { x: learn.data.Matrix.dense(x, n, p)?, y }
+    let q = params("RandomForestClassifier", "n_estimators=30\noob_score=True\nrandom_state=4")?
+    let all: Vec<Vec<f64>> = []
+    provide { std.tasks.PoolTasks, learn.la.Math.Own } {
+        for threads in [1u64, 2, 5] { provide { orge.Threads(threads), learn.la.Math.Own } {
+            let m = learn.fit(q, d)?
+            assert m.numbers("oob_score_")?[0] > 0.85
+            all.push(m.predict(d.x, "proba")?.values.clone())
+            let few = q.clone()
+            few.set("n_estimators", "10")?
+            let more = learn.fit(q, d, .Some(learn.fit(few, d)?))?
+            all.push(more.predict(d.x, "proba")?.values.clone())
+            assert close(more.numbers("oob_decision_function_")?, m.numbers("oob_decision_function_")?, 0.0)
+            all.push(learn.file.read(learn.file.write(m))?.predict(d.x, "proba")?.values.clone())
+        } }
+    }
+    for a in all { assert close(a, all[0], 0.0) }
+}
+
+test "random trees have the right frequencies (sk)" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+    // One feature with 4 equally likely values: the middle threshold first has the chance 1/3, each of the 4 other trees 1/6.
+    let rng = orge.num.Mt19937.new(89)
+    let d = learn.data.Data { x: learn.data.Matrix.dense([rng.below_eq(3).to_f64() for _i in 0..1000], 1000, 1)?, y: [rng.unit_f64() for _i in 0..1000] }
+    let m = fit("ExtraTreesRegressor", "n_estimators=3000", d)?
+    let .Trees(t) = m.body else { fail orge.error("no trees") }
+    let count = [0.0f64, 0.0, 0.0]
+    for one in t.trees {
+        assert one.leaves() == 4
+        count[one.nodes[0].threshold.to_u64()] += 1.0 / 3000.0
+    }
+    // Four standard deviations.
+    for c in count { assert (c - 1.0 / 3.0).abs() < 0.035 }
+    } }
+}
+
+test "bad input gives errors" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+    let d = learn.data.Data { x: learn.data.Matrix.dense([1.0, 2.0, 3.0, 4.0], 4, 1)?, y: [0.0, 1.0, 0.0, 2.0] }
+    for bad in ["criterion=mse", "max_depth=0", "min_samples_split=1", "min_samples_leaf=0", "min_samples_leaf=1.5", "max_features=2.0", "max_leaf_nodes=1", "ccp_alpha=-1", "monotonic_cst=1", "monotonic_cst=1,1",
+        "categorical_features=1", "categorical_features=0", "min_weight_fraction_leaf=0.6", "splitter=worst"] { assert_fails(fit_message("DecisionTreeClassifier", bad, d), bad) }
+    let huge = d.clone()
+    huge.x = learn.data.Matrix.dense([1.0, 1.0e300, 3.0, 4.0], 4, 1)?
+    assert_fails(fit_message("DecisionTreeClassifier", "", huge), "1e300")
+    huge = d.clone()
+    huge.weights = [1.0, -1.0, 1.0, 1.0]
+    assert_fails(fit_message("RandomForestClassifier", "", huge), "a negative weight")
+    huge.weights = [0.0, 0.0, 0.0, 0.0]
+    assert_fails(fit_message("DecisionTreeClassifier", "", huge), "no weight")
+    huge = d.clone()
+    huge.y = [0.0, 0.0, 0.0, 0.0]
+    assert_fails(fit_message("DecisionTreeRegressor", "criterion=poisson", huge), "targets that sum to 0")
+    } }
+}
+
+priv fn fit_message(name: str, lines: str, d: learn.data.Data) -> str needs { learn.Work } {
+    let _ = fit(name, lines, d) catch { e => return e.message.clone() }
+    ""
+}
+
+priv fn assert_fails(message: str, what: str) needs { std.test.Asserts } { if message == "" { std.test.assert_eq_str(what, "no error", "an error") } }
+
+test "broken files give errors, never a trap" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+    let rng = orge.num.Mt19937.new(99)
+    let c: Vec<f64> = [if i % 3 == 0 { rng.below_eq(5).to_f64() } else { rng.unit_f64() } for i in 0..240u64]
+    let d = learn.data.Data { x: learn.data.Matrix.dense(c, 80, 3)?, y: [rng.below_eq(1).to_f64() for _i in 0..80] }
+    let models = [fit("HistGradientBoostingClassifier", "max_iter=4\ncategorical_features=0\nmin_samples_leaf=3", d)?, fit("RandomForestClassifier", "n_estimators=3\nmax_depth=4\ncategorical_features=0\noob_score=True", d)?, fit("LogisticRegression", "", d)?,
+        fit("GradientBoostingClassifier", "n_estimators=2\ninit=LogisticRegression", d)?]
+    let (refused, read) = (0u64, 0u64)
+    for m in models {
+        let good = learn.file.write(m)
+        for _round in 0..3000 {
+            let bytes = good.clone()
+            if rng.below_eq(3) == 0 { bytes.truncate(rng.below_eq(good.len() - 1)) }
+            for _k in 0..rng.below_eq(3) + 1 { if bytes.len() > 0 { bytes[rng.below_eq(bytes.len() - 1)] = if rng.below_eq(1) == 0 { (rng.next() & 255).to_u8() } else { 0xffu8 } } }
+            let r: Option<learn.model.Model> = .None
+            r = opened(bytes) catch { _ => .None }
+            if r is .Some(x) {
+                read += 1
+                // What is accepted can be used.
+                let _ = ask(x, d.x, "proba") catch { _ => [] }
+                let _ = ask(x, d.x, "apply") catch { _ => [] }
+                let _ = learn.export.rules(x) catch { _ => "" }
+                let _ = x.fact("feature_importances_")
+            } else { refused += 1 }
+        }
+    }
+    assert refused > 1000 && read > 100
+    } }
+}
+
+priv fn opened(bytes: Vec<u8>) -> Option<learn.model.Model> fails { orge.Error } { .Some(learn.file.read(bytes.clone())?) }

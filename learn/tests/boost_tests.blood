@@ -1,0 +1,315 @@
+/// Gradient boosting over orge, bagging and AdaBoost. The ideas of the tests marked with (sk) are from scikit-learn's test suite.
+namespace learn.boost_tests
+
+priv fn params(name: str, lines: str) -> learn.param.Params fails { orge.Error } { learn.param.Params.read(name, lines)? }
+
+priv fn fit(name: str, lines: str, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } { learn.fit(params(name, lines)?, d)? }
+
+priv fn ask(m: learn.model.Model, x: learn.data.Matrix, kind: str) -> Vec<f64> needs { learn.Work } fails { orge.Error } { m.predict(x, kind)?.values.clone() }
+
+priv fn trees(m: learn.model.Model) -> Vec<learn.tree.Tree> {
+    match m.body {
+        .Trees(t) => t.trees.clone()
+        .Boosted(b) => b.trees.trees.clone()
+        _ => []
+    }
+}
+
+// An assertion that says what it was about.
+priv fn ok(what: str, holds: bool) needs { std.test.Asserts } { std.test.assert_eq_str(what, if holds { "holds" } else { "fails" }, "holds") }
+
+// The largest difference relative to the size of the numbers.
+priv fn apart(a: [f64], b: [f64]) -> f64 {
+    if a.len() != b.len() { return std.f64.INFINITY }
+    let most: f64 = 0.0
+    for i in 0..a.len() {
+        let d = (a[i] - b[i]).abs() / (1.0 + b[i].abs())
+        if !(d <= most) { most = if d.is_nan() { std.f64.INFINITY } else { d } }
+    }
+    most
+}
+
+// Rows with `p` features of `steps` levels, and a target of the first three.
+priv fn data(seed: u32, n: u64, p: u64, steps: f64, classes: u64) -> learn.data.Data fails { orge.Error } {
+    let rng = orge.num.Mt19937.new(seed)
+    let x: Vec<f64> = [(rng.unit_f64() * steps).floor() / 8.0 for _i in 0..n * p]
+    let y: Vec<f64> = []
+    for i in 0..n {
+        let s = (x[i * p] * 8.0 / steps - 0.5) * (x[i * p + 1] * 8.0 / steps - 0.5) * 4.0 + x[i * p + 2] * 8.0 / steps + 0.2 * rng.unit_f64()
+        y.push(if classes == 0 { s } else if classes == 2 { if s > 0.6 { 1.0 } else { 0.0 } } else { if s > 0.8 { 5.0 } else if s > 0.4 { 1.0 } else { 3.0 } })
+    }
+    learn.data.Data { x: learn.data.Matrix.dense(x, n, p)?, y }
+}
+
+test "one round is a tree of the gradients" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+    // With squared error and a rate of 1, one round adds a regression tree of the residuals to the mean.
+    for seed in 1u32..12 {
+        let d = data(seed, 120, 4, 30.0, 0)?
+        let rules = ["max_depth=3", "max_depth=4\nmin_samples_leaf=7", "max_depth=4\nmin_samples_split=30", "max_depth=5\nmin_impurity_decrease=0.004", "max_depth=4\nccp_alpha=0.003", "max_depth=None\nmax_leaf_nodes=6"][seed.to_u64() % 6].clone()
+        if seed % 2 == 0 { d.weights = [(i % 4 + 1).to_f64() for i in 0..120u64] }
+        let one = trees(fit("DecisionTreeRegressor", rules, d)?)
+        let round = trees(fit("GradientBoostingRegressor", "$rules\nn_estimators=1\nlearning_rate=1.0", d)?)
+        // Equally good splits can differ, the error of the leaves can not.
+        let sums = [0.0f64, 0.0]
+        for k in 0..2 {
+            let t = if k == 0 { one[0].clone() } else { round[0].clone() }
+            for i in 0..t.nodes.len() { if t.nodes[i].kind == .Leaf { sums[k] = sums[k] + t.weight[i] * t.impurity[i] } }
+        }
+        assert (sums[0] - sums[1]).abs() < 1.0e-9 * sums[0]
+        std.test.assert_eq("leaves", one[0].leaves(), round[0].leaves())
+    }
+    } }
+}
+
+test "weights are repeated rows, and rows of weight 0 are absent" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+    for name in ["GradientBoostingRegressor", "GradientBoostingClassifier", "HistGradientBoostingRegressor", "HistGradientBoostingClassifier"] {
+        let classifier = name.contains("Classifier")
+        let losses = if classifier { "log_loss" } else if name.starts_with("Hist") { "squared_error gamma poisson" } else { "squared_error absolute_error huber quantile" }
+        for loss in losses.split(" ") {
+            let d = data(9, 150, 4, 40.0, if classifier { 3 } else { 0 })?
+            for i in 0..150 { if !classifier { d.y[i] = d.y[i] + 2.0 } }
+            let w: Vec<f64> = [(i * 7 % 4).to_f64() for i in 0..150u64]
+            let rows: Vec<u32> = []
+            for i in 0..150u64 { for _k in 0..w[i].to_u64() { rows.push(i.to_u32()) } }
+            let twice = d.select(rows)
+            let heavy = d.around(d.x.same())
+            heavy.weights = w
+            // Without weights, scikit-learn starts from a quantile between two values, and so do we. `init=zero` leaves that out.
+            // With alpha=0.75 the gradients are exact, so that equally good splits stay equally good.
+            let rules = if name.starts_with("Hist") { "loss=$loss\nmax_iter=8\nmin_samples_leaf=1\nmax_leaf_nodes=6" } else { "loss=$loss\nn_estimators=8\ninit=zero${if classifier { "" } else { "\nalpha=0.75" }}" }
+            let (a, b) = (fit(name, rules, heavy)?, fit(name, rules, twice)?)
+            ok("$name $loss", apart(ask(a, d.x, "raw")?, ask(b, d.x, "raw")?) < 1.0e-6)
+        }
+    }
+    } }
+}
+
+test "threads, continuing and files do not change a model" {
+    for name in ["GradientBoostingRegressor", "GradientBoostingClassifier", "HistGradientBoostingRegressor", "HistGradientBoostingClassifier", "BaggingClassifier", "BaggingRegressor", "AdaBoostClassifier", "AdaBoostRegressor"] {
+        let d = data(21, 300, 5, 1.0e6, if name.contains("Classifier") { 3 } else { 0 })?
+        let rounds = if name.starts_with("Hist") { "max_iter" } else { "n_estimators" }
+        let q = params(name, "$rounds=12\nrandom_state=3")?
+        if !name.starts_with("Ada") { q.set("max_features", "0.6")? }
+        if name.starts_with("Gradient") { q.set("subsample", "0.7")? }
+        let all: Vec<Vec<f64>> = []
+        provide { std.tasks.PoolTasks } { for threads in [1u64, 2, 5] { provide { orge.Threads(threads), learn.la.Math.Own } {
+            let m = learn.fit(q, d)?
+            all.push(ask(m, d.x, "predict")?)
+            all.push(ask(learn.file.read(learn.file.write(m))?, d.x, "predict")?)
+            if !name.starts_with("Ada") {
+                let few = q.clone()
+                few.set(rounds, "5")?
+                let more = learn.fit(q, d, .Some(learn.fit(few, d)?))?
+                all.push(ask(more, d.x, "predict")?)
+            }
+        } } }
+        for a in all { ok(name, apart(a, all[0]) == 0.0) }
+    }
+}
+
+test "leaves keep the least number of rows, whatever the hessians are" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+    for name in ["GradientBoostingClassifier", "HistGradientBoostingClassifier"] {
+        let d = data(33, 400, 4, 1.0e6, 2)?
+        let m = fit(name, "min_samples_leaf=13\n${if name.starts_with("Hist") { "max_iter" } else { "n_estimators" }}=40\nmax_depth=6", d)?
+        let leaves = m.predict(d.x, "apply")?
+        let least = 400.0
+        let at: u64 = 0
+        for t in trees(m) {
+            let count = Vec.filled<f64>(t.nodes.len(), 0.0)
+            for i in 0..400 {
+                let leaf = leaves.values[i * leaves.shape[1] + at].to_u64()
+                count[leaf] = count[leaf] + 1.0
+            }
+            at += 1
+            for c in count { if c > 0.0 { least = std.num.min(least, c) } }
+        }
+        std.test.assert_eq("least", least, 13.0)
+    }
+    } }
+}
+
+test "constraints of the histogram version hold (sk)" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+    let d = data(41, 500, 4, 1.0e6, 0)?
+    let m = fit("HistGradientBoostingRegressor", "monotonic_cst=1,0,-1,0\ninteraction_cst=0,1;2,3\nmax_iter=30\nmin_samples_leaf=5", d)?
+    // Along a line, the prediction rises in the first feature and falls in the third.
+    let rng = orge.num.Mt19937.new(42)
+    for (j, sign) in [(0u64, 1.0f64), (2, -1.0)] {
+        for _k in 0..40 {
+            let at = [rng.unit_f64() * 1.25e5 for _i in 0..4]
+            let line: Vec<f64> = []
+            for i in 0..50 { for c in 0..4 { line.push(if c == j { i.to_f64() * 2500.0 } else { at[c] }) } }
+            let f = ask(m, learn.data.Matrix.dense(line, 50, 4)?, "predict")?
+            for i in 1..50 { assert sign * (f[i] - f[i - 1]) >= 0.0 }
+        }
+    }
+    // No path mixes the groups.
+    for t in trees(m) {
+        let first = t.nodes[0].feature
+        for node in t.nodes { if node.kind != .Leaf { assert node.feature / 2 == first / 2 } }
+    }
+    } }
+}
+
+test "missing values and categories have their own place" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+    // The target depends on the parity of a category and on whether the second feature is missing.
+    let rng = orge.num.Mt19937.new(50)
+    let (x, y): (Vec<f64>, Vec<f64>) = ([], [])
+    for _i in 0..600 {
+        let (c, gone) = (rng.below_eq(9), rng.below_eq(3) == 0)
+        x.push(c.to_f64())
+        x.push(if gone { std.f64.NAN } else { rng.unit_f64() })
+        y.push((c % 2).to_f64() * 2.0 + (if gone { 1.0 } else { 0.0 }))
+    }
+    let d = learn.data.Data { x: learn.data.Matrix.dense(x, 600, 2)?, y: y.clone() }
+    let m = fit("HistGradientBoostingRegressor", "categorical_features=0\nmax_iter=60\nmin_samples_leaf=5\nmax_leaf_nodes=4\nlearning_rate=0.5", d)?
+    assert apart(ask(m, d.x, "predict")?, y) < 1.0e-3
+    // Categories that were not there count as missing.
+    let f = ask(m, learn.data.Matrix.dense([77.0, 0.5, std.f64.NAN, 0.5], 2, 2)?, "predict")?
+    std.test.assert_eq("unknown category", f[0], f[1])
+    } }
+}
+
+test "early stopping sees the held-out rows and nothing else (sk)" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+    for name in ["HistGradientBoostingRegressor", "HistGradientBoostingClassifier", "GradientBoostingRegressor"] {
+        let classes: u64 = if name.contains("Classifier") { 2 } else { 0 }
+        let d = data(61, 400, 5, 1.0e6, classes)?
+        let rules = if name.starts_with("Hist") { "early_stopping=True\nmax_iter=300\nscoring=loss" } else { "n_estimators=300" }
+        let q = params(name, "$rules\nn_iter_no_change=4\nrandom_state=8\nvalidation_fraction=0.25")?
+        let m = learn.fit(q, d)?
+        // The rows that it draws, given as a fold.
+        let rng = orge.num.Mt19937.new(learn.forest.seed_of(8, 0xffff_ffff))
+        let fold = learn.folds.hold_out(400, 100, if classes == 0 { [] } else { [v.to_u32() for v in d.y] }, std.num.max(1, classes), mut rng)?
+        let own = data(61, 400, 5, 1.0e6, classes)?
+        own.folds = [fold.clone()]
+        ok(name, apart(ask(learn.fit(q, own)?, d.x, "raw")?, ask(m, d.x, "raw")?) == 0.0)
+        // Targets of held-out rows change when it stops, not the trees; the start and the trees come from the other rows.
+        for i in fold.held { own.y[i.to_u64()] = if classes == 0 { own.y[i.to_u64()] * 1.01 } else { 1.0 - own.y[i.to_u64()] } }
+        let (a, b) = (ask(m, d.x, "staged_raw")?, ask(learn.fit(q, own)?, d.x, "staged_raw")?)
+        let (ra, rb) = (a.len() / 400, b.len() / 400)
+        for i in 0..400 { for r in 0..std.num.min(ra, rb) { std.test.assert_eq("staged", a[i * ra + r], b[i * rb + r]) } }
+        assert ra < 300
+    }
+    } }
+}
+
+test "the reported losses are those of the staged predictions" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+    let d = data(71, 200, 4, 1.0e6, 0)?
+    let m = fit("GradientBoostingRegressor", "n_estimators=15", d)?
+    let (f, loss) = (ask(m, d.x, "staged_predict")?, m.numbers("train_score_")?)
+    for r in 0..15 {
+        let e: f64 = 0.0
+        for i in 0..200 { e += (f[i * 15 + r] - d.y[i]) * (f[i * 15 + r] - d.y[i]) / 200.0 }
+        assert (e - loss[r]).abs() < 1.0e-12
+        assert r == 0 || loss[r] <= loss[r - 1]
+    }
+    let part = fit("GradientBoostingRegressor", "n_estimators=15\nsubsample=0.5", d)?
+    let (out, better) = (part.numbers("oob_scores_")?, part.numbers("oob_improvement_")?)
+    for r in 1..15 { assert (out[r - 1] - out[r] - better[r]).abs() < 1.0e-15 }
+    assert learn.la.sum(better) > 0.0
+    } }
+}
+
+test "boosting starts from another model" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+    let d = data(81, 300, 5, 40.0, 0)?
+    d.weights = [(i % 3 + 1).to_f64() for i in 0..300u64]
+    let rules = "n_estimators=8\nlearning_rate=0.5\nmax_depth=2"
+    let m = fit("GradientBoostingRegressor", "$rules\ninit=Ridge\ninit__alpha=2.5", d)?
+    // With squared error, that is the same as learning what the first model leaves.
+    let first = ask(fit("Ridge", "alpha=2.5", d)?, d.x, "predict")?
+    let rest = d.clone()
+    rest.y = [d.y[i] - first[i] for i in 0..300]
+    let more = ask(fit("GradientBoostingRegressor", "$rules\ninit=zero", rest)?, d.x, "predict")?
+    ok("ridge first", apart(ask(m, d.x, "predict")?, [first[i] + more[i] for i in 0..300]) < 1.0e-10)
+    ok("file", apart(ask(learn.file.read(learn.file.write(m))?, d.x, "staged_raw")?, ask(m, d.x, "staged_raw")?) == 0.0)
+    let part = fit("GradientBoostingRegressor", "n_estimators=3\nlearning_rate=0.5\nmax_depth=2\ninit=Ridge\ninit__alpha=2.5", d)?
+    ok("continued", apart(ask(learn.fit(m.params, d, .Some(part))?, d.x, "raw")?, ask(m, d.x, "raw")?) == 0.0)
+    for classes in [2u64, 3] {
+        // With a rate of 0 the trees do nothing, and the probabilities are those of the first model.
+        let c = data(82, 300, 5, 40.0, classes)?
+        let one = ask(fit("LogisticRegression", "alpha=0.02", c)?, c.x, "proba")?
+        for loss in if classes == 2 { ["log_loss", "exponential"] } else { ["log_loss", "log_loss"] } {
+            let b = fit("GradientBoostingClassifier", "n_estimators=2\nlearning_rate=0.0\nloss=$loss\ninit=LogisticRegression\ninit__alpha=0.02", c)?
+            ok("$loss $classes", apart(ask(b, c.x, "proba")?, one) < 1.0e-12)
+        }
+    }
+    let c = data(83, 60, 5, 40.0, 2)?
+    // No probabilities, no classes, no such estimator, no such parameter.
+    for bad in ["init=RidgeClassifier", "init=Ridge", "init=Nothing", "init=LogisticRegression\ninit__x=1"] {
+        let failed = false
+        let _ = fit("GradientBoostingClassifier", bad, c) catch { _ => { failed = true; m } }
+        ok(bad, failed)
+    }
+    } }
+}
+
+test "bagging and AdaBoost: weights, bags and stopping (sk)" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+    let d = data(81, 300, 5, 1.0e6, 3)?
+    // One bag of all rows and columns without replacement is the tree itself.
+    let one = fit("BaggingClassifier", "n_estimators=1\nbootstrap=False", d)?
+    assert apart(ask(one, d.x, "predict")?, d.y) == 0.0
+    let part = fit("BaggingClassifier", "n_estimators=9\nmax_features=2\noob_score=True\nrandom_state=2", d)?
+    let columns = part.numbers("estimators_features_")?
+    let at: u64 = 0
+    for t in trees(part) {
+        for node in t.nodes { if node.kind != .Leaf { assert columns[at * 2] == node.feature.to_f64() || columns[at * 2 + 1] == node.feature.to_f64() } }
+        at += 1
+    }
+    // AdaBoost stops at once at a tree without errors, and needs one that is better than chance.
+    let full = fit("AdaBoostClassifier", "estimator__max_depth=None\nestimator=DecisionTreeClassifier", d)?
+    std.test.assert_eq("trees", trees(full).len(), 1)
+    let stumps = fit("AdaBoostClassifier", "n_estimators=40", d)?
+    let (f, right) = (ask(stumps, d.x, "predict")?, 0u64)
+    for i in 0..300 { if f[i] == d.y[i] { right += 1 } }
+    assert right > 200 && trees(stumps).len() == 40
+    // Rows without weight have no say.
+    for name in ["AdaBoostClassifier", "AdaBoostRegressor"] {
+        let odd = d.select([i.to_u32() for i in 0..300u64])
+        odd.weights = [if i % 3 == 0 { 0.0 } else { 1.0 } for i in 0..300u64]
+        let a = ask(fit(name, "n_estimators=10", odd)?, d.x, "predict")?
+        for i in 0..300 { if i % 3 == 0 { odd.y[i] = 3.0 } }
+        assert apart(ask(fit(name, "n_estimators=10", odd)?, d.x, "predict")?, a) == 0.0
+    }
+    } }
+}
+
+priv fn message(name: str, lines: str, d: learn.data.Data) -> str needs { learn.Work } fails { orge.Error } {
+    let _ = fit(name, lines, d)?
+    "no error"
+}
+
+priv fn refused(name: str, lines: str, d: learn.data.Data, part: str) needs { learn.Work, std.test.Asserts } {
+    let text = message(name, lines, d) catch { e => "$e" }
+    ok("$name $lines: $text", text.contains(part))
+}
+
+test "bad input gives errors" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+    let d = data(91, 60, 3, 1.0e6, 0)?
+    refused("GradientBoostingRegressor", "learning_rate=-1", d, "learning_rate")
+    refused("GradientBoostingRegressor", "subsample=0", d, "subsample")
+    refused("GradientBoostingRegressor", "loss=poisson", d, "loss")
+    refused("GradientBoostingClassifier", "loss=exponential", data(91, 60, 3, 1.0e6, 3)?, "exponential")
+    refused("HistGradientBoostingRegressor", "max_bins=300", d, "max_bins")
+    refused("HistGradientBoostingRegressor", "monotonic_cst=1", d, "monotonic_cst")
+    refused("HistGradientBoostingRegressor", "interaction_cst=0,9", d, "invalid indices")
+    refused("BaggingRegressor", "max_features=4", d, "max_features")
+    refused("BaggingRegressor", "estimator=Ridge", d, "Ridge")
+    let low = data(91, 60, 3, 1.0e6, 0)?
+    low.y[5] = -1.0
+    refused("HistGradientBoostingRegressor", "loss=poisson", low, "poisson")
+    refused("HistGradientBoostingRegressor", "loss=gamma", low, "gamma")
+    let same = data(91, 60, 3, 1.0e6, 0)?
+    same.y = Vec.filled<f64>(60, 1.0)
+    refused("GradientBoostingClassifier", "", same, "2 classes")
+    refused("AdaBoostClassifier", "learning_rate=-1", same, "learning_rate")
+    } }
+}

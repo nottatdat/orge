@@ -1,0 +1,559 @@
+/// Least squares: `LinearRegression`, `Ridge`, `RidgeClassifier` and the versions that choose the penalty.
+namespace learn.least
+
+// ---- LinearRegression ----
+
+pub fn linear_regression(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    d.x.require_finite()?
+    let tol = p.num("tol", 0.0)?
+    let c = learn.centred.Centred.of(d, p.flag("fit_intercept")?)?
+    if p.flag("positive")? {
+        let g = c.gram()
+        let xy = c.cross()
+        let coef: Vec<f64> = []
+        for t in 0..c.targets { coef.append_copy(nonnegative(g, xy[t * c.cols()..(t + 1) * c.cols()], c.cols())) }
+        let b = c.intercepts(coef)
+        return learn.model.regression(p, d, coef, b)
+    }
+    if d.x.is_sparse() {
+        let coef: Vec<f64> = []
+        for t in 0..c.targets { coef.append_copy(lsqr(c, c.target(t), 0.0, tol, 2 * c.cols()).0) }
+        let b = c.intercepts(coef)
+        return learn.model.regression(p, d, coef, b)
+    }
+    let s = solve(c, tol)
+    let b = c.intercepts(s.coef)
+    let m = learn.model.regression(p, d, s.coef, b)
+    m.put_number("rank_", s.rank.to_f64())
+    m.put("singular_", [s.singular.len()], s.singular)
+    m
+}
+
+/// A least-squares solution: the shortest one if there are several.
+pub struct Solution { coef: Vec<f64>, rank: u64, singular: Vec<f64> }
+
+/// Solves for all targets. Singular values below `cut` times the largest count as zero.
+pub fn solve(c: learn.centred.Centred, cut: f64) -> Solution needs { learn.Work } {
+    let (n, p) = (c.rows(), c.cols())
+    if n > p {
+        // The normal equations lose half of the digits. With a moderate condition number, steps of refinement bring them back.
+        let g = c.gram()
+        let e = learn.la.Math.eigen(g.clone(), p, false)
+        let (low, high) = (e.values[0], e.values[p - 1])
+        let l = g.clone()
+        if low > high * std.num.max(1.0e-10, 4.0 * cut * cut) && learn.la.Math.cholesky(mut l, p) {
+            let coef = c.cross()
+            for t in 0..c.targets {
+                let w: Vec<f64> = std.slice.to_vec(coef[t * p..(t + 1) * p])
+                learn.la.cholesky_solve(l, p, mut w)
+                for _step in 0..2 {
+                    let r = c.times(w)
+                    for i in 0..n { r[i] = c.target(t)[i] - r[i] }
+                    let change = c.back(r)
+                    learn.la.cholesky_solve(l, p, mut change)
+                    learn.la.axpy(mut w, 1.0, change)
+                }
+                let _ = std.slice.copy_from(mut coef[t * p..(t + 1) * p], w)
+            }
+            return Solution { coef, rank: p, singular: [std.f64.sqrt(e.values[p - 1 - i]) for i in 0..p] }
+        }
+    }
+    let s = learn.la.Math.svd(learn.la.transpose(c.dense(), n, p), n, p)
+    let coef = Vec.filled<f64>(c.targets * p, 0.0)
+    let rank: u64 = 0
+    for k in 0..s.k {
+        if !(s.values[k] > cut * s.values[0]) || s.values[k] == 0.0 { continue }
+        rank += 1
+        for t in 0..c.targets { learn.la.axpy(mut coef[t * p..(t + 1) * p], learn.la.dot(s.u[k * n..(k + 1) * n], c.target(t)) / s.values[k], s.v[k * p..(k + 1) * p]) }
+    }
+    Solution { coef, rank, singular: s.values }
+}
+
+/// Minimizes `w' G w / 2 - q' w` with `w >= 0` by Lawson and Hanson's active set method.
+pub fn nonnegative(g: [f64], q: [f64], p: u64) -> Vec<f64> needs { learn.Work } {
+    let w = Vec.filled<f64>(p, 0.0)
+    let free = Vec.filled<bool>(p, false)
+    let banned = Vec.filled<bool>(p, false)
+    let slope: Vec<f64> = std.slice.to_vec(q)
+    let size: f64 = 0.0
+    for j in 0..p { size = std.num.max(size, q[j].abs()) }
+    for _round in 0..3 * p + 10 {
+        let best: Option<u64> = .None
+        for j in 0..p {
+            if free[j] || banned[j] || !(slope[j] > 1.0e-14 * size) { continue }
+            if best is .Some(b) { if slope[j] <= slope[b] { continue } }
+            best = .Some(j)
+        }
+        let .Some(enter) = best else { break }
+        free[enter] = true
+        loop {
+            let set: Vec<u64> = [j for j in 0..p if free[j]]
+            let k = set.len()
+            let a: Vec<f64> = Vec.with_capacity(k * k)
+            for i in set { for j in set { a.push(g[i * p + j]) } }
+            let z: Vec<f64> = [q[j] for j in set]
+            if !learn.la.Math.cholesky(mut a, k) {
+                // The new column depends on the others.
+                free[enter] = false
+                banned[enter] = true
+                w[enter] = 0.0
+                break
+            }
+            learn.la.cholesky_solve(a, k, mut z)
+            let step: f64 = 1.0
+            let out: Option<u64> = .None
+            for i in 0..k {
+                if z[i] > 0.0 { continue }
+                let s = w[set[i]] / (w[set[i]] - z[i])
+                if out is .None || s < step {
+                    step = if s.is_nan() { 0.0 } else { s }
+                    out = .Some(set[i])
+                }
+            }
+            for i in 0..k { w[set[i]] += step * (z[i] - w[set[i]]) }
+            let .Some(leave) = out else {
+                for j in 0..p { banned[j] = false }
+                break
+            }
+            for j in set { if w[j] <= 0.0 || j == leave {
+                free[j] = false
+                w[j] = 0.0
+            } }
+            if leave == enter { banned[enter] = true }
+        }
+        for j in 0..p { slope[j] = q[j] - learn.la.dot(g[j * p..(j + 1) * p], w) }
+    }
+    w
+}
+
+/// LSQR of Paige and Saunders: minimizes `|X w - y|^2 + damp^2 |w|^2` with products only. Gives the solution and the number of steps.
+pub fn lsqr(c: learn.centred.Centred, y: [f64], damp: f64, tol: f64, max_iter: u64) -> (Vec<f64>, u64) needs { learn.Work } {
+    let p = c.cols()
+    let x = Vec.filled<f64>(p, 0.0)
+    let u: Vec<f64> = std.slice.to_vec(y)
+    let beta = learn.la.norm2(u)
+    if beta == 0.0 { return (x, 0) }
+    learn.la.scale(mut u, 1.0 / beta)
+    let v = c.back(u)
+    let alpha = learn.la.norm2(v)
+    if alpha == 0.0 { return (x, 0) }
+    learn.la.scale(mut v, 1.0 / alpha)
+    let w = v.clone()
+    let (rho_bar, phi_bar, b_norm) = (alpha, beta, beta)
+    let (a_norm, res2, x_norm, xx_norm, z, cs2, sn2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, -1.0f64, 0.0f64)
+    let step: u64 = 0
+    while step < max_iter {
+        step += 1
+        let next = c.times(v)
+        learn.la.axpy(mut next, -alpha, u)
+        u = next
+        beta = learn.la.norm2(u)
+        if beta > 0.0 {
+            learn.la.scale(mut u, 1.0 / beta)
+            a_norm = std.f64.sqrt(a_norm * a_norm + alpha * alpha + beta * beta + damp * damp)
+            let back = c.back(u)
+            learn.la.axpy(mut back, -beta, v)
+            v = back
+            alpha = learn.la.norm2(v)
+            if alpha > 0.0 { learn.la.scale(mut v, 1.0 / alpha) }
+        }
+        let psi: f64 = 0.0
+        let rho_bar1 = rho_bar
+        if damp > 0.0 {
+            rho_bar1 = std.f64.hypot(rho_bar, damp)
+            psi = damp / rho_bar1 * phi_bar
+            phi_bar = rho_bar / rho_bar1 * phi_bar
+        }
+        let rho = std.f64.hypot(rho_bar1, beta)
+        let (cs, sn) = (rho_bar1 / rho, beta / rho)
+        let theta = sn * alpha
+        rho_bar = -cs * alpha
+        let phi = cs * phi_bar
+        phi_bar = sn * phi_bar
+        let tau = sn * phi
+        learn.la.axpy(mut x, phi / rho, w)
+        for j in 0..p { w[j] = v[j] - theta / rho * w[j] }
+        let delta = sn2 * rho
+        let gamma_bar = -cs2 * rho
+        let rhs = phi - delta * z
+        x_norm = std.f64.sqrt(xx_norm + (rhs / gamma_bar) * (rhs / gamma_bar))
+        let gamma = std.f64.hypot(gamma_bar, theta)
+        cs2 = gamma_bar / gamma
+        sn2 = theta / gamma
+        z = rhs / gamma
+        xx_norm += z * z
+        res2 += psi * psi
+        let r_norm = std.f64.sqrt(phi_bar * phi_bar + res2)
+        let ar_norm = alpha * tau.abs()
+        let test1 = r_norm / b_norm
+        let test2 = ar_norm / (a_norm * r_norm + std.f64.EPSILON)
+        if test2 <= tol || test1 <= tol + tol * a_norm * x_norm / b_norm || 1.0 + test2 <= 1.0 { break }
+        if 1.0 + test1 / (1.0 + a_norm * x_norm / b_norm) <= 1.0 { break }
+    }
+    (x, step)
+}
+
+// ---- Ridge ----
+
+/// Coefficients, one row per target; the intercepts if the solver found them itself; steps per target for iterative solvers; and the solver that ran.
+priv struct Ridge { coef: Vec<f64>, intercept: Vec<f64> = [], steps: Vec<f64> = [], solver: str, warnings: Vec<str> = [] }
+
+/// Solves ridge regression for every target of `d` with its penalty.
+priv fn ridge(p: learn.param.Params, d: learn.data.Data, alphas: [f64]) -> Ridge needs { learn.Work } fails { orge.Error } {
+    let intercept = p.flag("fit_intercept")?
+    let tol = p.num("tol", 0.0)?
+    let max_iter = p.count("max_iter", 1)?
+    let asked = p.choice("solver", "auto svd cholesky lsqr sparse_cg sag saga lbfgs")?
+    let positive = p.flag("positive")?
+    let sparse = d.x.is_sparse()
+    if asked == "lbfgs" && !positive { fail orge.error("'lbfgs' solver can be used only when positive=True. Please use another solver.") }
+    if positive && asked != "auto" && asked != "lbfgs" {
+        fail orge.error("solver='$asked' does not support positive fitting. Please set the solver to 'auto' or 'lbfgs', or set `positive=False`")
+    }
+    if sparse && intercept && (asked == "cholesky" || asked == "saga" || asked == "svd") {
+        fail orge.error("solver='$asked' does not support fitting the intercept on sparse data. Please set the solver to 'auto' or 'lsqr', 'sparse_cg', 'sag', 'lbfgs' or set `fit_intercept=False`")
+    }
+    if sparse && asked == "svd" { fail orge.error("solver='svd' does not support sparse data") }
+    let solver = if asked == "auto" { if positive { "lbfgs" } else if sparse { "sparse_cg" } else { "cholesky" } } else { asked }
+    let warnings: Vec<str> = []
+    if sparse && intercept && solver == "sag" && !(max_iter == 0 && tol > 1.0e-4) { solver = "sparse_cg" } else if sparse && intercept && solver == "sag" {
+        warnings.push("\"sag\" solver requires many iterations to fit an intercept with sparse inputs. Either set the solver to \"auto\" or \"sparse_cg\", or set a low \"tol\" and a high \"max_iter\" (especially if inputs are not standardized).")
+    }
+    let c = learn.centred.Centred.of(d, intercept)?
+    let (n, q) = (c.rows(), c.cols())
+    // Where the penalties are large enough, both ways give the same digits, and this one is many times faster.
+    if solver == "cholesky" || solver == "svd" { if by_cholesky(c, alphas, if solver == "svd" { 1.0e6 } else { std.f64.INFINITY }) is .Some(coef) {
+        let b = c.intercepts(coef)
+        return Ridge { coef, intercept: b, solver }
+    } }
+    if solver == "cholesky" && sparse { fail orge.error("the matrix is singular: use a positive alpha") }
+    if solver == "cholesky" { solver = "svd" }
+    let out = Ridge { coef: [], solver: solver.clone(), warnings }
+    match solver {
+        "svd" => {
+            let s = learn.la.Math.svd(learn.la.transpose(c.dense(), n, q), n, q)
+            out.coef = Vec.filled<f64>(c.targets * q, 0.0)
+            for t in 0..c.targets { for k in 0..s.k {
+                if s.values[k] <= 1.0e-15 { continue }
+                let f = s.values[k] / (s.values[k] * s.values[k] + alphas[t]) * learn.la.dot(s.u[k * n..(k + 1) * n], c.target(t))
+                learn.la.axpy(mut out.coef[t * q..(t + 1) * q], f, s.v[k * q..(k + 1) * q])
+            } }
+        }
+        "lbfgs" => {
+            // Exact, by an active set method, where scikit-learn runs L-BFGS-B.
+            let (g, xy) = (c.gram(), c.cross())
+            for t in 0..c.targets {
+                let a = g.clone()
+                for j in 0..q { a[j * q + j] += alphas[t] }
+                out.coef.append_copy(nonnegative(a, xy[t * q..(t + 1) * q], q))
+            }
+        }
+        "sparse_cg" => for t in 0..c.targets { out.coef.append_copy(conjugate(c, t, alphas[t], tol, max_iter)) }
+        "lsqr" => for t in 0..c.targets {
+            let (w, steps) = lsqr(c, c.target(t), std.f64.sqrt(alphas[t]), tol, if max_iter == 0 { 2 * q } else { max_iter })
+            out.coef.append_copy(w)
+            out.steps.push(steps.to_f64())
+        }
+        _ => for t in 0..c.targets {
+            // The means are gone from the targets, and from dense data too. Sparse data keep them, and the solver finds the intercept.
+            let own = sparse && intercept
+            let y: Vec<f64> = [d.y[i * c.targets + t] - c.y_mean[t] for i in 0..n]
+            let r = learn.sag.solve(learn.sag.Problem {
+                x: d.x, offset: if own { [] } else { c.offset.clone() }, y, classes: 1, weights: d.full_weights(), loss: .Squared, intercept: own, alpha: alphas[t], beta: 0.0,
+                saga: solver == "saga", tol, max_iter: if max_iter == 0 { 1000 } else { max_iter }, seed: p.count("random_state")?,
+            }, [])?
+            for j in 0..q { out.coef.push(r.coef[j]) }
+            if own { out.intercept.push(r.coef[q] + c.y_mean[t]) }
+            out.steps.push(r.steps.to_f64())
+            if !r.converged { out.warnings.push(learn.sag.NOT_CONVERGED.clone()) }
+        }
+    }
+    if out.intercept.len() == 0 { out.intercept = c.intercepts(out.coef) }
+    out
+}
+
+// One system of the smaller dimension per penalty. `.None` if it is singular, or if its condition may be worse than `worst`.
+priv fn by_cholesky(c: learn.centred.Centred, alphas: [f64], worst: f64) -> Option<Vec<f64>> needs { learn.Work } {
+    let (n, p) = (c.rows(), c.cols())
+    let dual = p > n
+    let size = if dual { n } else { p }
+    let k = if dual { c.outer() } else { c.gram() }
+    let widest: f64 = 0.0
+    for j in 0..size { widest = std.num.max(widest, learn.la.norm1(k[j * size..(j + 1) * size])) }
+    for a in alphas { if widest > worst * a { return .None } }
+    let rhs = if dual { [] } else { c.cross() }
+    let coef: Vec<f64> = []
+    let l: Vec<f64> = []
+    for t in 0..c.targets {
+        if t == 0 || alphas[t] != alphas[t - 1] {
+            l = k.clone()
+            let top: f64 = 0.0
+            for j in 0..size {
+                top = std.num.max(top, l[j * size + j])
+                l[j * size + j] += alphas[t]
+            }
+            if !learn.la.Math.cholesky(mut l, size) { return .None }
+            // Rounding can hide that a matrix is singular.
+            for j in 0..size { if l[j * size + j] * l[j * size + j] <= size.to_f64() * std.f64.EPSILON * top { return .None } }
+        }
+        let b: Vec<f64> = std.slice.to_vec(if dual { c.target(t) } else { rhs[t * p..(t + 1) * p] })
+        learn.la.cholesky_solve(l, size, mut b)
+        if dual { coef.append_copy(c.back(b)) } else { coef.append_copy(b) }
+    }
+    .Some(coef)
+}
+
+// Conjugate gradients on the smaller of the two systems.
+priv fn conjugate(c: learn.centred.Centred, t: u64, alpha: f64, tol: f64, max_iter: u64) -> Vec<f64> needs { learn.Work } {
+    let dual = c.cols() > c.rows()
+    let b: Vec<f64> = if dual { std.slice.to_vec(c.target(t)) } else { c.back(c.target(t)) }
+    let x = Vec.filled<f64>(b.len(), 0.0)
+    let r = b.clone()
+    let dir = r.clone()
+    let rr = learn.la.dot(r, r)
+    let stop = tol * learn.la.norm2(b)
+    let most = if max_iter == 0 || dual { 10 * b.len() } else { max_iter }
+    for _step in 0..most {
+        if std.f64.sqrt(rr) <= stop { break }
+        let q = if dual { c.times(c.back(dir)) } else { c.back(c.times(dir)) }
+        learn.la.axpy(mut q, alpha, dir)
+        let a = rr / learn.la.dot(dir, q)
+        learn.la.axpy(mut x, a, dir)
+        learn.la.axpy(mut r, -a, q)
+        let next = learn.la.dot(r, r)
+        let f = next / rr
+        for i in 0..dir.len() { dir[i] = r[i] + f * dir[i] }
+        rr = next
+    }
+    if dual { c.back(x) } else { x }
+}
+
+priv fn penalties(p: learn.param.Params, targets: u64) -> Vec<f64> fails { orge.Error } {
+    let a = p.nums("alpha")?
+    for v in a { if !(v >= 0.0) || v.is_infinite() { fail orge.error("${p.estimator}: alpha must not be negative") } }
+    if a.len() == 1 { return Vec.filled<f64>(targets, a[0]) }
+    if a.len() != targets { fail orge.error("Number of targets and number of penalties do not correspond: ${a.len()} != $targets") }
+    a
+}
+
+pub fn ridge_regressor(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    d.x.require_finite()?
+    let r = ridge(p, d, penalties(p, d.targets)?)?
+    finish(learn.model.regression(p, d, r.coef.clone(), r.intercept.clone()), r)
+}
+
+priv fn finish(move m: learn.model.Model, r: Ridge) -> learn.model.Model {
+    if r.steps.len() != 0 { m.put("n_iter_", [r.steps.len()], r.steps.clone()) }
+    m.put("solver_${r.solver}", [], [1.0])
+    m.warnings = r.warnings.clone()
+    m
+}
+
+/// Class labels as targets of -1 and 1: one column for two classes, otherwise one per class.
+pub struct Signs { data: learn.data.Data, classes: Vec<Vec<f64>> }
+
+pub fn signs(p: learn.param.Params, d: learn.data.Data) -> Signs fails { orge.Error } {
+    let n = d.x.rows()
+    let (classes, y): (Vec<Vec<f64>>, Vec<f64>) = ([], [])
+    let targets = d.targets
+    if d.targets > 1 {
+        // Several yes-or-no questions at once.
+        for v in d.y {
+            if v != 0.0 && v != 1.0 { fail orge.error("several targets for a linear classifier must be 0 or 1") }
+            y.push(2.0 * v - 1.0)
+        }
+        for _t in 0..targets { classes.push([0.0, 1.0]) }
+    } else {
+        let (codes, all) = learn.data.encode(d.y, 1, 0)
+        targets = if all.len() == 2 { 1 } else { all.len() }
+        for i in 0..n { for k in 0..targets { y.push(if codes[i] == (if targets == 1 { 1u64 } else { k }) { 1.0 } else { -1.0 }) } }
+        classes.push(all)
+    }
+    let weights = learn.data.class_weighted(p, d)?
+    Signs { data: learn.data.Data { x: d.x.same(), y, targets, weights }, classes }
+}
+
+priv fn classifier(p: learn.param.Params, d: learn.data.Data, s: Signs, r: Ridge) -> learn.model.Model {
+    let m = learn.model.Model.new(p, d, .Linear(learn.model.Linear { outputs: s.data.targets, coef: r.coef.clone(), intercept: r.intercept.clone(), link: .Labels }))
+    m.classes = s.classes.clone()
+    finish(m, r)
+}
+
+pub fn ridge_classifier(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    d.x.require_finite()?
+    let s = signs(p, d)?
+    let r = ridge(p, s.data, penalties(p, s.data.targets)?)?
+    classifier(p, d, s, r)
+}
+
+// ---- Choosing the penalty ----
+
+pub fn ridge_cv(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    d.x.require_finite()?
+    let r = choose(p, d, d, [])?
+    let m = learn.model.regression(p, d, r.coef, r.intercept)
+    m.facts = r.facts
+    m
+}
+
+pub fn ridge_classifier_cv(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    d.x.require_finite()?
+    let s = signs(p, d)?
+    let r = choose(p, s.data, d, s.classes)?
+    let m = learn.model.Model.new(p, d, .Linear(learn.model.Linear { outputs: s.data.targets, coef: r.coef, intercept: r.intercept, link: .Labels }))
+    m.classes = s.classes
+    m.facts = r.facts
+    m
+}
+
+priv struct Chosen { coef: Vec<f64>, intercept: Vec<f64>, facts: Vec<learn.model.Fact> }
+
+// `d` has the targets to fit; `raw` is the data as given, whose labels cross-validation sees.
+priv fn choose(p: learn.param.Params, d: learn.data.Data, raw: learn.data.Data, classes: Vec<Vec<f64>>) -> Chosen needs { learn.Work } fails { orge.Error } {
+    let alphas = p.nums("alphas")?
+    let per_target = p.has("alpha_per_target") && p.flag("alpha_per_target")?
+    let keep = p.flag("store_cv_results")?
+    if alphas.len() == 0 { fail orge.error("${p.estimator}: alphas is empty") }
+    let scoring = p.text("scoring")
+    if p.text("cv") == "None" && raw.folds.len() == 0 {
+        for i in 0..alphas.len() { if !(alphas[i] > 0.0) || alphas[i].is_infinite() { fail orge.error("alphas[$i] == ${alphas[i]}, must be > 0.0.") } }
+        return leave_one_out(d, p.flag("fit_intercept")?, alphas, scoring, per_target, keep, classes, d.x.is_sparse() == false && p.has("gcv_mode") && p.text("gcv_mode") == "svd")?
+    }
+    if keep { fail orge.error("cv!=None and store_cv_results=True are incompatible") }
+    if per_target { fail orge.error("cv!=None and alpha_per_target=True are incompatible") }
+    let q = learn.param.Params.of(if classes.len() == 0 { "Ridge" } else { "RidgeClassifier" })?
+    q.set("fit_intercept", p.text("fit_intercept"))?
+    if d.x.is_sparse() { q.set("solver", "sparse_cg")? }
+    if classes.len() != 0 { q.set("class_weight", "None")? }
+    let name = if scoring != "None" { scoring } else if classes.len() == 0 { "r2" } else { "accuracy" }
+    let base = raw.around(raw.x.same())
+    base.weights = d.weights.clone()
+    let folds = learn.folds.make(p.text("cv"), raw, classes.len() != 0)?
+    let best: (f64, f64) = (-std.f64.INFINITY, alphas[0])
+    for a in alphas {
+        q.set("alpha", "$a")?
+        let sum: f64 = 0.0
+        for f in folds {
+            let part = base.select(f.train)
+            let m = if classes.len() == 0 { ridge_regressor(q, part)? } else { ridge_classifier(q, part)? }
+            sum += learn.metrics.score(m, base.select(f.held), name)?
+        }
+        let s = sum / folds.len().to_f64()
+        if s > best.0 { best = (s, a) }
+    }
+    q.set("alpha", "${best.1}")?
+    let r = ridge(q, d, Vec.filled<f64>(d.targets, best.1))?
+    Chosen { coef: r.coef, intercept: r.intercept, facts: [
+        learn.model.number("alpha_", best.1)
+        learn.model.number("best_score_", best.0)
+    ] }
+}
+
+// The error on each row had it been left out follows from one decomposition: with the hat matrix H, which includes the intercept, it is
+// (y_i - f_i) / (1 - H_ii) (see the notes in scikit-learn's `_RidgeGCV`).
+priv fn leave_one_out(d: learn.data.Data, intercept: bool, alphas: Vec<f64>, scoring: str, per_target: bool, keep: bool, classes: Vec<Vec<f64>>, exact: bool) -> Chosen needs { learn.Work } fails { orge.Error } {
+    let c = learn.centred.Centred.of(d, intercept)?
+    let (n, q, t) = (c.rows(), c.cols(), c.targets)
+    let dual = n <= q
+    let size = if dual { n } else { q }
+    // With an intercept, the smaller problem has the eigenvalue 0 in the direction of the root weights. Moving it above all others keeps the
+    // rounding errors of the others out of it; it is left out below.
+    let lone = dual && intercept
+    let root: Vec<f64> = if lone { [if c.root.len() == 0 { 1.0 } else { c.root[i] } for i in 0..n] } else { [] }
+    let far: f64 = 0.0
+    let e = learn.la.Eigen { values: [], vectors: [] }
+    if exact {
+        let x = learn.la.transpose(c.dense(), n, q)
+        far = 2.0 * learn.la.square_sum(x) + 1.0
+        if lone { learn.la.append(mut x, [v * std.f64.sqrt(far / learn.la.dot(root, root)) for v in root]) }
+        let s = learn.la.Math.svd(x, n, if lone { q + 1 } else { q })
+        e = learn.la.Eigen { values: [v * v for v in s.values], vectors: if dual { s.u } else { s.v } }
+    } else {
+        let g = if dual { c.outer() } else { c.gram() }
+        if lone {
+            for i in 0..n { far += 2.0 * g[i * n + i] }
+            far += 1.0
+            for i in 0..n { learn.la.axpy(mut g[i * n..(i + 1) * n], far * root[i] / learn.la.dot(root, root), root) }
+        }
+        e = learn.la.Math.eigen(g, size, true)
+    }
+    // Rounding makes small eigenvalues negative.
+    for i in 0..size { if e.values[i] < 0.0 { e.values[i] = 0.0 } }
+    let skip = size
+    if lone {
+        skip = 0
+        for k in 1..size { if e.values[k] > e.values[skip] { skip = k } }
+    }
+    // Row i of `z` holds the coordinates of row i in the basis of eigenvectors.
+    let z: Vec<f64> = if dual { learn.la.transpose(e.vectors, n, n) } else { learn.la.Math.row_products(c.dense(), n, e.vectors, q, q) }
+    let xy: Vec<f64> = if dual { c.y.clone() } else { c.cross() }
+    let turned = learn.la.Math.row_products(xy, t, e.vectors, size, size)
+    let share: Vec<f64> = [if !intercept { 0.0 } else if d.weights.len() == 0 { 1.0 / n.to_f64() } else { d.weights[i] / c.total } for i in 0..n]
+    let kept: Vec<f64> = if keep { Vec.filled<f64>(n * t * alphas.len(), 0.0) } else { [] }
+    let best_score = Vec.filled<f64>(if per_target { t } else { 1 }, -std.f64.INFINITY)
+    let best_alpha = Vec.filled<f64>(best_score.len(), alphas[0])
+    for a in 0..alphas.len() {
+        let alpha = alphas[a]
+        let shrink: Vec<f64> = [if k == skip { 0.0 } else { 1.0 / (e.values[k] + alpha) } for k in 0..size]
+        let error = Vec.filled<f64>(n * t, 0.0)
+        for i in 0..n {
+            let row = z[i * size..(i + 1) * size]
+            let h: f64 = 0.0
+            for k in 0..size { h += row[k] * row[k] * shrink[k] }
+            // Dual: c_i / G_ii, where G is the inverse without the direction of the intercept. Primal: residual over 1 - H_ii.
+            let below = if dual { h } else { 1.0 - h - share[i] }
+            for j in 0..t {
+                let f: f64 = 0.0
+                for k in 0..size { f += row[k] * shrink[k] * turned[j * size + k] }
+                error[i * t + j] = (if dual { f } else { c.y[j * n + i] - f }) / below
+            }
+        }
+        let shown: Vec<f64> = error.clone()
+        if scoring == "None" { for i in 0..n * t { shown[i] = error[i] * error[i] } } else {
+            for i in 0..n { for j in 0..t {
+                let v = c.y[j * n + i] - error[i * t + j]
+                shown[i * t + j] = c.y_mean[j] + if c.root.len() == 0 { v } else { v / c.root[i] }
+            } }
+        }
+        if keep { for i in 0..n * t { kept[i * alphas.len() + a] = shown[i] } }
+        let scores: Vec<f64> = []
+        for g in 0..best_score.len() {
+            // One score per target, or one for all.
+            let some: Vec<f64> = if per_target { [shown[i * t + g] for i in 0..n] } else { shown.clone() }
+            if scoring == "None" { scores.push(-learn.la.sum(some) / some.len().to_f64()) } else if classes.len() == 0 {
+                let y: Vec<f64> = if per_target { [d.y[i * t + g] for i in 0..n] } else { d.y.clone() }
+                scores.push(learn.metrics.regression(scoring, y, some, if per_target { 1 } else { t }, d.weights)?)
+            } else { scores.push(score_signs(scoring, d, some)?) }
+        }
+        for g in 0..scores.len() { if a == 0 || scores[g] > best_score[g] {
+            best_score[g] = scores[g]
+            best_alpha[g] = alpha
+        } }
+    }
+    let coef: Vec<f64> = []
+    for j in 0..t {
+        let alpha = best_alpha[if per_target { j } else { 0 }]
+        let w = Vec.filled<f64>(size, 0.0)
+        for k in 0..size { if k != skip { learn.la.axpy(mut w, turned[j * size + k] / (e.values[k] + alpha), e.vectors[k * size..(k + 1) * size]) } }
+        coef.append_copy(if dual { c.back(w) } else { w })
+    }
+    let own: Vec<u64> = if per_target { [t] } else { [] }
+    let facts: Vec<learn.model.Fact> = [learn.model.Fact { name: "alpha_", value: learn.model.Array { shape: own.clone(), values: best_alpha } }, learn.model.Fact { name: "best_score_", value: learn.model.Array { shape: own, values: best_score } }]
+    if keep { facts.push(learn.model.Fact { name: "cv_results_", value: learn.model.Array { shape: [n, t, alphas.len()], values: kept } }) }
+    let b = c.intercepts(coef)
+    Chosen { coef, intercept: b, facts }
+}
+
+// Scores predictions of targets that are -1 or 1, one column for two classes or one per class.
+priv fn score_signs(scoring: str, d: learn.data.Data, f: Vec<f64>) -> f64 fails { orge.Error } {
+    let (n, t) = (d.x.rows(), d.targets)
+    let top: fn([f64]) -> u32 = { v =>
+        if v.len() == 1 { return if v[0] > 0.0 { 1u32 } else { 0u32 } }
+        let best: u64 = 0
+        for k in 1..v.len() { if v[k] > v[best] { best = k } }
+        best.to_u32()
+    }
+    let y: Vec<u32> = [top(d.y[i * t..(i + 1) * t]) for i in 0..n]
+    let g: Vec<u32> = [top(f[i * t..(i + 1) * t]) for i in 0..n]
+    learn.metrics.classification(scoring, y, g, if t == 1 { 2 } else { t }, d.weights)?
+}

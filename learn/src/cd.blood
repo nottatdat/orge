@@ -1,0 +1,555 @@
+/// Lasso and elastic net by coordinate descent, for one target or for several that choose their features together.
+///
+/// Minimizes `|y - X w|^2 / (2 n) + alpha r |w|_1 + alpha (1 - r) / 2 |w|^2`; for several targets the length of a feature's coefficients takes the place of `|w_j|`.
+/// The stopping rule by the duality gap and the safe screening of features follow scikit-learn's `_cd_fast` closely (BSD-3-Clause, see NOTICE).
+namespace learn.cd
+
+// ---- The descent ----
+
+/// The features, centred and multiplied by the roots of the weights. Sparse columns are only multiplied: their means are kept apart.
+pub struct Problem {
+    n: u64
+    p: u64
+    x: learn.data.Columns
+    /// The means of sparse columns; empty for dense data or without an intercept.
+    mean: Vec<f64>
+    /// The roots of the weights, for sparse data; empty if all are 1.
+    root: Vec<f64>
+    /// The sum of the weights.
+    total: f64
+    /// The squared length of every column; 0 for a constant one.
+    norms: Vec<f64>
+    /// `X'X`, or empty. With it, a step costs as much as there are features, not rows, but half of the digits are lost.
+    gram: Vec<f64>
+}
+
+pub fn Problem.of(c: learn.centred.Centred, move gram: Vec<f64>) -> Problem fails { orge.Error } {
+    let (n, p) = (c.rows(), c.cols())
+    let sparse = c.x.is_sparse()
+    let x = if gram.len() != 0 { learn.data.Columns { rows: n, cols: p, sparse: false, values: [], indptr: [], indices: [] } } else { c.x.columns() }
+    let norms = Vec.filled<f64>(p, 0.0)
+    for j in 0..p {
+        let mean = if c.offset.len() == 0 { 0.0 } else { c.offset[j] }
+        if gram.len() != 0 { norms[j] = gram[j * p + j] } else if sparse {
+            let (sum, rest) = (0.0f64, c.total)
+            for k in x.indptr[j]..x.indptr[j + 1] {
+                let root = if c.root.len() == 0 { 1.0 } else { c.root[x.indices[k].to_u64()] }
+                let v = root * (x.values[k] - mean)
+                sum += v * v
+                rest -= root * root
+                x.values[k] = root * x.values[k]
+            }
+            norms[j] = sum + std.num.max(rest, 0.0) * mean * mean
+        } else {
+            norms[j] = centre(mut x.values[j * n..(j + 1) * n], mean, c.root)
+        }
+        if !norms[j].is_finite() { fail overflow() }
+        // What rounding leaves of a constant column.
+        if norms[j] <= 1.0e-29 * c.total * mean * mean { norms[j] = 0.0 }
+    }
+    let root: Vec<f64> = if sparse { c.root.clone() } else { [] }
+    Problem { n, p, x, mean: if sparse { c.offset.clone() } else { [] }, root, total: c.total, norms, gram }
+}
+
+priv fn centre(mut column: [f64], mean: f64, root: [f64]) -> f64 {
+    for i in 0..column.len() { column[i] = (column[i] - mean) * if root.len() == 0 { 1.0 } else { root[i] } }
+    learn.la.square_sum(column)
+}
+
+priv fn overflow() -> orge.Error {
+    orge.error("Coordinate descent iterations resulted in non-finite parameter values. The input data may contain large values and need to be preprocessed.")
+}
+
+/// Coefficients on their way, with what the steps need to know about them.
+priv struct State {
+    targets: u64
+    /// The targets, one after another, and the sum of their squares.
+    y: Vec<f64>
+    size: f64
+    /// A row of coefficients per target.
+    w: Vec<f64>
+    /// The residuals, one target after another. For sparse data `shift` times the root of the weight is still to be added, so that a step touches stored entries only.
+    r: Vec<f64>
+    shift: Vec<f64>
+    /// With a Gram matrix, instead of the residuals: `X'y` and `X'r`.
+    cross: Vec<f64>
+    slope: Vec<f64>
+}
+
+priv fn State.start(q: Problem, c: learn.centred.Centred, move y: Vec<f64>, targets: u64, init: [f64]) -> State needs { learn.Work } fails { orge.Error } {
+    let size = learn.la.square_sum(y)
+    if !size.is_finite() { fail overflow() }
+    let cross: Vec<f64> = []
+    if q.gram.len() != 0 { for t in 0..targets { cross.append_copy(c.back(y[t * q.n..(t + 1) * q.n])) } }
+    let s = State { targets, size, w: Vec.filled<f64>(targets * q.p, 0.0), r: if q.gram.len() == 0 { y.clone() } else { [] }, shift: Vec.filled<f64>(targets, 0.0), slope: cross.clone(), cross, y }
+    if init.len() != 0 { for t in 0..targets { for j in 0..q.p { if init[t * q.p + j] != 0.0 { s.step(q, j, t, init[t * q.p + j]) } } } }
+    s
+}
+
+// Adds `by` to the coefficient of feature `j` for target `t`.
+@inline
+priv fn State.step(mut s: State, q: Problem, j: u64, t: u64, by: f64) {
+    s.w[t * q.p + j] += by
+    if q.gram.len() != 0 { return learn.la.axpy(mut s.slope[t * q.p..(t + 1) * q.p], -by, q.gram[j * q.p..(j + 1) * q.p]) }
+    if !q.x.sparse { return learn.la.axpy(mut s.r[t * q.n..(t + 1) * q.n], -by, q.x.values[j * q.n..(j + 1) * q.n]) }
+    for k in q.x.indptr[j]..q.x.indptr[j + 1] { s.r[t * q.n + q.x.indices[k].to_u64()] -= by * q.x.values[k] }
+    if q.mean.len() != 0 { s.shift[t] += by * q.mean[j] }
+}
+
+// The product of feature `j` with the residuals of target `t`.
+@inline
+priv fn State.pull(s: State, q: Problem, j: u64, t: u64) -> f64 {
+    if q.gram.len() != 0 { return s.slope[t * q.p + j] }
+    if !q.x.sparse { return learn.la.dot(q.x.values[j * q.n..(j + 1) * q.n], s.r[t * q.n..(t + 1) * q.n]) }
+    let sum: f64 = 0.0
+    for k in q.x.indptr[j]..q.x.indptr[j + 1] { sum += q.x.values[k] * s.r[t * q.n + q.x.indices[k].to_u64()] }
+    // The residuals add up to zero, so the mean of the column does not matter; `shift` does.
+    if q.mean.len() != 0 { sum += s.shift[t] * q.total * q.mean[j] }
+    sum
+}
+
+/// How to descend.
+pub struct Rules {
+    tol: f64
+    max_iter: u64
+    /// Features in random order instead of one after another.
+    random: bool = false
+    seed: u32 = 0
+    positive: bool = false
+    /// Leaves out features that the duality gap proves to be zero.
+    screen: bool = true
+    /// Stops before the first round if the start is good enough.
+    early: bool = true
+}
+
+pub fn rules(p: learn.param.Params) -> Rules fails { orge.Error } {
+    Rules {
+        tol: p.num("tol", 0.0)?, max_iter: p.count("max_iter", 1, 1000)?, random: p.choice("selection", "cyclic random")? == "random", seed: p.count("random_state")?.to_u32(),
+        positive: p.has("positive") && p.flag("positive")?, screen: !p.has("do_screening") || p.flag("do_screening")?, early: !p.has("early_stopping") || p.flag("early_stopping")?,
+    }
+}
+
+priv struct Done { gap: f64, limit: f64, steps: u64, converged: bool }
+
+// The duality gap, the objective, and the largest entry of `pull`.
+priv struct Bound { gap: f64, primal: f64, top: f64 }
+
+// The duality gap for the penalties `alpha |w|_1 + beta / 2 |w|^2`. `pull` receives `x_j' r - beta w_j` for one target and its length for several.
+// Without `alpha` there is no such bound: with `beta` another dual problem gives the gap, and without both it is the squared gradient.
+priv fn State.gap(s: State, q: Problem, alpha: f64, beta: f64, positive: bool, mut pull: [f64]) -> Bound needs { learn.Work } {
+    learn.la.pieces(mut pull, 64, s.targets * std.num.max(q.x.values.len(), q.p) > 500_000) { piece, mut out =>
+        for k in 0..out.len() {
+            let j = piece * 64 + k
+            if s.targets == 1 {
+                out[k] = s.pull(q, j, 0) - if alpha > 0.0 { beta * s.w[j] } else { 0.0 }
+                continue
+            }
+            let sum: f64 = 0.0
+            for t in 0..s.targets {
+                let v = s.pull(q, j, t) - if alpha > 0.0 { beta * s.w[t * q.p + j] } else { 0.0 }
+                sum += v * v
+            }
+            out[k] = std.f64.sqrt(sum)
+        }
+    }
+    // The squares of the residuals, and their product with the targets.
+    let (rr, ry) = (0.0f64, 0.0f64)
+    if q.gram.len() != 0 {
+        ry = s.size - learn.la.dot(s.w, s.cross)
+        rr = ry - learn.la.dot(s.w, s.slope)
+    } else if q.mean.len() == 0 {
+        rr = learn.la.square_sum(s.r)
+        ry = learn.la.dot(s.r, s.y)
+    } else { for t in 0..s.targets { for i in 0..q.n {
+        let r = s.r[t * q.n + i] + s.shift[t] * if q.root.len() == 0 { 1.0 } else { q.root[i] }
+        rr += r * r
+        ry += r * s.y[t * q.n + i]
+    } } }
+    let ww = if beta > 0.0 { learn.la.square_sum(s.w) } else { 0.0 }
+    let primal = 0.5 * (rr + beta * ww)
+    if alpha == 0.0 {
+        let sum: f64 = 0.0
+        for j in 0..q.p {
+            // A coefficient at its bound may have a slope that points below zero.
+            if positive && pull[j] < 0.0 && (beta > 0.0 || s.w[j] == 0.0) { continue }
+            sum += pull[j] * pull[j]
+        }
+        return Bound { gap: if beta == 0.0 { sum } else { primal + 0.5 * rr - ry + sum / (2.0 * beta) }, primal, top: 0.0 }
+    }
+    let (top, length) = (0.0f64, 0.0f64)
+    for j in 0..q.p {
+        top = std.num.max(top, if positive { pull[j] } else { pull[j].abs() })
+        if s.targets == 1 { length += s.w[j].abs() } else {
+            let sum: f64 = 0.0
+            for t in 0..s.targets { sum += s.w[t * q.p + j] * s.w[t * q.p + j] }
+            length += std.f64.sqrt(sum)
+        }
+    }
+    let scale = if top > alpha { alpha / top } else { 1.0 }
+    Bound { gap: primal + alpha * length + scale * scale * primal - scale * ry, primal: primal + alpha * length, top }
+}
+
+// Removes the features from `active` that are zero in every solution within reach of the gap (Ndiaye and others, "Gap safe screening rules").
+priv fn State.screen(mut s: State, q: Problem, alpha: f64, beta: f64, b: Bound, pull: [f64], mut active: Vec<u32>) {
+    // The gap is a difference of two numbers of the size of `y'y`; its rounding error counts as well.
+    let radius = std.f64.sqrt(2.0 * (b.gap.abs() + 4.0 * std.f64.EPSILON * s.size)) / alpha
+    let kept: Vec<u32> = []
+    for a in active {
+        let j = a.to_u64()
+        let far = (1.0 - (pull[j] / std.num.max(alpha, b.top)).abs()) / std.f64.sqrt(q.norms[j] + beta)
+        if !(far > radius) {
+            kept.push(a)
+            continue
+        }
+        for t in 0..s.targets { s.clear(q, j, t) }
+    }
+    active = kept
+}
+
+priv fn State.clear(mut s: State, q: Problem, j: u64, t: u64) {
+    let w = s.w[t * q.p + j]
+    if w != 0.0 { s.step(q, j, t, -w) }
+    s.w[t * q.p + j] = 0.0
+}
+
+// Moves the coefficients of feature `j` to their best values. Gives the largest change and the largest coefficient.
+@inline
+priv fn State.improve(mut s: State, q: Problem, j: u64, alpha: f64, beta: f64, positive: bool, mut goal: [f64]) -> (f64, f64) {
+    let below = q.norms[j] + beta
+    if s.targets == 1 {
+        let w = s.w[j]
+        let v = s.pull(q, j, 0) + w * q.norms[j]
+        let next = if positive && v < 0.0 { 0.0 } else { learn.sag.soft(v, alpha) / below }
+        if next != w {
+            s.step(q, j, 0, next - w)
+            s.w[j] = next
+        }
+        return ((next - w).abs(), next.abs())
+    }
+    let sum: f64 = 0.0
+    for t in 0..s.targets {
+        goal[t] = s.pull(q, j, t) + s.w[t * q.p + j] * q.norms[j]
+        sum += goal[t] * goal[t]
+    }
+    let length = std.f64.sqrt(sum)
+    let shrink = if length > alpha { (1.0 - alpha / length) / below } else { 0.0 }
+    let (change, size) = (0.0f64, 0.0f64)
+    for t in 0..s.targets {
+        let (w, next) = (s.w[t * q.p + j], goal[t] * shrink)
+        if next != w {
+            s.step(q, j, t, next - w)
+            s.w[t * q.p + j] = next
+        }
+        change = std.num.max(change, (next - w).abs())
+        size = std.num.max(size, next.abs())
+    }
+    (change, size)
+}
+
+priv fn State.descend(mut s: State, q: Problem, alpha: f64, beta: f64, o: Rules, mut rng: orge.num.Mt19937) -> Done needs { learn.Work } {
+    let limit = o.tol * s.size
+    let pull = Vec.filled<f64>(q.p, 0.0)
+    let goal = Vec.filled<f64>(s.targets, 0.0)
+    let b = s.gap(q, alpha, beta, o.positive, mut pull)
+    // A Gram matrix without full rank can make the gap negative.
+    if o.early && b.gap <= limit && (b.gap >= 0.0 || q.gram.len() == 0) { return Done { gap: b.gap, limit, steps: 0, converged: true } }
+    let active: Vec<u32> = []
+    for j in 0..q.p { if q.norms[j] > 0.0 { active.push(j.to_u32()) } else { for t in 0..s.targets { s.clear(q, j, t) } } }
+    let screening = o.screen && alpha > 0.0
+    if screening { s.screen(q, alpha, beta, b, pull, mut active) }
+    for round in 1..o.max_iter + 1 {
+        let (change, size) = (0.0f64, 0.0f64)
+        for k in 0..active.len() {
+            let j = active[if o.random { rng.below_eq(active.len() - 1) } else { k }].to_u64()
+            let (by, w) = s.improve(q, j, alpha, beta, o.positive, mut goal)
+            change = std.num.max(change, by)
+            size = std.num.max(size, w)
+        }
+        // The gap costs a round, so it waits until the steps are small. One feature is solved exactly.
+        if !(size == 0.0 || change / size <= o.tol || round == o.max_iter || active.len() <= 1) { continue }
+        b = s.gap(q, alpha, beta, o.positive, mut pull)
+        // A gap at the level of rounding errors is none.
+        if (alpha > 0.0 || beta > 0.0) && b.gap.abs() <= 2.0 * std.f64.EPSILON * b.primal { b.gap = 0.0 }
+        if b.gap <= limit { return Done { gap: b.gap, limit, steps: round, converged: true } }
+        if screening { s.screen(q, alpha, beta, b, pull, mut active) }
+    }
+    Done { gap: b.gap, limit, steps: o.max_iter, converged: false }
+}
+
+// ---- Many penalties ----
+
+/// Solutions for a list of penalties: for each one the coefficients, a row per target, the duality gap and the rounds.
+pub struct Path { coef: Vec<f64>, gaps: Vec<f64>, steps: Vec<f64>, warnings: Vec<str> }
+
+/// Solves for `alphas` in their order, each from the solution before it. `c` has the targets `first..first + targets`.
+pub fn path(q: Problem, c: learn.centred.Centred, first: u64, targets: u64, alphas: [f64], l1_ratio: f64, o: Rules, init: [f64]) -> Path needs { learn.Work } fails { orge.Error } {
+    let s = State.start(q, c, std.slice.to_vec(c.y[first * q.n..(first + targets) * q.n]), targets, init)?
+    let out = Path { coef: [], gaps: [], steps: [], warnings: [] }
+    let rng = orge.num.Mt19937.new(o.seed)
+    for a in alphas {
+        let (alpha, beta) = (a * l1_ratio * q.total, a * (1.0 - l1_ratio) * q.total)
+        let d = s.descend(q, alpha, beta, o, mut rng)
+        for v in s.w { if !v.is_finite() { fail overflow() } }
+        learn.la.append(mut out.coef, s.w)
+        out.gaps.push(d.gap / q.total)
+        out.steps.push(d.steps.to_f64())
+        // One example is enough.
+        if !d.converged && out.warnings.len() == 0 {
+            let more = if alpha == 0.0 { " Without an L1 penalty, the solvers of Ridge and LinearRegression are better." } else { "" }
+            out.warnings.push("Objective did not converge. You might want to increase the number of iterations, check the scale of the features or consider increasing regularisation. Duality gap: ${d.gap}, tolerance: ${d.limit}, alpha: $a.$more")
+        }
+    }
+    out
+}
+
+/// The number of penalties if the parameter `alphas` asks for a grid: a whole number. Anything else lists the penalties themselves; a single one is written with a point, as `1.0`.
+priv fn grid_size(p: learn.param.Params) -> Option<u64> fails { orge.Error } {
+    if p.is_none("alphas") { return .Some(100) }
+    let k = std.num.parse_u64(p.text("alphas")) catch { _ => return .None }
+    if k == 0 || k > 1_000_000 { fail orge.error("${p.estimator}: alphas must ask for 1 to 1000000 penalties, not $k") }
+    .Some(k)
+}
+
+// The penalties in descending order: those given, or `size` of them in equal ratios from the smallest that makes all coefficients zero.
+priv fn grid(p: learn.param.Params, c: learn.centred.Centred, l1_ratio: f64, positive: bool) -> Vec<f64> needs { learn.Work } fails { orge.Error } {
+    let .Some(size) = grid_size(p)? else {
+        let given = p.nums("alphas")?
+        if given.len() == 0 { fail orge.error("${p.estimator}: alphas is empty") }
+        for i in 0..given.len() { if !(given[i] >= 0.0) || given[i].is_infinite() { fail orge.error("alphas[$i] == ${given[i]}, must be >= 0.0.") } }
+        std.slice.sort_f64(mut given)
+        given.reverse()
+        return given
+    }
+    if l1_ratio == 0.0 {
+        fail orge.error("Automatic alpha grid generation is not supported for l1_ratio=0. Please supply a grid by providing your estimator with the appropriate `alphas=` argument.")
+    }
+    let eps = p.positive("eps")?
+    let cross = c.cross()
+    let top: f64 = 0.0
+    for j in 0..c.cols() {
+        let sum: f64 = 0.0
+        for t in 0..c.targets { sum += cross[t * c.cols() + j] * cross[t * c.cols() + j] }
+        if positive && cross[j] < 0.0 { continue }
+        top = std.num.max(top, std.f64.sqrt(sum))
+    }
+    top = top / (c.total * l1_ratio)
+    if !top.is_finite() { fail overflow() }
+    if top <= 1.0e-15 { return Vec.filled<f64>(size, 1.0e-15) }
+    [if i == 0 { top } else { top * std.f64.pow(eps, i.to_f64() / (size - 1).to_f64()) } for i in 0..size]
+}
+
+/// The Gram matrix that the parameter `precompute` asks for: none, `X'X`, or the given numbers, row by row. `auto` wants one if there are more rows than columns.
+/// The given ones belong to the centred data; if centring changes the data, they are of no use and a warning is added.
+pub fn gram(p: learn.param.Params, c: learn.centred.Centred, mut warnings: Vec<str>) -> Vec<f64> needs { learn.Work } fails { orge.Error } {
+    if c.x.is_sparse() { return [] }
+    let k = c.cols()
+    let wanted = match p.text("precompute") {
+        "auto" => c.rows() > k
+        "True" => true
+        "False" | "None" => false
+        _ => {
+            let given = p.nums("precompute")?
+            if given.len() != k * k { fail orge.error("The shapes of the inputs Gram and Xy do not match.") }
+            let moved = false
+            for m in c.offset { if m.abs() > 1.0e-8 { moved = true } }
+            if !moved {
+                check_gram(c, given)?
+                return given
+            }
+            warnings.push("Gram matrix was provided but X was centered to fit intercept: recomputing Gram matrix.")
+            c.rows() > k
+        }
+    }
+    if wanted { c.gram() } else { [] }
+}
+
+// Compares one element. The tolerance allows for a matrix that was made with 32-bit numbers.
+priv fn check_gram(c: learn.centred.Centred, given: [f64]) fails { orge.Error } {
+    let k = c.cols()
+    let (i, j) = (k / 2, std.num.min(k / 2 + 1, k - 1))
+    let (sum, row) = (0.0f64, Vec.filled<f64>(k, 0.0))
+    for r in 0..c.rows() {
+        c.fill(r, r + 1, mut row)
+        sum += row[i] * row[j]
+    }
+    if !((sum - given[i * k + j]).abs() <= 1.0e-5 + 1.0e-4 * given[i * k + j].abs()) {
+        fail orge.error("Gram matrix passed in via 'precompute' parameter did not pass validation when a single element was checked - please check that it was computed properly. For element ($i,$j) we computed $sum but the user-supplied value was ${given[i * k + j]}.")
+    }
+}
+
+// ---- Estimators ----
+
+// Weights that add up to the number of rows, so that their scale does not matter.
+priv fn even_weights(d: learn.data.Data) -> Vec<f64> fails { orge.Error } {
+    d.require_positive_weights()?
+    if d.weights.len() == 0 { return [] }
+    let total = learn.la.sum(d.weights)
+    if !(total > 0.0) { fail orge.error("the weights add up to zero") }
+    [w * d.weights.len().to_f64() / total for w in d.weights]
+}
+
+priv fn view_of(p: learn.param.Params, d: learn.data.Data, weights: [f64]) -> learn.centred.Centred needs { learn.Work } fails { orge.Error } {
+    learn.centred.make(d.x, d.y, d.targets, weights, p.flag("fit_intercept")?)?
+}
+
+priv fn l1_ratio(p: learn.param.Params) -> f64 fails { orge.Error } { if p.has("l1_ratio") { p.num("l1_ratio", 0.0, 1.0)? } else { 1.0 } }
+
+// Several targets share their features only in the estimators whose names say so.
+priv fn joint(p: learn.param.Params) -> bool { p.estimator.starts_with("MultiTask") }
+
+// The coefficients to start from, or none.
+priv fn start(d: learn.data.Data) -> [f64] fails { orge.Error } {
+    let k = d.targets * d.x.cols()
+    if d.init.len() == 0 { return d.init[..] }
+    if d.init.len() != k && d.init.len() != k + d.targets { fail orge.error("there are ${d.init.len()} numbers to start from, expected $k coefficients") }
+    for v in d.init { if !v.is_finite() { fail orge.error("a coefficient to start from is NaN or infinite") } }
+    d.init[0..k]
+}
+
+/// `Lasso`, `ElasticNet`, `MultiTaskLasso` and `MultiTaskElasticNet`.
+pub fn elastic_net(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    let alpha = p.num("alpha", 0.0)?
+    if alpha.is_infinite() { fail orge.error("${p.estimator}: alpha must be finite") }
+    fit(p, d, alpha, l1_ratio(p)?)?
+}
+
+priv fn fit(p: learn.param.Params, d: learn.data.Data, alpha: f64, ratio: f64) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    d.x.require_finite()?
+    let (o, init) = (rules(p)?, start(d)?)
+    let c = view_of(p, d, even_weights(d)?)?
+    let warnings: Vec<str> = []
+    if alpha == 0.0 { warnings.push("With alpha=0, this algorithm does not converge well. You are advised to use the LinearRegression estimator") }
+    let q = Problem.of(c, if p.has("precompute") { gram(p, c, mut warnings)? } else { [] })?
+    let (coef, gaps, steps): (Vec<f64>, Vec<f64>, Vec<f64>) = ([], [], [])
+    let at_once = if joint(p) { d.targets } else { 1 }
+    let k = at_once * q.p
+    for part in 0..d.targets / at_once {
+        let from: [f64] = if init.len() == 0 { init } else { init[part * k..(part + 1) * k] }
+        let r = path(q, c, part * at_once, at_once, [alpha], ratio, o, from)?
+        learn.la.append(mut coef, r.coef)
+        learn.la.append(mut gaps, r.gaps)
+        learn.la.append(mut steps, r.steps)
+        for w in r.warnings { warnings.push(w.clone()) }
+    }
+    let b = c.intercepts(coef)
+    let m = learn.model.regression(p, d, coef, b)
+    let shape: Vec<u64> = if gaps.len() == 1 { [] } else { [gaps.len()] }
+    m.put("dual_gap_", shape.clone(), gaps)
+    m.put("n_iter_", shape, steps)
+    m.warnings = warnings
+    m
+}
+
+/// `lasso_path` and `enet_path`: solutions for many penalties, without intercept. The model has the coefficients of the last one.
+/// Facts: `alphas`, `coefs` (targets, features, penalties), `dual_gaps`, `n_iters`. Several targets choose their features together.
+pub fn whole_path(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    d.x.require_finite()?
+    let (o, init, ratio) = (rules(p)?, start(d)?, l1_ratio(p)?)
+    if o.positive && d.targets > 1 { fail orge.error("positive=True is not allowed for multi-output (y.ndim != 1)") }
+    let c = learn.centred.make(d.x, d.y, d.targets, [], false)?
+    let warnings: Vec<str> = []
+    let alphas = grid(p, c, ratio, o.positive)?
+    let q = Problem.of(c, if d.targets == 1 { gram(p, c, mut warnings)? } else { [] })?
+    let r = path(q, c, 0, d.targets, alphas, ratio, o, init)?
+    let (k, size) = (alphas.len(), d.targets * q.p)
+    let m = learn.model.regression(p, d, std.slice.to_vec(r.coef[(k - 1) * size..k * size]), Vec.filled<f64>(d.targets, 0.0))
+    m.put("coefs", [d.targets, q.p, k], learn.la.transpose(r.coef, k, size))
+    m.put("alphas", [k], alphas)
+    m.put("dual_gaps", [k], r.gaps.clone())
+    m.put("n_iters", [k], r.steps.clone())
+    warnings.append_cloned(r.warnings)
+    m.warnings = warnings
+    m
+}
+
+// The mean squared errors on the rows left out: for every ratio, one per penalty.
+priv struct Tried { errors: Vec<f64>, warnings: Vec<str>, failure: Option<orge.Error> = .None }
+
+// Folds run in parallel, where only our own kernels may be used.
+priv fn fold_alone(p: learn.param.Params, d: learn.data.Data, f: learn.folds.Fold, ratios: [f64], grids: [Vec<f64>], o: Rules) -> Tried needs { std.tasks.Tasks } fails { orge.Error } {
+    provide { learn.la.Math.Own } { try_fold(p, d, f, ratios, grids, o)? }
+}
+
+priv fn try_fold(p: learn.param.Params, d: learn.data.Data, f: learn.folds.Fold, ratios: [f64], grids: [Vec<f64>], o: Rules) -> Tried needs { learn.Work } fails { orge.Error } {
+    let (part, held) = (d.select(f.train), d.select(f.held))
+    let c = view_of(p, part, even_weights(part)?)?
+    let out = Tried { errors: [], warnings: [] }
+    let q = Problem.of(c, if p.has("precompute") { gram(p, c, mut out.warnings)? } else { [] })?
+    let share = even_weights(held)?
+    let (n, targets) = (held.x.rows(), d.targets)
+    for i in 0..ratios.len() {
+        let r = path(q, c, 0, targets, grids[i], ratios[i], o, [])?
+        for w in r.warnings { out.warnings.push(w.clone()) }
+        let k = grids[i].len()
+        let guess = held.x.scores(r.coef, offsets(c, r.coef, k), k * targets)
+        for a in 0..k {
+            let sum: f64 = 0.0
+            for row in 0..n { for t in 0..targets {
+                let e = guess[(row * k + a) * targets + t] - held.y[row * targets + t]
+                sum += e * e * if share.len() == 0 { 1.0 } else { share[row] }
+            } }
+            out.errors.push(sum / (n * targets).to_f64())
+        }
+    }
+    out
+}
+
+// The intercepts of `k` sets of coefficients.
+priv fn offsets(c: learn.centred.Centred, coef: [f64], k: u64) -> Vec<f64> {
+    let (out, size): (Vec<f64>, u64) = ([], c.targets * c.cols())
+    for a in 0..k { out.append_copy(c.intercepts(coef[a * size..(a + 1) * size])) }
+    out
+}
+
+/// `LassoCV`, `ElasticNetCV`, `MultiTaskLassoCV` and `MultiTaskElasticNetCV`: the penalty, and the ratio if there are several, with the smallest error over the folds.
+pub fn cross_validated(p: learn.param.Params, d: learn.data.Data) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    d.x.require_finite()?
+    if !joint(p) && d.targets > 1 { fail orge.error("For multi-task outputs, use MultiTask${p.estimator}") }
+    let o = rules(p)?
+    let ratios: Vec<f64> = if p.has("l1_ratio") { p.nums("l1_ratio")? } else { [1.0] }
+    if ratios.len() == 0 { fail orge.error("${p.estimator}: l1_ratio is empty") }
+    for r in ratios { if !(r >= 0.0 && r <= 1.0) { fail orge.error("${p.estimator}: l1_ratio must be between 0 and 1, not $r") } }
+    let c = view_of(p, d, even_weights(d)?)?
+    let grids: Vec<Vec<f64>> = []
+    for r in ratios { grids.push(grid(p, c, r, o.positive)?) }
+    let folds = learn.folds.make(p.text("cv"), d, false)?
+    let q = p.clone()
+    // A matrix given for all rows does not belong to a fold.
+    if p.has("precompute") && p.text("precompute").contains(",") { q.set("precompute", "auto")? }
+    let tried = learn.la.tasks(folds.len(), true, { i =>
+        provide { std.tasks.Tasks.Deterministic } {
+            try { fold_alone(q, d, folds[i], ratios, grids, o)? } catch { e => Tried { errors: [], warnings: [], failure: .Some(e) } }
+        }
+    })
+    let k = grids[0].len()
+    let errors: Vec<f64> = Vec.with_capacity(ratios.len() * k * folds.len())
+    let warnings: Vec<str> = []
+    for t in tried {
+        if t.failure is .Some(e) { fail e.clone() }
+        if warnings.len() == 0 && t.warnings.len() != 0 { warnings.push(t.warnings[0].clone()) }
+    }
+    let best = (0u64, 0u64, std.f64.INFINITY)
+    for i in 0..ratios.len() { for a in 0..k {
+        let sum: f64 = 0.0
+        for t in tried {
+            errors.push(t.errors[i * k + a])
+            sum += t.errors[i * k + a]
+        }
+        if sum < best.2 { best = (i, a, sum) }
+    } }
+    let (ratio, alpha) = (ratios[best.0], grids[best.0][best.1])
+    if p.has("precompute") && p.text("precompute") == "auto" { q.set("precompute", "False")? }
+    let m = fit(q, d, alpha, ratio)?
+    m.params = p.clone()
+    m.put_number("alpha_", alpha)
+    if p.has("l1_ratio") { m.put_number("l1_ratio_", ratio) }
+    let given = grid_size(p)? is .None
+    let all: Vec<f64> = []
+    for i in 0..if given { 1 } else { ratios.len() } { learn.la.append(mut all, grids[i]) }
+    m.put("alphas_", if all.len() == k { [k] } else { [ratios.len(), k] }, all)
+    // As in scikit-learn, dimensions of length 1 are left out.
+    m.put("mse_path_", [s for s in [ratios.len(), k, folds.len()] if s != 1], errors)
+    warnings.append_cloned(m.warnings)
+    m.warnings = warnings
+    m
+}

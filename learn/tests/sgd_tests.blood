@@ -1,0 +1,169 @@
+namespace learn.sgd_tests
+
+fn problem(n: u64, p: u64, seed: u32) -> learn.data.Data fails { orge.Error } {
+    let rng = orge.num.Mt19937.new(seed)
+    let x: Vec<f64> = [(rng.unit_f64() * 2.0 - 1.0) * (if rng.unit_f64() < 0.4 { 0.0 } else { 1.0 }) for _i in 0..n * p]
+    let y: Vec<f64> = [if x[i * p] * 2.0 - x[i * p + 1] + rng.unit_f64() - 0.5 > 0.1 { 1.0 } else { 0.0 } for i in 0..n]
+    learn.data.Data { x: learn.data.Matrix.dense(x, n, p)?, y }
+}
+
+fn params(text: str) -> learn.param.Params fails { orge.Error } {
+    let words: Vec<str> = [w.clone() for w in text.split(" ")]
+    let p = learn.param.Params.of(words[0])?
+    for i in 1..words.len() {
+        let pair: Vec<str> = [w.clone() for w in words[i].split("=")]
+        p.set(pair[0], pair[1])?
+    }
+    p
+}
+
+fn close(a: [f64], b: [f64], by: f64) {
+    assert(a.len() == b.len())
+    for i in 0..a.len() { assert((a[i] - b[i]).abs() <= by * (1.0 + b[i].abs())) }
+}
+
+fn coef(m: learn.model.Model) -> Vec<f64> fails { orge.Error } {
+    let out = m.numbers("coef_")?
+    out.append_copy(m.numbers("intercept_")?)
+    out
+}
+
+test "slopes of the losses match differences" {
+    for name in ["hinge", "squared_hinge", "perceptron", "log_loss", "modified_huber", "squared_error", "huber", "epsilon_insensitive", "squared_epsilon_insensitive"] {
+        let l = learn.sgd.loss_of(params("SGDClassifier loss=$name epsilon=0.3")?, true)?
+        for y in [-1.0f64, 1.0] { for k in 0..61 {
+            // No point lies on a kink.
+            let p = k.to_f64() * 0.1 - 3.0123
+            let slope = (l.value(y, p + 1.0e-6) - l.value(y, p - 1.0e-6)) / 2.0e-6
+            assert((slope - l.slope(y, p)).abs() < 1.0e-6)
+        } }
+    }
+}
+
+test "sgd reaches the optimum of ridge regression" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(1), learn.la.Math.Own } {
+        // The objective is the mean of half the squared errors plus alpha / 2 |w|^2: ridge with n alpha.
+        let d = problem(200, 4, 1)?
+        let best = coef(learn.fit(params("Ridge alpha=10")?, d)?)?
+        let m = learn.fit(params("SGDRegressor alpha=0.05 learning_rate=invscaling eta0=0.5 power_t=0.6 max_iter=3000 tol=None average=100")?, d)?
+        close(coef(m)?, best, 2.0e-3)
+    } }
+}
+
+test "one step at a time gives the same as a whole run" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(1), learn.la.Math.Own } {
+        let d = problem(60, 5, 2)?
+        for more in ["penalty=l2", "penalty=l2 average=20", "learning_rate=optimal loss=log_loss", "average=True learning_rate=optimal"] {
+            let p = params("SGDClassifier eta0=0.05 learning_rate=invscaling alpha=0.01 shuffle=False tol=None max_iter=4 $more")?
+            let whole = learn.fit(p, d)?
+            p.set("max_iter", "1")?
+            let e = d.clone()
+            let m = learn.fit(p, e)?
+            for _k in 0..3 {
+                p.set("t", "${m.numbers("t_")?[0]}")?
+                let init: Vec<f64> = []
+                if m.fact("average_coef_") is .Some(_) { for name in ["standard_coef_", "standard_intercept_", "average_coef_", "average_intercept_"] { init.append_copy(m.numbers(name)?) } } else { init = coef(m)? }
+                e.init = init
+                m = learn.fit(p, e)?
+            }
+            close(coef(m)?, coef(whole)?, 1.0e-10)
+        }
+    } }
+}
+
+test "the average is the mean of the coefficients, also with an L1 penalty" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(1), learn.la.Math.Own } {
+        let d = problem(50, 5, 3)?
+        for penalty in ["None", "l2", "l1", "elasticnet"] {
+            let p = params("SGDRegressor penalty=$penalty alpha=0.02 learning_rate=constant eta0=0.05 shuffle=False tol=None max_iter=1")?
+            let mean = Vec.filled<f64>(6, 0.0)
+            for k in 1..51 { learn.la.axpy(mut mean, 0.02, coef(learn.fit(p, d.select([i.to_u32() for i in 0..k]))?)?) }
+            p.set("average", "True")?
+            close(coef(learn.fit(p, d)?)?, mean, 1.0e-12)
+        }
+    } }
+}
+
+test "sgd: sparse is dense, a weight scales the step, threads change nothing" {
+    provide { std.tasks.PoolTasks, learn.la.Math.Own } {
+        let d = problem(80, 4, 4)?
+        d.y = [(i % 3).to_f64() for i in 0..80]
+        let (from, at, val): (Vec<u64>, Vec<u32>, Vec<f64>) = ([0], [], [])
+        for i in 0..80 {
+            for j in 0..4 { if d.x.row(i)[j] != 0.0 {
+                at.push(j.to_u32())
+                val.push(d.x.row(i)[j])
+            } }
+            from.push(at.len())
+        }
+        let thin = d.clone()
+        thin.x = learn.data.Matrix.csr(from, at, val, 4)?
+        for penalty in ["l2", "l1", "elasticnet"] {
+            // Sparse data have another step for the intercept, so there is none here.
+            let p = params("SGDClassifier penalty=$penalty alpha=0.01 fit_intercept=False early_stopping=True max_iter=30 tol=None random_state=5")?
+            let one: Vec<f64> = []
+            provide { orge.Threads(1), learn.la.Math.Own } {
+                one = coef(learn.fit(p, d)?)?
+                // With an L1 penalty, a column of sparse data pays what it owes after a row's prediction, as in scikit-learn; so only L2 has to agree.
+                if penalty == "l2" { close(coef(learn.fit(p, thin)?)?, one, 1.0e-9) }
+            }
+            provide { orge.Threads(4), learn.la.Math.Own } {
+                let four = coef(learn.fit(p, d)?)?
+                for j in 0..one.len() { assert(one[j] == four[j]) }
+            }
+        }
+        provide { orge.Threads(1), learn.la.Math.Own } {
+            let heavy = d.clone()
+            heavy.weights = Vec.filled<f64>(80, 2.0)
+            let slow = params("SGDRegressor penalty=None learning_rate=constant eta0=0.01 tol=None max_iter=5")?
+            let fast = params("SGDRegressor penalty=None learning_rate=constant eta0=0.02 tol=None max_iter=5")?
+            close(coef(learn.fit(slow, heavy)?)?, coef(learn.fit(fast, d)?)?, 1.0e-13)
+        }
+    }
+}
+
+test "rows held out do not change the coefficients" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(1), learn.la.Math.Own } {
+        let d = problem(60, 3, 6)?
+        for name in ["SGDClassifier", "SGDRegressor", "Perceptron"] {
+            let p = params("$name early_stopping=True validation_fraction=0.2 tol=None max_iter=5 random_state=2")?
+            let first = coef(learn.fit(p, d)?)?
+            let same: u64 = 0
+            for i in 0..60 {
+                let e = d.clone()
+                e.x = learn.data.Matrix.dense([if k / 3 == i { 3.0 - 2.0 * d.x.all()[k] } else { d.x.all()[k] } for k in 0..180], 60, 3)?
+                let next = coef(learn.fit(p, e)?)?
+                let equal = true
+                for j in 0..4 { if next[j] != first[j] { equal = false } }
+                if equal { same += 1 }
+            }
+            // The twelve rows held out; and some more where the perceptron and the hinge make no step.
+            assert(same >= 12)
+            if name == "SGDRegressor" { assert(same == 12) }
+        }
+    } }
+}
+
+test "sgd: invalid input is refused" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(1), learn.la.Math.Own } {
+        let d = problem(20, 3, 7)?
+        for text in ["SGDClassifier loss=other", "SGDClassifier alpha=0", "SGDClassifier alpha=-1", "SGDClassifier learning_rate=pa1 loss=log_loss", "SGDClassifier eta0=0", "SGDClassifier max_iter=0",
+            "SGDClassifier early_stopping=True validation_fraction=0", "SGDClassifier early_stopping=True validation_fraction=0.99", "SGDClassifier classes=0", "SGDClassifier classes=1,0", "SGDClassifier classes=0,2",
+            "SGDRegressor penalty=l3", "SGDRegressor epsilon=-1", "SGDRegressor t=0", "SGDRegressor penalty=elasticnet l1_ratio=2", "SGDRegressor penalty=None learning_rate=constant eta0=1e300"] {
+            assert(try { learn.fit(params(text)?, d)?; false } catch { _ => true })
+        }
+        for name in ["SGDClassifier", "SGDRegressor", "Perceptron"] {
+            let e = d.clone()
+            e.init = [1.0]
+            assert(try { learn.fit(params(name)?, e)?; false } catch { _ => true })
+            e.init = [1.0, std.f64.NAN, 0.0, 0.0]
+            assert(try { learn.fit(params(name)?, e)?; false } catch { _ => true })
+            let nan = d.clone()
+            nan.x = learn.data.Matrix.dense([std.f64.NAN for _i in 0..60], 20, 3)?
+            assert(try { learn.fit(params(name)?, nan)?; false } catch { _ => true })
+            nan = d.clone()
+            nan.weights = [-1.0 for _i in 0..20]
+            assert(try { learn.fit(params(name)?, nan)?; false } catch { _ => true })
+        }
+    } }
+}

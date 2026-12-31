@@ -1,0 +1,58 @@
+/// Linear models, decision trees and forests with scikit-learn's methods, on top of orge.
+///
+/// Every estimator is a name and parameters, both scikit-learn's: `learn.fit(p, d)` trains one and returns a [[learn.model.Model]].
+namespace learn
+
+/// What training and predicting need: a task pool, and the operations on whole matrices. `provide { std.tasks.PoolTasks, orge.Threads(4), learn.la.Math.Own } { ... }` has both.
+pub bundle Work = { std.tasks.Tasks, learn.la.Math }
+
+/// Trains the estimator that `p` names on `d`.
+/// With `old`, a model of the same estimator, those that build up a model step by step continue it, which is scikit-learn's `warm_start`.
+pub fn fit(p: learn.param.Params, d: learn.data.Data, old: Option<learn.model.Model> = .None) -> learn.model.Model needs { learn.Work } fails { orge.Error } {
+    d.check()?
+    match p.estimator {
+        "LinearRegression" => learn.least.linear_regression(p, d)?
+        "Ridge" => learn.least.ridge_regressor(p, d)?
+        "RidgeCV" => learn.least.ridge_cv(p, d)?
+        "RidgeClassifier" => learn.least.ridge_classifier(p, d)?
+        "RidgeClassifierCV" => learn.least.ridge_classifier_cv(p, d)?
+        "LogisticRegression" => learn.glm.logistic(p, d)?
+        "LogisticRegressionCV" => learn.glm.logistic_cv(p, d)?
+        "PoissonRegressor" | "GammaRegressor" | "TweedieRegressor" => learn.glm.regression(p, d)?
+        "Lasso" | "ElasticNet" | "MultiTaskLasso" | "MultiTaskElasticNet" => learn.cd.elastic_net(p, d)?
+        "LassoCV" | "ElasticNetCV" | "MultiTaskLassoCV" | "MultiTaskElasticNetCV" => learn.cd.cross_validated(p, d)?
+        "lasso_path" | "enet_path" => learn.cd.whole_path(p, d)?
+        "Lars" | "LassoLars" => learn.lars.least_angle(p, d)?
+        "LarsCV" | "LassoLarsCV" => learn.lars.cross_validated(p, d)?
+        "LassoLarsIC" => learn.lars.by_criterion(p, d)?
+        "lars_path" | "lars_path_gram" => learn.lars.whole_path(p, d)?
+        "OrthogonalMatchingPursuit" => learn.lars.matching_pursuit(p, d)?
+        "OrthogonalMatchingPursuitCV" => learn.lars.matching_pursuit_cv(p, d)?
+        "orthogonal_mp" | "orthogonal_mp_gram" => learn.lars.whole_pursuit(p, d)?
+        "SGDClassifier" | "Perceptron" => learn.sgd.classifier(p, d)?
+        "SGDRegressor" => learn.sgd.regressor(p, d)?
+        "HuberRegressor" => learn.robust.huber(p, d)?
+        "QuantileRegressor" => learn.robust.quantile(p, d)?
+        "RANSACRegressor" => learn.robust.ransac(p, d)?
+        "TheilSenRegressor" => learn.robust.theil_sen(p, d)?
+        "BayesianRidge" => learn.bayes.ridge(p, d)?
+        "ARDRegression" => learn.bayes.relevance(p, d)?
+        "DecisionTreeClassifier" | "DecisionTreeRegressor" | "ExtraTreeClassifier" | "ExtraTreeRegressor" => learn.forest.single(p, d)?
+        "RandomForestClassifier" | "RandomForestRegressor" | "ExtraTreesClassifier" | "ExtraTreesRegressor" => learn.forest.forest(p, d, old)?
+        "BaggingClassifier" | "BaggingRegressor" => learn.ensemble.bagging(p, d, old)?
+        "AdaBoostClassifier" => learn.ensemble.ada_classifier(p, d)?
+        "AdaBoostRegressor" => learn.ensemble.ada_regressor(p, d)?
+        "GradientBoostingClassifier" | "GradientBoostingRegressor" | "HistGradientBoostingClassifier" | "HistGradientBoostingRegressor" => learn.boost.fit(p, d, old)?
+        _ => fail orge.error("${p.estimator} is not implemented yet")
+    }
+}
+
+/// The score of a model on data: scikit-learn's `score` for `None`, or a scorer by its name.
+pub fn score(m: learn.model.Model, d: learn.data.Data, scoring: str = "None") -> f64 needs { learn.Work } fails { orge.Error } {
+    d.check()?
+    if scoring != "None" { return learn.metrics.score(m, d, scoring)? }
+    match m.params.estimator {
+        "PoissonRegressor" | "GammaRegressor" | "TweedieRegressor" => learn.glm.explained(m, d)?
+        _ => learn.metrics.score(m, d, if m.is_classifier() { "accuracy" } else { "r2" })?
+    }
+}

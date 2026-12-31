@@ -1,0 +1,236 @@
+namespace learn.robust_tests
+
+fn problem(n: u64, p: u64, seed: u32) -> learn.data.Data fails { orge.Error } {
+    let rng = orge.num.Mt19937.new(seed)
+    let x: Vec<f64> = [rng.unit_f64() * 4.0 - 2.0 for i in 0..n * p]
+    let y: Vec<f64> = [rng.unit_f64() + x[i * p] * 2.0 - x[i * p + 1] + if i % 7 == 0 { 30.0 } else { 0.0 } for i in 0..n]
+    learn.data.Data { x: learn.data.Matrix.dense(x, n, p)?, y }
+}
+
+test "the gradient of the Huber function matches differences" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+        let d = problem(40, 3, 1)?
+        let q = learn.robust.Huber { x: d.x, y: d.y.clone(), weights: [1.0 + (i % 3).to_f64() for i in 0..40], epsilon: 1.35, alpha: 0.3, intercept: true }
+        let at: Vec<f64> = [0.5, -0.4, 0.2, 0.1, 1.7]
+        let here = q.look(at.clone())
+        for j in 0..5 {
+            let (a, b) = (at.clone(), at.clone())
+            a[j] = a[j] + 1.0e-6
+            b[j] = b[j] - 1.0e-6
+            let slope = (q.look(a).value - q.look(b).value) / 2.0e-6
+            assert((slope - here.slope[j]).abs() < 1.0e-5 * (1.0 + slope.abs()))
+        }
+    } }
+}
+
+fn close(a: [f64], b: [f64], by: f64) {
+    assert(a.len() == b.len())
+    for i in 0..a.len() { assert((a[i] - b[i]).abs() <= by * (1.0 + b[i].abs())) }
+}
+
+fn coef(m: learn.model.Model) -> Vec<f64> fails { orge.Error } {
+    let out = m.numbers("coef_")?
+    out.append_copy(m.numbers("intercept_")?)
+    out
+}
+
+fn params(text: str) -> learn.param.Params fails { orge.Error } {
+    let words: Vec<str> = [w.clone() for w in text.split(" ")]
+    let p = learn.param.Params.of(words[0])?
+    for i in 1..words.len() {
+        let pair: Vec<str> = [w.clone() for w in words[i].split("=")]
+        p.set(pair[0], pair[1])?
+    }
+    p
+}
+
+fn as_sparse(d: learn.data.Data) -> learn.data.Data from {} fails { orge.Error } {
+    let (from, at, val): (Vec<u64>, Vec<u32>, Vec<f64>) = ([0], [], [])
+    for i in 0..d.x.rows() {
+        for j in 0..d.x.cols() { if d.x.row(i)[j] != 0.0 {
+            at.push(j.to_u32())
+            val.push(d.x.row(i)[j])
+        } }
+        from.push(at.len())
+    }
+    d.around(learn.data.Matrix.csr(from, at, val, d.x.cols())?)
+}
+
+test "the Huber fit has a gradient of zero" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+        for (n, p) in [(60u64, 4u64), (200u64, 30u64)] {
+            let d = problem(n, p, 2)?
+            let q = learn.robust.Huber { x: d.x, y: d.y.clone(), weights: d.full_weights(), epsilon: 1.35, alpha: 0.5, intercept: true }
+            let m = learn.fit(params("HuberRegressor alpha=0.5 tol=1e-9 max_iter=1000")?, d)?
+            let at = coef(m)?
+            at.append_copy(m.numbers("scale_")?)
+            let slope = q.look(at.clone()).slope
+            assert(learn.la.norm_inf(slope) < 1.0e-7)
+        }
+    } }
+}
+
+fn quantile_cost(d: learn.data.Data, q: f64, alpha: f64, w: [f64]) -> f64 {
+    let p = d.x.cols()
+    let out = alpha * learn.la.sum(d.weights) * learn.la.norm1(w[0..p])
+    for i in 0..d.x.rows() {
+        let r = d.y[i] - learn.la.dot(d.x.row(i), w[0..p]) - w[p]
+        out += d.weights[i] * if r > 0.0 { q * r } else { (q - 1.0) * r }
+    }
+    out
+}
+
+test "with few rows the Huber scale falls to its bound, and the errors and the penalty are at their dual bound" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+        let d = problem(12, 20, 2)?
+        let m = learn.fit(params("HuberRegressor alpha=0.5 tol=1e-9 max_iter=1000 fit_intercept=False")?, d)?
+        let w = m.numbers("coef_")?
+        assert(m.numbers("scale_")?[0] < 1.0e-13)
+        let value = 0.5 * learn.la.square_sum(w)
+        for i in 0..12 { value += 2.7 * (d.y[i] - learn.la.dot(d.x.row(i), w)).abs() }
+        // The smallest of 2.7 |y - X w|_1 + |w|^2 / 2 is the largest of u y - |X'u|^2 / 2 with |u_i| <= 2.7; coordinate by coordinate.
+        let (u, pull) = (Vec.filled<f64>(12, 0.0), Vec.filled<f64>(20, 0.0))
+        for _k in 0..20000 { for i in 0..12 {
+            let row = d.x.row(i)
+            let next = std.f64.clamp(u[i] + (d.y[i] - learn.la.dot(row, pull)) / learn.la.square_sum(row), -2.7, 2.7)
+            learn.la.axpy(mut pull, next - u[i], row)
+            u[i] = next
+        } }
+        let bound = learn.la.dot(u, d.y) - 0.5 * learn.la.square_sum(pull)
+        assert((value / bound - 1.0).abs() < 1.0e-9)
+    } }
+}
+
+test "a corner of the quantile function is its lowest point" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(2), learn.la.Math.Own } {
+        for (q, alpha) in [(0.5f64, 0.0f64), (0.2, 0.05), (0.9, 0.3)] {
+            let d = problem(50, 4, 3)?
+            d.weights = [1.0 + (i % 3).to_f64() for i in 0..50]
+            let best = coef(learn.fit(params("QuantileRegressor quantile=$q alpha=$alpha")?, d)?)?
+            let low = quantile_cost(d, q, alpha, best)
+            let rng = orge.num.Mt19937.new(5)
+            for _k in 0..300 {
+                let w = best.clone()
+                for j in 0..5 { w[j] = w[j] + (rng.unit_f64() - 0.5) * 1.0e-3 }
+                assert(quantile_cost(d, q, alpha, w) >= low - 1.0e-11 * low)
+            }
+        }
+    } }
+}
+
+test "robust fits: weights are repeated rows, sparse is dense, threads change nothing" {
+    provide { std.tasks.PoolTasks, learn.la.Math.Own } {
+        let d = problem(40, 3, 4)?
+        let rows: Vec<u32> = [i.to_u32() for i in 0..40]
+        for i in 0..11 { rows.push(i.to_u32()) }
+        let twice = d.select(rows)
+        let heavy = d.clone()
+        heavy.weights = [if i < 11 { 2.0 } else { 1.0 } for i in 0..40]
+        for text in ["HuberRegressor tol=1e-10 max_iter=1000", "QuantileRegressor alpha=0.05 quantile=0.37", "RANSACRegressor random_state=3", "TheilSenRegressor max_subpopulation=500 random_state=3 tol=1e-8 max_iter=3000"] {
+            let p = params(text)?
+            let one: Vec<f64> = []
+            provide { orge.Threads(1), learn.la.Math.Own } {
+                one = coef(learn.fit(p, d)?)?
+                if text.starts_with("H") || text.starts_with("Q") { close(coef(learn.fit(p, heavy)?)?, coef(learn.fit(p, twice)?)?, 1.0e-6) }
+                close(coef(learn.fit(p, as_sparse(d)?)?)?, one, 1.0e-7)
+            }
+            provide { orge.Threads(4), learn.la.Math.Own } {
+                let four = coef(learn.fit(p, d)?)?
+                for j in 0..one.len() { assert(one[j] == four[j]) }
+            }
+        }
+    }
+}
+
+test "many ties and equal rows do not stop the simplex method" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(1), learn.la.Math.Own } {
+        // Small whole numbers: most corners belong to many bases.
+        for seed in 0u32..10u32 {
+            let rng = orge.num.Mt19937.new(seed)
+            let x: Vec<f64> = [rng.below_eq(2).to_f64() for _i in 0..120 * 6]
+            let y: Vec<f64> = [rng.below_eq(3).to_f64() for _i in 0..120]
+            let d = learn.data.Data { x: learn.data.Matrix.dense(x, 120, 6)?, y }
+            let m = learn.fit(params("QuantileRegressor alpha=0.01")?, d)?
+            assert(m.warnings.len() == 0)
+        }
+    } }
+}
+
+test "RANSAC finds the rows without outliers" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(1), learn.la.Math.Own } {
+        let d = problem(70, 2, 6)?
+        for inner in ["LinearRegression", "Ridge", "HuberRegressor"] {
+            let m = learn.fit(params("RANSACRegressor estimator=$inner min_samples=3 residual_threshold=2")?, d)?
+            let mask = m.numbers("inlier_mask_")?
+            for i in 0..70 { assert(mask[i] == if i % 7 == 0 { 0.0 } else { 1.0 }) }
+            // The model is the inner one, fitted to these rows.
+            let rows: Vec<u32> = [i.to_u32() for i in 0..70 if i % 7 != 0]
+            close(coef(m)?, coef(learn.fit(params(inner)?, d.select(rows))?)?, 1.0e-12)
+        }
+        assert(learn.robust.trials_needed(100, 100, 2, 0.99) == 1.0)
+        assert(learn.robust.trials_needed(50, 100, 2, 0.99) == 17.0)
+        assert(learn.robust.trials_needed(5, 100, 10, 0.0) == 0.0)
+        assert(learn.robust.trials_needed(1, 100, 10, 1.0).is_infinite())
+    } }
+}
+
+test "a median step stays at the median" {
+    let cross: Vec<f64> = [1.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, -1.0]
+    close(learn.robust.median_step(cross, 2, [0.0, 0.0]), [0.0, 0.0], 1.0e-15)
+    let at: Vec<f64> = [0.7, -0.4]
+    for _k in 0..200 { at = learn.robust.median_step(cross, 2, at) }
+    close(at, [0.0, 0.0], 1.0e-9)
+    // A row that is itself the median.
+    let three: Vec<f64> = [0.0, 0.0, 5.0, 1.0, -5.0, 1.0]
+    close(learn.robust.median_step(three, 2, [0.0, 0.0]), [0.0, 0.0], 1.0e-15)
+}
+
+test "robust: invalid input is refused" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(1), learn.la.Math.Own } {
+        let d = problem(12, 3, 1)?
+        for text in ["HuberRegressor epsilon=0.5", "HuberRegressor alpha=-1", "HuberRegressor tol=nan", "QuantileRegressor quantile=0", "QuantileRegressor quantile=1", "QuantileRegressor solver=other",
+            "RANSACRegressor min_samples=13", "RANSACRegressor min_samples=0", "RANSACRegressor max_trials=0", "RANSACRegressor estimator=Ridge", "RANSACRegressor estimator=RANSACRegressor",
+            "TheilSenRegressor n_subsamples=2", "TheilSenRegressor n_subsamples=13", "TheilSenRegressor max_subpopulation=0"] {
+            assert(try { learn.fit(params(text)?, d)?; false } catch { _ => true })
+        }
+        let bad = d.clone()
+        bad.y = [1.0e300 * v for v in d.y]
+        bad.x = learn.data.Matrix.dense([1.0e300 for _i in 0..36], 12, 3)?
+        for name in ["HuberRegressor", "QuantileRegressor", "RANSACRegressor", "TheilSenRegressor"] { let _ = try { learn.fit(params(name)?, bad)?; false } catch { _ => true } }
+        for name in ["HuberRegressor", "QuantileRegressor", "TheilSenRegressor"] {
+            let two = learn.data.Data { x: d.x.clone(), y: Vec.filled<f64>(24, 1.0), targets: 2 }
+            assert(try { learn.fit(params(name)?, two)?; false } catch { _ => true })
+            let nan = d.clone()
+            nan.x = learn.data.Matrix.dense([std.f64.NAN for _i in 0..36], 12, 3)?
+            assert(try { learn.fit(params(name)?, nan)?; false } catch { _ => true })
+        }
+        let start = d.clone()
+        start.init = [0.0, 0.0, 0.0, 0.0, -1.0]
+        assert(try { learn.fit(params("HuberRegressor")?, start)?; false } catch { _ => true })
+    } }
+}
+
+test "RANSAC counts its skips and stops at max_skips" {
+    provide { std.tasks.PoolTasks } { provide { orge.Threads(1), learn.la.Math.Own } {
+        // Between two rows with the same x and different y the fit hits neither, so with a threshold of 0 such a pair has no inliers.
+        let d = learn.data.Data { x: learn.data.Matrix.dense([1.0, 1.0], 2, 1)?, y: [0.0, 1.0] }
+        let said = try { learn.fit(params("RANSACRegressor min_samples=2 residual_threshold=0 max_trials=9 max_skips=3")?, d)?; "" } catch { e => "$e" }
+        assert(said.contains("skipped more iterations than `max_skips`"))
+        said = try { learn.fit(params("RANSACRegressor min_samples=2 residual_threshold=0 max_trials=9")?, d)?; "" } catch { e => "$e" }
+        assert(said.contains("could not find a valid consensus set"))
+        // Rows 2 and 3 fit together; every pair with rows 0 and 1 fails, or finds as few rows.
+        let e = learn.data.Data { x: learn.data.Matrix.dense([1.0, 1.0, 5.0, 5.0], 4, 1)?, y: [0.0, 1.0, 3.0, 3.0] }
+        let warned = false
+        for seed in 0..20 {
+            let p = params("RANSACRegressor min_samples=2 residual_threshold=0 max_trials=50 max_skips=2 stop_probability=1 random_state=$seed")?
+            let found: Option<learn.model.Model> = try { Option.Some(learn.fit(p, e)?) } catch { _ => Option.None }
+            if found is .Some(m) {
+                if m.numbers("n_skips_no_inliers_")?[0] > 2.0 {
+                    assert(m.warnings.len() == 1 && m.warnings[0].contains("exited early"))
+                    warned = true
+                } else { assert(m.warnings.len() == 0) }
+            }
+        }
+        assert(warned)
+    } }
+}

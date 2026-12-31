@@ -1,0 +1,219 @@
+/// Fitted models: what every estimator returns, and prediction.
+namespace learn.model
+
+/// Numbers with a shape: a fitted attribute or a prediction.
+pub struct Array { shape: Vec<u64>, values: Vec<f64> }
+
+pub struct Fact { name: str, value: Array }
+
+/// A fitted attribute that is one number.
+pub fn number(name: str, v: f64) -> Fact { Fact { name: name.clone(), value: Array { shape: [], values: [v] } } }
+
+/// How the scores of a linear model become predictions.
+@derive(Copy, Eq, Show)
+pub enum Link {
+    /// The score is the prediction.
+    Identity
+    /// The prediction is the exponential of the score.
+    Exp
+    /// Class scores without probabilities.
+    Labels
+    /// Every class against the rest, with logistic probabilities.
+    Sigmoid
+    /// Probabilities of all classes together.
+    Softmax
+    /// The logistic function of twice the score, for boosting with the exponential loss.
+    Double
+    /// Every class against the rest, with the probabilities that belong to the modified Huber loss.
+    Huber
+}
+
+/// `outputs` rows of coefficients with an intercept each.
+pub struct Linear { outputs: u64, coef: Vec<f64>, intercept: Vec<f64>, link: Link }
+
+pub enum Body {
+    Linear(Linear)
+    Trees(learn.forest.Trees)
+    Boosted(learn.boost.Boosted)
+}
+
+pub struct Model {
+    params: learn.param.Params
+    features: u64
+    feature_names: Vec<str> = []
+    targets: u64
+    /// The class labels of every target, ascending; empty for regression.
+    classes: Vec<Vec<f64>> = []
+    class_names: Vec<str> = []
+    body: Body
+    /// Fitted attributes under scikit-learn's names, without what the body holds.
+    facts: Vec<Fact> = []
+    /// What a caller should be told, such as that an iteration did not converge.
+    warnings: Vec<str> = []
+}
+
+pub fn Model.new(p: learn.param.Params, d: learn.data.Data, move body: Body) -> Model {
+    Model { params: p.clone(), features: d.x.cols(), feature_names: d.feature_names.clone(), targets: d.targets, class_names: d.class_names.clone(), body }
+}
+
+/// A linear regression model with one row of coefficients per target.
+pub fn regression(p: learn.param.Params, d: learn.data.Data, move coef: Vec<f64>, move intercept: Vec<f64>) -> Model {
+    Model.new(p, d, .Linear(Linear { outputs: intercept.len(), coef, intercept, link: .Identity }))
+}
+
+pub fn Model.put(mut m: Model, name: str, move shape: Vec<u64>, move values: Vec<f64>) { m.facts.push(Fact { name: name.clone(), value: Array { shape, values } }) }
+
+pub fn Model.put_number(mut m: Model, name: str, v: f64) { m.put(name, [], [v]) }
+
+/// A fitted attribute by scikit-learn's name.
+pub fn Model.fact(m: Model, name: str) -> Option<Array> {
+    for f in m.facts { if f.name == name { return .Some(f.value.clone()) } }
+    match m.body {
+        .Linear(l) => match name {
+            "coef_" => .Some(Array { shape: [l.outputs, m.features], values: l.coef.clone() })
+            "intercept_" => .Some(Array { shape: [l.outputs], values: l.intercept.clone() })
+            _ => .None
+        }
+        .Trees(t) => learn.forest.fact(m, t, name)
+        .Boosted(b) => match name {
+            "feature_importances_" => .Some(Array { shape: [m.features], values: b.importances(m.features) })
+            "base" => .Some(Array { shape: [b.outputs], values: b.base.clone() })
+            "trees" => .Some(Array { shape: [], values: [b.trees.trees.len().to_f64()] })
+            _ => .None
+        }
+    }
+}
+
+/// Replaces the coefficients and intercepts of a linear model.
+pub fn Model.set_linear(mut m: Model, move coef: Vec<f64>, move intercept: Vec<f64>) fails { orge.Error } {
+    let link: Link = .Identity
+    match m.body {
+        .Linear(l) => {
+            if intercept.len() != l.outputs || coef.len() != l.outputs * m.features { fail orge.error("the coefficients do not fit a model with ${l.outputs} outputs and ${m.features} features") }
+            link = l.link
+        }
+        _ => fail orge.error("${m.params.estimator} is not a linear model")
+    }
+    m.body = .Linear(Linear { outputs: intercept.len(), coef, intercept, link })
+}
+
+/// The numbers of a fitted attribute that must be there.
+pub fn Model.numbers(m: Model, name: str) -> Vec<f64> fails { orge.Error } {
+    let a = m.fact(name) ?? fail orge.error("the model has no $name")
+    a.values
+}
+
+/// The names of all fitted attributes.
+pub fn Model.fact_names(m: Model) -> Vec<str> {
+    let out: Vec<str> = [f.name.clone() for f in m.facts]
+    match m.body {
+        .Linear(_) => {
+            out.push("coef_")
+            out.push("intercept_")
+        }
+        .Trees(_) => out.push("feature_importances_")
+        .Boosted(_) => { if !m.params.estimator.starts_with("Hist") { out.push("feature_importances_") } }
+    }
+    out
+}
+
+pub fn Model.is_classifier(m: Model) -> bool { m.classes.len() > 0 }
+
+/// Predictions of one kind for every row of `x`: `predict`, `decision`, `proba`, `log_proba`, and what single estimators add.
+pub fn Model.predict(m: Model, x: learn.data.Matrix, kind: str = "predict") -> Array needs { learn.Work } fails { orge.Error } {
+    if x.cols() != m.features { fail orge.error("the data has ${x.cols()} features, but the model was trained with ${m.features}") }
+    match m.body {
+        .Linear(l) => linear(m, l, x, kind)?
+        .Trees(t) => learn.forest.predict(m, t, x, kind)?
+        .Boosted(b) => learn.boost.predict(m, b, x, kind)?
+    }
+}
+
+pub fn unknown(m: Model, kind: str) -> orge.Error { orge.error("${m.params.estimator} has no prediction of the kind `$kind`") }
+
+priv fn linear(m: Model, l: Linear, x: learn.data.Matrix, kind: str) -> Array needs { learn.Work } fails { orge.Error } {
+    let n = x.rows()
+    let s = x.scores(l.coef, l.intercept, l.outputs)
+    // NaN and infinity times any number, also 0, leave a score that is not finite. So finite scores prove finite data, and only others need a look at the data.
+    if !learn.la.finite(s) { x.require_finite()? }
+    if kind == "decision" && m.is_classifier() { return Array { shape: [n, l.outputs], values: s } }
+    if kind == "std" { return learn.bayes.deviations(m, x)? }
+    if kind == "predict" {
+        match l.link {
+            .Identity => {}
+            .Exp => for i in 0..s.len() { s[i] = std.f64.exp(s[i]) }
+            _ => return Array { shape: [n, m.classes.len()], values: labels(m, s, l.outputs) }
+        }
+        return Array { shape: [n, l.outputs], values: s }
+    }
+    if (kind == "proba" || kind == "log_proba") && (l.link == .Sigmoid || l.link == .Softmax || l.link == .Huber) {
+        let k = m.classes[0].len()
+        let out = Vec.filled<f64>(n * k, 0.0)
+        for i in 0..n { probabilities(l.link, s[i * l.outputs..(i + 1) * l.outputs], mut out[i * k..(i + 1) * k]) }
+        if kind == "log_proba" { for i in 0..out.len() { out[i] = std.f64.ln(out[i]) } }
+        return Array { shape: [n, k], values: out }
+    }
+    fail unknown(m, kind)
+}
+
+/// The text of a class label.
+pub fn label(m: Model, c: f64) -> str {
+    if c >= 0.0 && c < m.class_names.len().to_f64() { return m.class_names[c.to_u64()].clone() }
+    "$c"
+}
+
+/// The place of the largest number, the first if there are several.
+@inline
+pub fn largest(x: [f64]) -> u64 {
+    let best: u64 = 0
+    for k in 1..x.len() { if x[k] > x[best] { best = k } }
+    best
+}
+
+// The class with the best score. One score stands for the second of two classes.
+priv fn labels(m: Model, s: [f64], outputs: u64) -> Vec<f64> {
+    let n = s.len() / outputs
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let row = s[i * outputs..(i + 1) * outputs]
+        // Several yes-or-no targets at once.
+        if m.classes.len() > 1 {
+            for t in 0..outputs { out.push(m.classes[t][if row[t] > 0.0 { 1 } else { 0 }]) }
+            continue
+        }
+        let best: u64 = 0
+        if outputs == 1 { best = if row[0] > 0.0 { 1 } else { 0 } } else { best = largest(row) }
+        out.push(m.classes[0][best])
+    }
+    out
+}
+
+pub fn sigmoid(x: f64) -> f64 {
+    if x >= 0.0 { return 1.0 / (1.0 + std.f64.exp(-x)) }
+    let e = std.f64.exp(x)
+    e / (1.0 + e)
+}
+
+pub fn softmax(s: [f64], mut out: [f64]) {
+    let top = s[0]
+    for v in s { if v > top { top = v } }
+    let sum = learn.exp.below(s, top, mut out)
+    for k in 0..s.len() { out[k] = out[k] / sum }
+}
+
+priv fn probabilities(link: Link, s: [f64], mut out: [f64]) {
+    if link == .Softmax { return softmax(s, mut out) }
+    let sum: f64 = 0.0
+    for k in 0..s.len() {
+        let p = if link == .Sigmoid { sigmoid(s[k]) } else { (std.num.clamp(s[k], -1.0, 1.0) + 1.0) / 2.0 }
+        if s.len() == 1 {
+            out[1] = p
+            out[0] = if link == .Sigmoid { sigmoid(-s[0]) } else { 1.0 - p }
+            return
+        }
+        out[k] = p
+        sum += p
+    }
+    // No class is likely at all: all are equally likely.
+    for k in 0..s.len() { out[k] = if sum > 0.0 { out[k] / sum } else { 1.0 / s.len().to_f64() } }
+}
