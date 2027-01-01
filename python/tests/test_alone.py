@@ -1,5 +1,6 @@
 """The package without numpy, SciPy, scikit-learn and threadpoolctl: the same results as with them."""
 
+import importlib.metadata
 import json
 import math
 import os
@@ -40,9 +41,10 @@ def same(a, b):
     return type(a) is type(b) and a == b
 
 
-def kind(entry):
-    """Of an error only the type counts: the texts are our own."""
+def kind(entry, older):
+    """Of an error only the type counts: the texts are our own. Alone, orge warns of changes as scikit-learn 1.10 does; older versions do not warn of all of them yet."""
     result, warned = entry
+    warned = [w for w in warned if not older or w != "FutureWarning"]
     return [result[:2] if isinstance(result, list) and result and result[0] == "error" else result, warned]
 
 
@@ -53,5 +55,6 @@ def test_same_results(usual, missing, tmp_path):
     info = alone.pop("info")[0]
     assert not info["sklearn"] and info["numpy"] == ("numpy" not in missing.split(","))
     assert len(usual) > 2000 and usual.keys() == alone.keys()
-    wrong = {k: (usual[k], alone[k]) for k in usual if not same(kind(usual[k]), kind(alone[k]))}
+    older = tuple(map(int, importlib.metadata.version("scikit-learn").split(".")[:2])) < (1, 10)
+    wrong = {k: (usual[k], alone[k]) for k in usual if not same(kind(usual[k], older), kind(alone[k], older))}
     assert not wrong, f"{len(wrong)} of {len(usual)} differ:\n" + "\n".join(f"{k}\n  {str(a)[:300]}\n  {str(b)[:300]}" for k, (a, b) in list(wrong.items())[:40])
