@@ -23,6 +23,12 @@ Symmetric trees, as in CatBoost, use one split for a whole level. They were bett
 **Folds** add a little. In Python, `orge.train_folds(params, train, 2000)` trains five models, each stopped early on another fifth of the rows, and returns their mean as one model. So no data has to be set aside.
 For regression that was typically 0.6 % better than one model of all rows whose rounds came from the same folds; for two classes there was no typical gain. A prediction goes through the trees of all five.
 
+**If training time does not matter, take ten folds** (`nfold=10`): every model then sees 90 % of the rows instead of 80 %. On 40 other small data sets the loss was typically another 0.2 % lower for regression
+and 0.5 % for classes, for about twice the time.
+
+**For a few hundred to a few thousand noisy rows, also try `max_depth=2`**, trees that combine at most two features. On most data sets they were clearly worse, but on two medical and customer sets they helped a little:
+AUC 0.896 instead of 0.890 for heart disease (303 rows), and 0.852 instead of 0.848 for customers who leave (7,043 rows).
+
 ## Larger data: trees with many leaves
 
 ```python
