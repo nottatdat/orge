@@ -153,6 +153,10 @@ mean.report(valid, "report.html")          # or: html = mean.report(valid)
 of `train_folds` also how far the folds disagree. It needs no network and no plotting package. `rows=2000` sets how many rows are explained, `show=[17, 42]` adds rows of your choice.
 It contains values from the explained rows, so share it only with people who may see the data.
 
+![Importance of the features of a bike rental model, and the effect of each hour](https://raw.githubusercontent.com/nottatdat/orge/main/docs/report-effects.png)
+
+Data of the picture: Hadi Fanaee-T, [Bike Sharing](https://doi.org/10.24432/C5W894), UCI Machine Learning Repository, CC BY 4.0.
+
 ## Your own objective, metric and callbacks
 
 ```python

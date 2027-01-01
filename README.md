@@ -20,6 +20,7 @@ Boosting:
 
 - With the same parameters and exact gradients, orge reached the same scores as XGBoost 3.5.0 on 13 of 15 datasets and slightly different ones on the other two. It reads and writes XGBoost's JSON and UBJSON models.
 - Categories can be text. They are split natively as in XGBoost or turned into target statistics as in CatBoost.
+- A model can be explained [on one HTML page](#a-model-on-one-page).
 - Results do not depend on the number of threads.
 - Model and data files are checked before use; a damaged file gives an error.
 
@@ -34,6 +35,43 @@ Scikit-learn's methods:
 [learn/PARITY.md](learn/PARITY.md) has a row for every parameter, [learn/DESIGN.md](learn/DESIGN.md) describes the code.
 
 Both parts run on Linux on x86-64 with AVX2. There is no GPU support, and one machine is the limit.
+
+## A model on one page
+
+One call turns a model and some data into an HTML page that explains it. The page needs no network, no plotting package and no other file.
+
+```python
+model = orge.train_folds({"eta": 0.1}, train, 3000)
+model.report(test, "report.html", show=[5], title="Bike rentals")
+```
+
+Here a model predicts how many bikes are rented in an hour. **What matters, and how:** the hour matters most, with peaks at 8 and at 17 o'clock.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/report-effects-dark.png">
+  <img src="docs/report-effects.png" alt="Importance of 12 features with the hour first, and the effect of each hour on the prediction: low at night, high at 8 and at 17 to 18 o'clock">
+</picture>
+
+**What two features do together:** the peaks belong to working days. On other days, rentals around noon are higher than the hour alone suggests.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/report-pairs-dark.png">
+  <img src="docs/report-pairs.png" alt="Heat map of hour and working day: on working days 7, 8, 17 and 18 o'clock raise the prediction further, on other days the hours from 10 to 16">
+</picture>
+
+**Why one prediction came out as it did:** an hour after midnight in the rain. The thin lines show how far the models of the five folds disagree.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/report-prediction-dark.png">
+  <img src="docs/report-prediction.png" alt="Waterfall from the average of 188 to a prediction of 53.1, with one bar for each feature; the hour lowers it by 140 and the rain by 32.5">
+</picture>
+
+On the page you choose the feature, the pair and the row; every chart also has a table. It works with every kind of model (linear ones have no pairs), on phones, and in light and dark mode. The effects are SHAP values.
+
+- **The page contains values from the explained rows.** Share it only with people who may see the data.
+- The models of the folds share most of their training rows, so the real uncertainty is larger than their disagreement.
+
+The command line has it as [`orge report`](#report). Data: Hadi Fanaee-T, [Bike Sharing](https://doi.org/10.24432/C5W894), UCI Machine Learning Repository, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/); feature names changed.
 
 ## Speed
 
@@ -166,16 +204,13 @@ On large data, trees with many leaves (`grow_policy=lossguide max_leaves=128 max
 In Python, `orge.train_folds` trains a model per fold with early stopping and returns their mean as one model, which gains a little more for regression.
 [TUNING.md](TUNING.md) has the measurements, the cases where symmetric trees lose, and what to change for faster training.
 
-### What a model does
+### Report
 
 ```sh
-./orge report model=model.ubj data=test.parquet label_column=price out=report.html
+./orge report model=model.ubj data=test.parquet label_column=price out=report.html show=17,42
 ```
 
-writes one HTML page that needs nothing else: which features matter, the effect of each over its values, what pairs of features do together, and how single predictions come about.
-`show=17,42` adds rows of your choice, `rows` sets how many are explained (2,000 by default, spread over the data), `title` names the page. In Python it is `model.report(test, "report.html")`.
-For the mean of several models, as `orge.train_folds` makes it, the page also shows how far these disagree. They share most of their training rows, so the real uncertainty is larger.
-**The page contains values from the explained rows**; share it only with people who may see the data.
+writes the page of [A model on one page](#a-model-on-one-page). `show` adds rows of your choice, `rows` sets how many are explained (2,000 by default, spread over the data), `title` names the page.
 
 ### Scikit-learn's methods
 
