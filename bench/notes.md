@@ -86,6 +86,25 @@ Both parts were changed, and adult and kick went from 1.69 and 1.54 times CatBoo
 
 So XGBoost can be faster for shallow or very lopsided trees with large batches. 16 threads, more features and missing values were not measured at these sizes.
 
+**The same with `tops.blood`**, which looks at the first six levels of a tree for 32 rows at once (2027-01-01; another machine, a Ryzen 9 5950X, 1 thread, medians in milliseconds; identical predictions):
+
+| Model | Rows | orge before | orge now | XGBoost | LightGBM | CatBoost |
+|---|---:|---:|---:|---:|---:|---:|
+| 100 trees, depth 6 | 4096 | 2.22 | 0.64 | 2.88 | 20.0 | |
+| the same | 100000 | 54.1 | 15.6 | 70.4 | 487 | |
+| 1000 trees, depth 6 | 4096 | 22.9 | 4.40 | 30.4 | 283 | |
+| the same, 8 threads | 100000 | 103 | 24.4 | 168 | | |
+| 100 trees, depth 6, 380 features | 4096 | 2.51 | 1.92 | | | |
+| 1000 trees, depth 6, 380 features | 4096 | 24.3 | 8.13 | | | |
+| 100 trees, 255 leaves | 4096 | 5.95 | 4.80 | 16.0 | 41.7 | |
+| 1000 trees, 255 leaves | 4096 | 48.9 | 40.5 | | | |
+| 100 symmetric trees | 4096 | 2.22 | 0.27 | | | 1.17 |
+| 1000 symmetric trees | 4096 | 23.7 | 1.88 | | | 3.40 |
+| 100 trees with 100 levels and 2 steps on average | 4096 | 2.95 | 2.43 | | | |
+
+LightGBM and CatBoost have trees of their own with the same settings, CatBoost through Python. One row takes as long as before, 8 rows 4.4 instead of 5.2 us (100 trees, depth 6). Packing takes about 4.5 us more for each tree, so a
+prediction that packs the trees itself does it from 1500 rows per thread on.
+
 **2M x 382, `int16`, soft labels, 255 leaves, half the columns, 100 rounds** (machine B, one run each; `bench/wide.py`):
 
 | | 6 equal cores: prepare + train | 14 mixed cores | Peak memory | Log loss |
