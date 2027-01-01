@@ -16,6 +16,12 @@ commands
     like=FILE                the same with the cuts of FILE, a file with bins: for evaluation while training on FILE
     keep_values=1            write the values too, for models with other cuts, cv, and what cannot work with bins
   importance  print feature importance (output=weight|gain|total_gain|cover|total_cover)
+  report      explain a model on one HTML page (model=FILE data=FILE out=FILE.html): what matters, the effect of every feature, pairs of
+              features, and single predictions. The page needs no network, and contains values of the rows it explains
+    rows=2000                how many rows to explain, spread over the data
+    show=3,17                rows, counted from 0, whose predictions to show besides the chosen ones
+    title=TEXT               the heading
+                             with a label (label_column=NAME), it shows the largest error too
   help        print this text
 
 input: data=FILE (.parquet, .arrow or .feather, .csv, .npy, .orgedata, what XGBoost's save_binary wrote under any other name, otherwise LibSVM). More arrays can follow as .npy files:
@@ -124,6 +130,7 @@ priv struct Job {
     // Train from the file itself.
     mmap: bool = false
     max_bin_given: bool = false
+    report: orge.report.Options = orge.report.Options {}
 }
 
 priv fn Job.set_held(mut j: Job, key: str, value: str) fails { orge.Error } {
@@ -189,6 +196,9 @@ priv fn Job.set(mut j: Job, key: str, value: str, nested: bool) needs { std.sys.
             j.params.set(key, value)?
             j.max_bin_given = true
         }
+        "rows" => j.report.rows = orge.input.number(key, value)?
+        "show" => j.report.show = [orge.input.number(key, s)? for s in value.split(",")]
+        "title" => j.report.title = value.clone()
         "timing" => j.timing = value == "1"
         "repeat" => j.repeat = orge.input.number(key, value)?
         _ => j.params.set(key, value)?
@@ -226,6 +236,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
             "dump" => dump(j)?
             "convert" => convert(j)?
             "importance" => importance(j)?
+            "report" => report(j)?
             _ => fail orge.error("unknown command `${args[0]}`; `orge help` lists the commands")
         }
     }
@@ -517,4 +528,13 @@ priv fn importance(j: Job) needs { std.sys.Fs, std.sys.Stdio } fails { orge.Erro
         let f = x.0.to_u64()
         say("${if f < m.feature_names.len() { m.feature_names[f].clone() } else { "f$f" }}\t${x.1}")
     }
+}
+
+priv fn report(j: Job) needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
+    if j.out.len() == 0 { fail orge.error("no output file given: use out=FILE.html") }
+    let m = load_model(j)?
+    if orge.input.only_bins(j.input)? is .Some(f) && !f.has_values() { fail orge.error("`${j.input.data}` holds only bins, and a report shows the values; convert the data with keep_values=1") }
+    let d = orge.input.load(j.input.knowing(m.feature_names, m.categories), j.params.nthread, m.features, m.feature_names, true)?
+    orge.input.check_texts(m, d)?
+    save(j.out, std.bytes.of_str(orge.report.page(m, d, j.report)?))?
 }

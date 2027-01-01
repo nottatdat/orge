@@ -1,0 +1,425 @@
+/// A model explained on one HTML page: which features matter, what each does, what pairs do together, and how single predictions come about.
+///
+/// Everything comes from [[orge.explain]], on a sample of the data. The page needs nothing else, and holds values of the sampled rows.
+namespace orge.report
+
+/// Features, outputs and pairs with a place on the page.
+const FEATURES: u64 = 30
+const OUTPUTS: u64 = 20
+const PAIRS: u64 = 6
+const DOTS: u64 = 300
+/// Cells of a curve, and of the two sides of a pair.
+const CELLS: u64 = 24
+const ACROSS: u64 = 24
+const DOWN: u64 = 8
+/// How many contributions of pairs are computed at most. With very many features, fewer rows are used for pairs.
+const WORK: u64 = 4_000_000_000
+
+pub struct Options {
+    title: str = "Model report"
+    /// How many rows to explain. They are spread over the data.
+    rows: u64 = 2000
+    /// Rows, counted from 0, whose predictions the page shows besides those it chooses.
+    show: Vec<u64> = []
+}
+
+// Where the rows are among the values of a feature. The cell of missing values is the last.
+priv struct Cells { labels: Vec<str>, edges: Vec<f32>, at: Vec<u32>, missing: bool, category: bool, intervals: bool }
+
+// What one model says about the chosen features: `rows * outputs * features` contributions, where these start, and the margins they lead to
+// together with those of the other features.
+priv struct Says { parts: Vec<f32>, bases: Vec<f32>, margins: Vec<f32> }
+
+/// Makes the page. With a model that [[orge.model.average]] made, it also shows how far the averaged models disagree.
+pub fn page(m: orge.model.Model, d: orge.data.Dataset, o: Options) -> str needs { std.tasks.Tasks } fails { orge.Error } {
+    let all = d.x.rows()
+    if all == 0 { fail orge.error("the report needs data with at least one row") }
+    if o.rows == 0 { fail orge.error("the report needs at least one row") }
+    for r in o.show { if r >= all { fail orge.error("there is no row $r to show: the data has $all rows, counted from 0") } }
+    let rows = spread(all, if o.rows < all { o.rows } else { all })
+    let n = rows.len()
+    for r in o.show { rows.push(r.to_u32()) }
+    let s = sample(d, rows, m.outputs())?
+    let x = orge.predict.matching(m, s)? ?? s.x.clone()
+    let (k, w) = (m.outputs(), m.features + 1)
+    let views = if k < OUTPUTS { k } else { OUTPUTS }
+    let phi = orge.explain.contributions(m, s)?
+    let size = importance(phi, n, k, w)
+    let chosen = largest(size, m.features)
+    let mean = pick(phi, chosen, k, w)
+    let members = m.members()
+    let each: Vec<Says> = [pick(orge.explain.contributions(one, s)?, chosen, k, w) for one in members]
+    let cells: Vec<Cells> = [divide(m, x, f.to_u64(), CELLS) for f in chosen]
+    let (pairs, used) = pairs_of(if members.len() > 0 { members } else { [m.clone()] }, s, chosen, n)?
+    let trees = m.trees.len()
+    let out = "{\"title\":${quoted(o.title)},\"objective\":${quoted(m.objective.name)},\"scale\":${quoted(scale(m.objective))},\"identity\":${m.objective.is_identity()},\"trees\":$trees,\"features\":${m.features},\"rows\":$n,\"of\":$all,\"members\":${members.len()},\"outputs\":$k,\"pairRows\":$used,"
+    out.push("\"names\":${listed([quoted(name(m, f.to_u64())) for f in chosen])},\"cells\":[")
+    for j in 0..chosen.len() {
+        if j > 0 { out.push(",") }
+        describe(cells[j], x, chosen[j].to_u64(), n, mut out)
+    }
+    out.push("],\"views\":[")
+    for g in 0..views {
+        if g > 0 { out.push(",") }
+        view(m, s, x, g, n, rows, chosen, size, mean, each, cells, pairs, used, o.show.len(), mut out)
+    }
+    out.push("]}")
+    // Names and texts from the data must not end the script.
+    "$TOP${out.replace("<", "\\u003c")}$END"
+}
+
+// Rows at random, one from each of `n` parts of the data, so that they are in order and differ.
+priv fn spread(all: u64, n: u64) -> Vec<u32> {
+    let r = orge.num.Mt19937.new(0)
+    let out: Vec<u32> = []
+    for i in 0..n {
+        let (a, b) = (i * all / n, (i + 1) * all / n)
+        out.push((a + r.below_eq(b - a - 1)).to_u32())
+    }
+    out
+}
+
+priv fn take(xs: Vec<f32>, rows: Vec<u32>, all: u64, width: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if xs.len() == all * width { for r in rows { for j in 0..width { out.push(xs[r.to_u64() * width + j]) } } }
+    out
+}
+
+priv fn sample(d: orge.data.Dataset, rows: Vec<u32>, k: u64) -> orge.data.Dataset fails { orge.Error } {
+    let meta = orge.data.Meta {
+        labels: take(d.meta.labels, rows, d.x.rows(), d.meta.label_cols), label_cols: d.meta.label_cols, base_margin: take(d.meta.base_margin, rows, d.x.rows(), k),
+        feature_names: d.meta.feature_names.clone(), feature_types: d.meta.feature_types.clone(), categories: d.meta.categories.clone(),
+    }
+    orge.data.Dataset.new(d.x.select(rows), move meta)?
+}
+
+// The mean size of every feature's contributions, `outputs * features` values.
+priv fn importance(phi: Vec<f32>, n: u64, k: u64, w: u64) -> Vec<f64> {
+    let out = Vec.filled<f64>(k * (w - 1), 0.0)
+    for r in 0..n { for g in 0..k { for f in 0..w - 1 { out[g * (w - 1) + f] += phi[(r * k + g) * w + f].abs().to_f64() / n.to_f64() } } }
+    out
+}
+
+// The features that matter most over all outputs, at most [[FEATURES]], the most important first.
+priv fn largest(size: Vec<f64>, features: u64) -> Vec<u32> {
+    let total = Vec.filled<f64>(features, 0.0)
+    for i in 0..size.len() { total[i % features] += size[i] }
+    let out: Vec<u32> = [f.to_u32() for f in 0..features]
+    out.sort_by { a, b => if total[a.to_u64()] > total[b.to_u64()] { .Less } else if total[a.to_u64()] < total[b.to_u64()] { .Greater } else { a.cmp(b) } }
+    // Those without an effect, apart from rounding, have no place either, except that there is one to show.
+    while out.len() > FEATURES || out.len() > 1 && total[out[out.len() - 1].to_u64()] <= total[out[0].to_u64()] * 1.0e-6 { let _ = out.try_pop() }
+    out
+}
+
+priv fn pick(phi: Vec<f32>, chosen: Vec<u32>, k: u64, w: u64) -> Says {
+    let out = Says { parts: [], bases: [], margins: [] }
+    for i in 0..phi.len() / w {
+        let sum: f64 = 0.0
+        for f in 0..w { sum += phi[i * w + f].to_f64() }
+        out.margins.push(sum.to_f32())
+        out.bases.push(phi[i * w + w - 1])
+        for f in chosen { out.parts.push(phi[i * w + f.to_u64()]) }
+    }
+    out
+}
+
+priv fn name(m: orge.model.Model, f: u64) -> str { if f < m.feature_names.len() { m.feature_names[f].clone() } else { "f$f" } }
+
+priv fn quoted(s: str) -> str { orge.doc.to_json(orge.doc.text(s)) }
+
+// JSON has no word for what is not a number; such values only come from a broken model.
+priv fn number(v: f32) -> str { if v.is_nan() || v.is_infinite() { "0" } else { orge.fmt.general(v, 5) } }
+
+priv fn numbers(xs: Vec<f32>) -> str { listed([number(x) for x in xs]) }
+
+priv fn listed(xs: Vec<str>) -> str {
+    let out: str = "["
+    for i in 0..xs.len() {
+        if i > 0 { out.push(",") }
+        out.push(xs[i])
+    }
+    out.push("]")
+    out
+}
+
+// What the effects are measured in.
+priv fn scale(o: orge.obj.Objective) -> str {
+    match o.kind {
+        .Logistic | .Binary | .LogitRaw => "log-odds"
+        .SoftMax | .SoftProb => "the score before the softmax"
+        .RankNdcg | .RankPairwise | .RankMap => "the ranking score"
+        .SquaredLog1p => "the logarithm of 1 + the prediction"
+        .Gamma | .Tweedie | .Poisson | .Aft | .Cox => "the logarithm of the prediction"
+        .Hinge | .Custom | .Quantile | .Expectile => "the margin"
+        _ => ""
+    }
+}
+
+priv fn label(m: orge.model.Model, f: u64, v: f32) -> str {
+    if v.is_nan() { return "missing" }
+    if is_category(m, f) && v >= 0.0f32 && v < 4.0e9f32 {
+        let c = v.to_u64()
+        if f < m.categories.columns.len() && c < m.categories.columns[f].len() {
+            match m.categories.columns[f] {
+                .Strings(x) => return x[c].clone()
+                .Numbers(x, _) => return "${x[c]}"
+                .Empty => {}
+            }
+        }
+    }
+    orge.fmt.general(v, 6)
+}
+
+priv fn is_category(m: orge.model.Model, f: u64) -> bool { f < m.feature_types.len() && m.feature_types[f] == .Categorical }
+
+priv fn divide(m: orge.model.Model, x: orge.data.Matrix, f: u64, most: u64) -> Cells {
+    let values: Vec<f32> = [x.at(r, f) for r in 0..x.rows()]
+    let sorted: Vec<f32> = [v for v in values if !v.is_nan()]
+    std.slice.sort_f32(mut sorted[..])
+    // Every value with its number of rows.
+    let known: Vec<(f32, u64)> = []
+    for v in sorted {
+        let last = known.len()
+        if last > 0 && known[last - 1].0 == v { known[last - 1].1 += 1 } else { known.push((v, 1)) }
+    }
+    let out = Cells { labels: [], edges: [], at: [], missing: sorted.len() < values.len(), category: is_category(m, f), intervals: false }
+    if out.category && known.len() > most {
+        known.sort_by { a, b => b.1.cmp(a.1).then(if a.0 < b.0 { .Less } else { .Greater }) }
+        let rest = known.len() - (most - 1)
+        while known.len() >= most { let _ = known.try_pop() }
+        known.sort_by { a, b => if a.0 < b.0 { .Less } else { .Greater } }
+        out.labels = [label(m, f, v.0) for v in known]
+        out.labels.push("$rest others")
+        for v in values {
+            let c = known.len()
+            for i in 0..known.len() { if known[i].0 == v { c = i } }
+            out.at.push(if v.is_nan() { known.len().to_u32() + 1 } else { c.to_u32() })
+        }
+    } else if known.len() <= most {
+        out.labels = [label(m, f, v.0) for v in known]
+        for v in values {
+            let c = known.len()
+            for i in 0..known.len() { if known[i].0 == v { c = i } }
+            out.at.push(c.to_u32())
+        }
+    } else {
+        // Cells with about as many rows each.
+        let edges: Vec<f32> = []
+        for i in 0..most + 1 {
+            let v = sorted[i * (sorted.len() - 1) / most]
+            if edges.len() == 0 || edges[edges.len() - 1] != v { edges.push(v) }
+        }
+        out.intervals = true
+        let c = edges.len() - 1
+        for i in 0..c { out.labels.push("${orge.fmt.general(edges[i], 4)} to ${orge.fmt.general(edges[i + 1], 4)}") }
+        for v in values {
+            let i: u64 = 0
+            while i + 1 < c && v >= edges[i + 1] { i += 1 }
+            out.at.push(if v.is_nan() { c.to_u32() } else { i.to_u32() })
+        }
+        // A few extreme values would leave no room for the others on a true scale.
+        let (low, high) = (sorted[sorted.len() / 100], sorted[sorted.len() - 1 - sorted.len() / 100])
+        let (first, last) = (sorted[0], sorted[sorted.len() - 1])
+        if !(last - first).is_infinite() && high - low > (last - first) * 0.25f32 { out.edges = edges }
+    }
+    if out.missing { out.labels.push("missing") }
+    out
+}
+
+priv fn describe(c: Cells, x: orge.data.Matrix, f: u64, n: u64, mut out: str) {
+    let count = Vec.filled<u64>(c.labels.len(), 0u64)
+    for r in 0..n { count[c.at[r].to_u64()] += 1 }
+    out.push("{\"labels\":${listed([quoted(l) for l in c.labels])},\"edges\":${numbers(c.edges)},\"missing\":${c.missing},\"category\":${c.category},\"intervals\":${c.intervals},\"count\":${listed(["$v" for v in count])},\"x\":[")
+    let dots = if n < DOTS { n } else { DOTS }
+    for i in 0..dots {
+        let r = i * n / dots
+        let v = x.at(r, f)
+        // On a true scale the value, or null if it is missing; otherwise the cell.
+        out.push("${if i > 0 { "," } else { "" }}${if c.edges.len() == 0 { "${c.at[r]}" } else if v.is_nan() { "null" } else { number(v) }}")
+    }
+    out.push("]}")
+}
+
+// The joint contributions of all pairs of chosen features in the first rows: `rows * outputs * pairs` values, the mean over the models. The
+// second result is the number of rows. Averaged models are taken one by one, because the work grows with the square of the number of statistics.
+priv fn pairs_of(models: Vec<orge.model.Model>, s: orge.data.Dataset, chosen: Vec<u32>, n: u64) -> (Vec<f32>, u64) needs { std.tasks.Tasks } fails { orge.Error } {
+    let (k, w, t) = (models[0].outputs(), models[0].features + 1, chosen.len())
+    if models[0].booster == .GbLinear || t < 2 { return ([], 0) }
+    let (wide, work) = (0u64, 0u64)
+    for m in models {
+        let one = (m.encoder.width() + 1) * (m.encoder.width() + 1) * k
+        work += one
+        if one > wide { wide = one }
+    }
+    let used = if WORK / work < n { WORK / work } else { n }
+    if used < 50 && used < n { return ([], 0) }
+    // Evenly among the sampled rows, which are in order.
+    let batch = if wide > 16_000_000 { 1u64 } else { 16_000_000 / wide }
+    let p = t * (t - 1) / 2
+    let out = Vec.filled<f32>(used * k * p, 0.0f32)
+    let scale = 2.0f32 / models.len().to_f32()
+    let from: u64 = 0
+    while from < used {
+        let to = if from + batch < used { from + batch } else { used }
+        let part = sample(s, [(i * n / used).to_u32() for i in from..to], k)?
+        for m in models {
+            let phi = orge.explain.interactions(m, part)?
+            for i in 0..(to - from) * k {
+                let at = (from * k + i) * p
+                for a in 0..t { for b in 0..a {
+                    out[at] += scale * phi[(i * w + chosen[a].to_u64()) * w + chosen[b].to_u64()]
+                    at += 1
+                } }
+            }
+        }
+        from = to
+    }
+    (out, used)
+}
+
+// One output.
+priv fn view(m: orge.model.Model, s: orge.data.Dataset, x: orge.data.Matrix, g: u64, n: u64, rows: Vec<u32>, chosen: Vec<u32>, size: Vec<f64>, mean: Says, each: Vec<Says>, cells: Vec<Cells>, pairs: Vec<f32>, used: u64, shown: u64, mut out: str) {
+    let (k, t) = (m.outputs(), chosen.len())
+    let base: f64 = 0.0
+    for r in 0..n { base += mean.bases[r * k + g].to_f64() / n.to_f64() }
+    let rest: f64 = 0.0
+    for f in 0..m.features { rest += size[g * m.features + f] }
+    for f in chosen { rest -= size[g * m.features + f.to_u64()] }
+    out.push("{\"base\":${number(base.to_f32())},\"rest\":${number(rest.max(0.0).to_f32())},\"effects\":[")
+    let dots = if n < DOTS { n } else { DOTS }
+    for j in 0..t {
+        let c = cells[j].labels.len()
+        let own = averages(mean, cells[j], n, k, g, t, j)
+        let (low, high) = (own.clone(), own.clone())
+        for i in 0..each.len() {
+            let a = averages(each[i], cells[j], n, k, g, t, j)
+            for z in 0..c {
+                low[z] = if i == 0 { a[z] } else { low[z].min(a[z]) }
+                high[z] = if i == 0 { a[z] } else { high[z].max(a[z]) }
+            }
+        }
+        let y: Vec<f32> = [mean.parts[(i * n / dots * k + g) * t + j] for i in 0..dots]
+        out.push("${if j > 0 { "," } else { "" }}{\"size\":${number(size[g * m.features + chosen[j].to_u64()].to_f32())},\"mean\":${numbers(own)},\"low\":${numbers(low)},\"high\":${numbers(high)},\"y\":${numbers(y)}}")
+    }
+    out.push("],\"pairs\":[")
+    put_pairs(m, x, g, n, chosen, pairs, used, mut out)
+    out.push("],\"rows\":[")
+    let first = true
+    for c in examples(m, s, g, n, mean, shown) {
+        if !first { out.push(",") }
+        first = false
+        example(m, s, x, g, c.0, c.1, rows[c.1].to_u64(), chosen, mean, each, mut out)
+    }
+    out.push("]}")
+}
+
+priv fn averages(s: Says, c: Cells, n: u64, k: u64, g: u64, t: u64, j: u64) -> Vec<f32> {
+    let sum = Vec.filled<f64>(c.labels.len(), 0.0)
+    let count = Vec.filled<f64>(c.labels.len(), 0.0)
+    for r in 0..n {
+        sum[c.at[r].to_u64()] += s.parts[(r * k + g) * t + j].to_f64()
+        count[c.at[r].to_u64()] += 1.0
+    }
+    [if count[z] > 0.0 { (sum[z] / count[z]).to_f32() } else { 0.0f32 } for z in 0..sum.len()]
+}
+
+priv fn put_pairs(m: orge.model.Model, x: orge.data.Matrix, g: u64, n: u64, chosen: Vec<u32>, pairs: Vec<f32>, used: u64, mut out: str) {
+    let (k, t) = (m.outputs(), chosen.len())
+    if used == 0 { return }
+    let p = t * (t - 1) / 2
+    let order: Vec<(f64, u64, u64, u64)> = []
+    let at: u64 = 0
+    for a in 0..t { for b in 0..a {
+        let sum: f64 = 0.0
+        for r in 0..used { sum += pairs[(r * k + g) * p + at].abs().to_f64() }
+        if sum > 0.0 { order.push((sum / used.to_f64(), a, b, at)) }
+        at += 1
+    } }
+    order.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.3.cmp(b.3) } }
+    for i in 0..order.len() {
+        if i == PAIRS { break }
+        let (strength, a, b, place) = order[i]
+        let (u, v) = (chosen[a].to_u64(), chosen[b].to_u64())
+        let (one, two) = (divide(m, x, u, ACROSS), divide(m, x, v, ACROSS))
+        // The feature with more cells goes across.
+        let swap = two.labels.len() > one.labels.len()
+        let (across, down) = if swap { (b, a) } else { (a, b) }
+        let (cx, cy) = (divide(m, x, chosen[across].to_u64(), ACROSS), divide(m, x, chosen[down].to_u64(), DOWN))
+        let (nx, ny) = (cx.labels.len(), cy.labels.len())
+        let sum = Vec.filled<f64>(nx * ny, 0.0)
+        let count = Vec.filled<u64>(nx * ny, 0u64)
+        for r in 0..used {
+            let row = r * n / used
+            let z = cx.at[row].to_u64() * ny + cy.at[row].to_u64()
+            sum[z] += pairs[(r * k + g) * p + place].to_f64()
+            count[z] += 1
+        }
+        let value: Vec<f32> = [if count[z] > 0 { (sum[z] / count[z].to_f64()).to_f32() } else { 0.0f32 } for z in 0..nx * ny]
+        out.push("${if i > 0 { "," } else { "" }}{\"x\":$across,\"y\":$down,\"strength\":${number(strength.to_f32())},\"intervals\":${cx.intervals},\"steps\":${cy.intervals},\"xs\":${listed([quoted(l) for l in cx.labels])},\"ys\":${listed([quoted(l) for l in cy.labels])},\"value\":${numbers(value)},\"count\":${listed(["$c" for c in count])}}")
+    }
+}
+
+// The rows to show, with a heading each.
+priv fn examples(m: orge.model.Model, s: orge.data.Dataset, g: u64, n: u64, mean: Says, shown: u64) -> Vec<(str, u64)> {
+    let k = m.outputs()
+    let order: Vec<u64> = [r for r in 0..n]
+    order.sort_by { a, b =>
+        let (x, y) = (mean.margins[a * k + g], mean.margins[b * k + g])
+        if x < y { .Less } else if x > y { .Greater } else { a.cmp(b) }
+    }
+    let out: Vec<(str, u64)> = [("Your row", n + i) for i in 0..shown]
+    out.push(("Highest prediction", order[n - 1]))
+    out.push(("Typical prediction", order[n / 2]))
+    out.push(("Lowest prediction", order[0]))
+    if comparable(m, s) {
+        let (worst, gap) = (0u64, -1.0f32)
+        for r in 0..n {
+            let e = (value_of(m, mean, r, g) - s.meta.labels[r]).abs()
+            if e > gap {
+                worst = r
+                gap = e
+            }
+        }
+        out.push(("Largest error", worst))
+    }
+    out
+}
+
+// Whether the label is a number that the prediction should be near to.
+priv fn comparable(m: orge.model.Model, s: orge.data.Dataset) -> bool {
+    if m.outputs() != 1 || s.meta.label_cols != 1 || s.meta.labels.len() != s.x.rows() { return false }
+    match m.objective.kind {
+        .RankNdcg | .RankPairwise | .RankMap | .Aft | .Cox | .LogitRaw | .Hinge | .Custom | .Quantile | .Expectile => false
+        _ => true
+    }
+}
+
+priv fn value_of(m: orge.model.Model, s: Says, r: u64, g: u64) -> f32 {
+    let k = m.outputs()
+    let row: Vec<f32> = std.slice.to_vec(s.margins[r * k..(r + 1) * k])
+    m.objective.transform_rows(k, mut row[..])
+    row[g]
+}
+
+priv fn example(m: orge.model.Model, s: orge.data.Dataset, x: orge.data.Matrix, g: u64, title: str, r: u64, row: u64, chosen: Vec<u32>, mean: Says, each: Vec<Says>, mut out: str) {
+    let (k, t) = (m.outputs(), chosen.len())
+    let value = value_of(m, mean, r, g)
+    let (low, high) = (value, value)
+    for i in 0..each.len() {
+        let v = value_of(m, each[i], r, g)
+        low = if i == 0 { v } else { low.min(v) }
+        high = if i == 0 { v } else { high.max(v) }
+    }
+    out.push("{\"title\":${quoted(title)},\"row\":$row,\"value\":${number(value)},\"base\":${number(mean.bases[r * k + g])},\"margin\":${number(mean.margins[r * k + g])},\"low\":${number(low)},\"high\":${number(high)},\"actual\":${if comparable(m, s) { number(s.meta.labels[r]) } else { "null" }},\"parts\":[")
+    for j in 0..t {
+        let v = mean.parts[(r * k + g) * t + j]
+        let (a, b) = (v, v)
+        for i in 0..each.len() {
+            let e = each[i].parts[(r * k + g) * t + j]
+            a = if i == 0 { e } else { a.min(e) }
+            b = if i == 0 { e } else { b.max(e) }
+        }
+        out.push("${if j > 0 { "," } else { "" }}[${quoted(label(m, chosen[j].to_u64(), x.at(r, chosen[j].to_u64())))},${number(v)},${number(a)},${number(b)}]")
+    }
+    out.push("]}")
+}

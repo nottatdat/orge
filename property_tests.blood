@@ -258,7 +258,7 @@ test "the average of models predicts the mean of their margins" {
             }
             let mean = orge.model.average(models)?
             assert mean.boosted_rounds() == 7
-            for m in [mean, orge.model.load(mean.to_native())?] { for last in [2u64, 0] {
+            for m in [mean.clone(), orge.model.load(mean.to_native())?] { for last in [2u64, 0] {
                 let got = orge.predict.margins(m, d, 0, last)?
                 let want = Vec.filled<f64>(got.len(), 0.0)
                 for one in models {
@@ -267,6 +267,22 @@ test "the average of models predicts the mean of their margins" {
                 }
                 for j in 0..got.len() { if !near(got[j].to_f64(), want[j], 1.0e-5) { std.test.fail_msg("$text: margin $j is ${got[j]}, the mean is ${want[j]}") } }
             } }
+            // The model still knows its parts, also after it was written to a file, and not once it was changed.
+            for m in [mean.clone(), orge.model.load(mean.to_native())?] {
+                let parts = m.members()
+                assert parts.len() == 3
+                for i in 0..3u64 {
+                    let (x, y) = (orge.predict.margins(models[i], d, 0, 0)?, orge.predict.margins(parts[i], d, 0, 0)?)
+                    for j in 0..x.len() { if !near(y[j].to_f64(), x[j].to_f64(), 1.0e-5) { std.test.fail_msg("$text: margin $j of model $i is ${x[j]}, and ${y[j]} after averaging") } }
+                    assert parts[i].encoder.ctrs.len() <= models[i].encoder.ctrs.len() && parts[i].members().len() == 0
+                }
+            }
+            assert mean.slice(0, 2, 1)?.members().len() == 0 && models[0].members().len() == 0
+            for wrong in ["", "x", "[]", "[[3,[0]]]", "[[7,[]],[7,[]],[7,[]]]", "[[7],[5],[3]]", "[[7,[0]],[7,[0]]", "[[1e99,[0]],[7,[0]]]", "{}", "[[7,7],[7,7]]"] {
+                let bad = mean.clone()
+                for i in 0..bad.attributes.len() { if bad.attributes[i].0 == orge.model.MEMBERS { bad.attributes[i].1 = wrong.clone() } }
+                assert bad.members().len() == 0
+            }
         }
         let a = orge.train.train(params("")?, d, 2)?
         assert orge.model.average([a.clone()])?.to_json()? == a.to_json()?

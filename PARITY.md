@@ -115,6 +115,7 @@ All are done and compared in `T`:
 |---|---|---|---|
 | value, margin, leaf | done | E C | |
 | contributions (SHAP), approximate contributions, interactions | done | E P F | orge also allows ranges that do not start at round 0; trees deeper than 2000 levels are refused |
+| a model explained on one HTML page (`report`, `Booster.report`) | done | P C | orge only, in place of the `plot_*` functions. Averaged models keep their number of rounds and base margins in the attribute `orge_members`, so that the page can show how far they disagree |
 | round ranges | done | E C P | |
 | prediction without a prepared matrix (`inplace_predict`), one row at a time | done | C P | |
 | feature importance: weight, gain, cover, total_gain, total_cover | done | E | |

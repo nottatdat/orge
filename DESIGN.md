@@ -23,6 +23,7 @@ One package, `orge`; one namespace per file group.
 | `borders`, `ctr`, `leaves`, `symmetric`, `statistics` | CatBoost's borders, target statistics, leaf values and symmetric trees; statistics as columns for the other growers |
 | `model`, `native` | the model and XGBoost's formats; orge's own format |
 | `predict`, `explain`, `dump` | prediction, contributions, dumps and importance |
+| `report`, `report_page` | a model on one HTML page: the numbers; the page's layout and script |
 | `train`, `fit` | one round at a time; whole runs with evaluation, early stopping and cross-validation |
 
 All are below `orge.`.

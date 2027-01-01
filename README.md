@@ -166,6 +166,17 @@ On large data, trees with many leaves (`grow_policy=lossguide max_leaves=128 max
 In Python, `orge.train_folds` trains a model per fold with early stopping and returns their mean as one model, which gains a little more for regression.
 [TUNING.md](TUNING.md) has the measurements, the cases where symmetric trees lose, and what to change for faster training.
 
+### What a model does
+
+```sh
+./orge report model=model.ubj data=test.parquet label_column=price out=report.html
+```
+
+writes one HTML page that needs nothing else: which features matter, the effect of each over its values, what pairs of features do together, and how single predictions come about.
+`show=17,42` adds rows of your choice, `rows` sets how many are explained (2,000 by default, spread over the data), `title` names the page. In Python it is `model.report(test, "report.html")`.
+For the mean of several models, as `orge.train_folds` makes it, the page also shows how far these disagree. They share most of their training rows, so the real uncertainty is larger.
+**The page contains values from the explained rows**; share it only with people who may see the data.
+
 ### Scikit-learn's methods
 
 ```sh
@@ -199,6 +210,7 @@ let predictions = orge.predict.predict(model, test)?
 | `orge.fit.Run`, `orge.fit.cross_validate` | training round by round with evaluation and early stopping; cross-validation |
 | `orge.predict.predict`, `margins`, `Predictor` | batches; `Predictor` keeps the packed trees, for single rows with low latency and for repeated small batches |
 | `orge.explain`, `orge.dump` | contributions, interactions, leaf indices; text, JSON and DOT dumps; importance |
+| `orge.report` | a model explained on one HTML page |
 | `orge.model.load`, `Model.to_json`, `to_ubjson`, `to_native` | model files |
 | `orge.batches` | training on data that does not fit in memory |
 

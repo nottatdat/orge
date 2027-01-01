@@ -111,10 +111,13 @@ priv fn Model.same_kind(m: Model, o: Model) -> bool {
         && m.feature_names == o.feature_names && types == others && orge.doc.to_json(m.categories.to_doc()) == orge.doc.to_json(o.categories.to_doc())
 }
 
+/// The attribute of an averaged model that tells, for every model in it, the number of rounds and the starting margins.
+pub const MEMBERS: str = "orge_members"
+
 /// One model whose margins are the means of those of `models`. They must have the same features, categories, outputs and objective.
 ///
 /// Its round `i` has the trees of round `i` of all of them, with leaves divided by the number of models; so the first rounds of it are the mean of
-/// their first rounds. Attributes are left out.
+/// their first rounds. Attributes are left out, except that [[MEMBERS]] is set if there are several, for [[Model.members]].
 pub fn average(models: Vec<Model>) -> Model fails { orge.Error } {
     if models.len() == 0 { fail orge.error("there is no model to average") }
     let count = models.len().to_f32()
@@ -129,12 +132,14 @@ pub fn average(models: Vec<Model>) -> Model fails { orge.Error } {
     // Where each model's statistics start among all.
     let first: Vec<u64> = []
     let (rounds, same_base, weighted) = (0u64, true, false)
+    let parts: Vec<orge.doc.Value> = []
     for m in models {
         if m.booster == .GbLinear { fail orge.error("linear models cannot be averaged") }
         if m.limit.on() { fail orge.error("models with max_categories cannot be averaged, because each keeps other categories") }
         if !out.same_kind(m) { fail orge.error("only models with the same features, categories, outputs and objective can be averaged") }
         let own = m.base_margin()?
         for k in 0..own.len() { base[k] += own[k].to_f64() / models.len().to_f64() }
+        parts.push(.List([.Int(m.boosted_rounds().to_i64()), .Floats(own)]))
         if m.base_score != out.base_score { same_base = false }
         if m.tree_weights.len() > 0 { weighted = true }
         if m.boosted_rounds() > rounds { rounds = m.boosted_rounds() }
@@ -163,7 +168,84 @@ pub fn average(models: Vec<Model>) -> Model fails { orge.Error } {
         out.rounds.push(out.trees.len())
     }
     if weighted { out.booster = .Dart }
+    if models.len() > 1 { out.attributes.push((MEMBERS.clone(), orge.doc.to_json(.List(parts)))) }
     out
+}
+
+/// The models that [[average]] made this one from, as far as predictions go; none for any other model, and for one that was changed since,
+/// such as by training on or by leaving out rounds.
+pub fn Model.members(m: Model) -> Vec<Model> {
+    let text: str = ""
+    for a in m.attributes { if a.0 == MEMBERS { text = a.1.clone() } }
+    if text.len() == 0 { return [] }
+    // The attribute can come from a file that anyone wrote.
+    m.split(text) catch { _ => [] }
+}
+
+priv fn Model.split(m: Model, text: str) -> Vec<Model> fails { orge.Error } {
+    let (counts, out): (Vec<u64>, Vec<Model>) = ([], [])
+    let bare = Model { trees: [], groups: [], rounds: [0], tree_weights: [], attributes: [], ..m.clone() }
+    for part in orge.doc.parse_json(std.slice.to_vec(std.bytes.of_str(text)[..]))?.items()? {
+        let x = part.items()?
+        if x.len() != 2 || out.len() == 1000 { fail orge.error("wrong members") }
+        let base = x[1].floats()?
+        if base.len() != m.outputs() { fail orge.error("wrong members") }
+        counts.push(x[0].count(0xffff_ffff)?)
+        out.push(Model { base_score: m.objective.from_margin(move base), ..bare.clone() })
+    }
+    let scale = out.len().to_f32()
+    let last: u64 = 0
+    for c in counts { last = if c > last { c } else { last } }
+    if out.len() < 2 || last != m.boosted_rounds() { fail orge.error("wrong members") }
+    for r in 0..last {
+        let left: u64 = 0
+        for c in counts { if c > r { left += 1 } }
+        let (at, all) = (m.rounds[r], m.rounds[r + 1] - m.rounds[r])
+        if all % left != 0 { fail orge.error("wrong members") }
+        for i in 0..out.len() {
+            if counts[i] <= r { continue }
+            for k in at..at + all / left {
+                let t = m.trees[k].clone()
+                for n in 0..t.nodes() { if t.is_leaf(n) { t.cond[n] = t.cond[n] * scale } }
+                for j in 0..t.leaf_values.len() { t.leaf_values[j] = t.leaf_values[j] * scale }
+                out[i].trees.push(t)
+                out[i].groups.push(m.groups[k])
+                if m.tree_weights.len() > 0 { out[i].tree_weights.push(m.tree_weights[k]) }
+            }
+            at += all / left
+            out[i].rounds.push(out[i].trees.len())
+        }
+    }
+    for i in 0..out.len() { out[i].drop_unused_statistics() }
+    out
+}
+
+// Keeps only the target statistics that the trees use.
+priv fn Model.drop_unused_statistics(mut m: Model) {
+    if m.encoder.is_empty() { return }
+    let used = Vec.filled<bool>(m.encoder.ctrs.len(), false)
+    for t in m.trees { for n in 0..t.nodes() { if !t.is_leaf(n) && t.feature[n] != orge.tree.DELETED && t.feature[n].to_u64() >= m.features { used[t.feature[n].to_u64() - m.features] = true } } }
+    let e = orge.ctr.Encoder { base: m.encoder.base }
+    let (place, table) = (Vec.filled<u32>(used.len(), 0u32), Vec.filled<u32>(m.encoder.tables.len(), 0xffff_ffffu32))
+    for i in 0..used.len() {
+        if !used[i] { continue }
+        let c = m.encoder.ctrs[i]
+        let old = c.table.to_u64()
+        if table[old] == 0xffff_ffff {
+            table[old] = e.tables.len().to_u32()
+            e.tables.push(m.encoder.tables[old].clone())
+        }
+        place[i] = (m.features + e.ctrs.len()).to_u32()
+        e.ctrs.push(orge.ctr.Ctr { table: table[old], ..c })
+    }
+    for k in 0..m.trees.len() {
+        m.trees[k].features = e.width()
+        for n in 0..m.trees[k].nodes() {
+            let f = m.trees[k].feature[n]
+            if !m.trees[k].is_leaf(n) && f != orge.tree.DELETED && f.to_u64() >= m.features { m.trees[k].feature[n] = place[f.to_u64() - m.features] }
+        }
+    }
+    m.encoder = e
 }
 
 // ---- Saving ----

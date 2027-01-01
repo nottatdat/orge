@@ -8,7 +8,7 @@ import math
 import operator
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from . import _params, _table
@@ -346,6 +346,40 @@ class Booster:
         text = "[\n" + ",\n".join(trees) + "\n]" if dump_format == "json" else "".join(f"booster[{i}]:\n{t}" for i, t in enumerate(trees))
         with open(fout, "w", encoding="utf-8") as f:
             f.write(text)
+
+    def report(self, data: Any, out: str | os.PathLike | None = None, *, rows: int = 2000, show: Sequence[int] = (), title: str = "Model report",
+               missing: float | None = math.nan, unseen_categories: str | None = None, nthread: int | None = None) -> str | None:
+        """Explains the model on one page of HTML: what matters, the effect of every feature, what pairs of features do together, and how
+        single predictions come about. Writes the page to the file `out`, or returns it.
+
+        data: as for `predict`, best with rows that were not used for training. With a `Dataset` that has a label, the page shows the largest error too.
+        rows: how many rows to explain; they are spread over the data.
+        show: rows, counted from 0, whose predictions the page shows besides the highest, the lowest and a typical one.
+
+        For a model of `train_folds`, the page also shows how far the models of the folds disagree. It needs no network and no other files.
+        It contains values of the explained rows, so share it only with people who may see the data.
+        """
+        if rows < 1 or any(r < 0 for r in show):
+            raise ValueError("rows must be positive, and show must name rows counted from 0")
+        threads = _params.threads(self._params) if nthread is None else max(0, nthread)
+        if is_path(data):
+            if unseen_categories is not None or missing is not None and missing == missing:
+                raise ValueError("missing and unseen_categories do not work with files")
+            data = of_file(data, self._handle().value, self._info["feature_names"], threads)
+        elif not isinstance(data, Dataset):
+            data = Dataset(_table.Table(self._read(data, missing, unseen_categories)))
+        model, numbers, text = self._handle(), np.array(list(show), np.uint64), title.encode()
+
+        def write(buffer, size):
+            with data._handle.lock:
+                return call("model_report", model.value, data._handle.value, rows, *array(numbers, np.uint64), text, len(text), threads, buffer, size)
+
+        page = read_bytes(write, 1 << 23).decode()
+        if out is None:
+            return page
+        with open(out, "w", encoding="utf-8") as f:
+            f.write(page)
+        return None
 
     def get_score(self, importance_type: str = "weight") -> dict[str, float | list[float]]:
         """The importance of each feature that is used, by name: "weight", "gain", "cover", "total_gain" or "total_cover".

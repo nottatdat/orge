@@ -340,6 +340,27 @@ pub fn model_average(models: [u64], mut error: [u8]) -> u64 {
     keep_model(move mean, mut error)
 }
 
+/// A page of HTML that explains the model on `rows` rows of the data, and on those that `show` names, counted from 0. See `orge.report.page`.
+/// Returns the size, 0 on failure; too small an `out` is left as it is.
+@export("orge_model_report")
+pub fn model_report(model: u64, data: u64, rows: u64, show: [u64], title: [u8], threads: u64, mut out: [u8], mut error: [u8]) -> u64 {
+    provide { std.tasks.PoolTasks, orge.Threads(threads) } {
+        let d = std.hot.try_box_take<Data>(data) ?? {
+            say(GONE, mut error)
+            return 0
+        }
+        let text = reading(model, mut error, { m => try report(m, mut d, rows, show, title) })
+        let _ = std.hot.try_box_put(data, move d)
+        give(std.bytes.of_str(text ?? return 0), mut out)
+    }
+}
+
+priv fn report(m: orge.model.Model, mut d: Data, rows: u64, show: [u64], title: [u8]) -> str needs { std.tasks.Tasks } fails { orge.Error } {
+    d.ready_for(m)?
+    if !d.exact { fail orge.error(ONLY_BINS.clone()) }
+    orge.report.page(m, d.set, orge.report.Options { title: text_of(title)?, rows, show: std.slice.to_vec(show) })?
+}
+
 /// The trees as a JSON list of texts, one per tree. `format` is text, json or dot; `fmap` is the content of a feature map or empty.
 /// Returns the size, 0 on failure; too small an `out` is left as it is.
 @export("orge_model_dump")

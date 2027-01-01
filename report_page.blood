@@ -1,0 +1,96 @@
+/// The page around the numbers of [[orge.report]]: style, drawing and controls. It loads nothing from elsewhere.
+///
+/// The script gets the numbers as `D`, between the two parts.
+namespace orge.report
+
+const TOP: str = r#"<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Model report</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0f1217);--ink:light-dark(#10131a,#eceef2);--soft:light-dark(#555c68,#a3abb8);--line:light-dark(#dfe2e7,#2a303a);--axis:light-dark(#aab0ba,#566070);--up:light-dark(#c1121f,#e8606a);--down:light-dark(#1d63b0,#5b9bd8);--mid:light-dark(#efefef,#2b2f36);--band:light-dark(#c9dbee,#24405c);--wash:light-dark(#eef3f9,#18202b)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Charter,"Bitstream Charter",Georgia,serif;overflow-x:clip}
+main{max-width:1240px;margin:auto;padding:36px 20px 56px}
+h1{font-size:clamp(30px,4.4vw,44px);line-height:1.08;margin:0 0 14px;font-weight:600;overflow-wrap:anywhere}
+h2{font-size:26px;line-height:1.15;margin:0 0 8px;font-weight:600;overflow-wrap:anywhere}
+p{margin:0 0 14px;max-width:72ch;overflow-wrap:anywhere}.soft{color:var(--soft)}.small{font-size:14px}section{padding-top:40px}
+.split{display:grid;grid-template-columns:minmax(0,340px) minmax(0,1fr);gap:28px;align-items:start}
+button,select{font:inherit;color:inherit;background:none;border:0;border-radius:6px;cursor:pointer;min-height:44px;padding:4px 10px;text-align:start;max-width:100%}
+select{border:1px solid var(--axis);background:var(--bg)}
+button:hover{background:var(--wash)}button[aria-pressed=true]{background:var(--wash);box-shadow:inset 0 0 0 1.5px var(--down)}button:focus-visible,select:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+.feat button{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr) 62px;gap:8px;align-items:center;width:100%;font-size:15px;min-height:36px;padding:2px 8px}
+.feat span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.feat i{display:block;height:12px;border-radius:0 4px 4px 0;background:var(--down)}.feat b{font-weight:400;text-align:end;font-variant-numeric:tabular-nums}
+.pick{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 14px}.pick button{overflow-wrap:anywhere}svg{display:block;width:100%;overflow:visible}svg text{fill:var(--soft);font:13px system-ui,sans-serif}
+.tip{position:fixed;left:0;top:0;pointer-events:none;background:var(--ink);color:var(--bg);font:14px/1.4 system-ui,sans-serif;padding:7px 10px;border-radius:6px;max-width:280px;white-space:pre-line;overflow-wrap:anywhere;opacity:0;z-index:5}
+.key{display:flex;flex-wrap:wrap;gap:6px 20px;font-size:14px;color:var(--soft);margin:8px 0 0}.key span::before{content:"";display:inline-block;width:16px;height:var(--h,10px);margin-inline-end:7px;background:var(--c);vertical-align:middle;border-radius:var(--r,0)}
+details{margin-top:12px;font-size:14px}summary{cursor:pointer;padding:8px 0}.scroll{overflow:auto;max-height:300px}table{border-collapse:collapse;font-variant-numeric:tabular-nums}td,th{text-align:end;padding:4px 12px 4px 0;border-bottom:1px solid var(--line);font-weight:400}td:first-child,th:first-child{text-align:start}th{color:var(--soft)}
+[hidden]{display:none!important}
+@media(max-width:800px){.split{grid-template-columns:minmax(0,1fr)}}
+</style></head><body><main>
+<h1 id="title"></h1><p id="lead"></p><p class="soft small" id="about"></p>
+<p id="which" hidden><label>Output <select id="out"></select></label></p>
+<section style="padding-top:18px"><div class="split">
+<div><h2>Importance</h2><p class="soft small" style="margin-bottom:8px">Average size of each feature's effect on a prediction. Pick one to see its curve.</p><div class="feat" id="feats"></div><p class="soft small" id="rest"></p></div>
+<div><h2 id="ft"></h2><svg id="curve" role="img"></svg>
+<div class="key"><span style="--c:var(--down);--h:2px">Average effect</span><span class="band" style="--c:var(--band)">Lowest to highest of the averaged models</span><span style="--c:var(--soft);--h:6px;--r:9px">One row</span><span style="--c:var(--axis)">Rows in each step</span></div>
+<p class="soft small band" style="margin:8px 0 0">The averaged models share most of their training rows, so the real uncertainty is larger than the band.</p>
+<details><summary>Table of this curve</summary><div class="scroll"><table id="ct"></table></div></details></div></div></section>
+<section id="together"><h2>What two features do together</h2><p id="pt"></p><div class="pick" id="pairs"></div><svg id="heat" role="img"></svg><div class="key"><span style="--c:var(--up)">Raises the prediction</span><span style="--c:var(--mid)">No extra effect</span><span style="--c:var(--down)">Lowers the prediction</span></div>
+<details><summary>Table of this pair</summary><div class="scroll"><table id="ht"></table></div></details></section>
+<section><h2>Why one prediction came out as it did</h2><p>Each bar starts where the one above ends, so they add up from the average to the prediction.<span class="band"> Thin lines show how far the averaged models disagree about that feature.</span></p><div class="pick" id="rows"></div><p id="rt"></p><svg id="fall" role="img"></svg>
+<details><summary>Table of this prediction</summary><div class="scroll"><table id="rtab"></table></div></details></section>
+</main><div class="tip" id="tip"></div><noscript><p style="padding:20px">This report draws its charts with JavaScript, which is turned off.</p></noscript>
+<script>{
+const D="#
+
+const END: str = r#";
+const $=i=>document.getElementById(i),esc=s=>String(s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';'),tip=$('tip'),N=D.names,C=D.cells,K=D.members;
+const start=l=>fmt(+l.split(' to ')[0]),num=v=>{const a=Math.abs(v);return a>=1000?Math.round(v).toLocaleString('en'):a>=100?String(Math.round(v)):a&&a<.0001?v.toExponential(1):String(+v.toPrecision(3))},fmt=v=>num(v).replace('-','−'),sg=v=>(v>0?'+':'')+fmt(v),cut=(s,n)=>s.length>n?s.slice(0,n-1)+'…':s;
+let V=D.views[0],order=[],F=0,Q=0,R=0;
+const unit=D.scale?` in ${D.scale}`:'',many=(n,w)=>`${n.toLocaleString('en')} ${w}${n==1?'':'s'}`;
+const ticks=(a,b,n)=>{if(!(b>a))return[a];const r=(b-a)/n,p=10**Math.floor(Math.log10(r)),s=([1,2,5,10].find(k=>k*p>=r)||10)*p,o=[];for(let v=Math.ceil(a/s)*s;v<=b+s*1e-6;v+=s)o.push(Math.abs(v)<s*1e-6?0:+v.toPrecision(8));return o};
+const show=(e,t)=>{tip.textContent=t;tip.style.opacity=1;tip.style.left=Math.max(6,Math.min(innerWidth-tip.offsetWidth-6,e.clientX+14))+'px';tip.style.top=Math.max(6,e.clientY-tip.offsetHeight-12)+'px'},hide=()=>{tip.style.opacity=0};
+const hover=s=>{s.onpointermove=s.onpointerdown=e=>{const t=e.target.closest('[data-t]');t?show(e,t.dataset.t):hide()};s.onpointerleave=hide};
+const size=(s,h)=>{const w=Math.max(200,s.clientWidth);s.setAttribute('viewBox',`0 0 ${w} ${h}`);s.style.height=h+'px';return w};
+const models=(a,b)=>K?`\nAveraged models ${sg(a)} to ${sg(b)}`:'';
+function head(){const a=V.effects[order[0]],b=V.effects[order[1]];document.title=$('title').textContent=D.title;
+$('lead').textContent=!a||!a.size?'No feature changes the predictions.':`${N[order[0]]} has the largest effect: it moves a prediction by ${fmt(a.size)}${unit} on average`+(b&&b.size?a.size/b.size>=1.15?`, ${+(a.size/b.size).toPrecision(2)} times as much as ${N[order[1]]}.`:`, closely followed by ${N[order[1]]}.`:'.');
+$('about').textContent=`${D.objective}, ${many(D.trees,'tree')}${K?' of '+K+' averaged models':''}, ${many(D.features,'feature')}. Explained on ${D.rows<D.of?`${D.rows.toLocaleString('en')} of ${many(D.of,'row')}`:many(D.rows,'row')}. Effects are SHAP values${unit}, above or below the model's average of ${fmt(V.base)}. This page contains values from those rows.`}
+function feats(){const m=Math.max(...V.effects.map(f=>f.size))||1;$('feats').innerHTML=order.map((f,i)=>`<button aria-pressed="${i==F}" data-i="${i}" title="${esc(N[f])}"><span>${esc(N[f])}</span><i style="width:${Math.max(1,V.effects[f].size/m*100)}%"></i><b>${fmt(V.effects[f].size)}</b></button>`).join('');const left=D.features-N.length;$('rest').textContent=left<1?'':V.rest>V.effects[order[0]].size*1e-6?`${many(left,'other feature')}, added up: ${fmt(V.rest)}`:`${many(left,'other feature')} without an effect`}
+function curve(){const f=order[F],s=$('curve'),c=C[f],v=V.effects[f],H=430,w=size(s,H),top=14,bot=300,d0=345,d1=400,n=c.labels.length,real=c.edges.length>0,line=!c.category,body=n-(c.missing?1:0),G=c.missing&&body?Math.max(56,w*.09):0;
+const lo=Math.min(0,...v.low,...v.y),hi=Math.max(0,...v.high,...v.y),tk=ticks(lo,hi,5),L=Math.max(34,...tk.map(t=>sg(t).length*7.5+12)),y=u=>top+(hi-u)/(hi-lo||1)*(bot-top),cm=Math.max(1,...c.count),E=c.edges,X=real?u=>L+(u-E[0])/(E[body]-E[0])*(w-L-G-4):u=>L+u/(body||1)*(w-L-G-4);
+const span=i=>c.missing&&i==n-1?(body?[w-G+10,w]:[L,w]):real?[X(E[i]),X(E[i+1])]:[X(i),X(i+1)],solid=i=>line&&!(c.missing&&i==n-1),inner=i=>{const[a,b]=span(i);return solid(i)?[a,b]:[a+(b-a)*.12,b-(b-a)*.12]};let o='';
+for(const t of tk)o+=`<line x1="${L}" x2="${w}" y1="${y(t)}" y2="${y(t)}" stroke="var(${t?'--line':'--axis'})"/><text x="${L-8}" y="${y(t)+4}" text-anchor="end">${sg(t)}</text>`;
+const live=[...Array(n).keys()].filter(i=>c.count[i]);if(K)for(const i of live){const[a,b]=inner(i);o+=`<rect x="${a}" width="${b-a}" y="${y(v.high[i])}" height="${Math.max(1,y(v.low[i])-y(v.high[i]))}" fill="var(--band)"/>`}
+v.y.forEach((u,i)=>{const q=c.x[i],z=real&&q!==null?X(q):(()=>{const[a,b]=span(q===null?n-1:q);return a+(b-a)*(.5+((i*37%100)/100-.5)*.6)})();o+=`<circle cx="${z}" cy="${y(u)}" r="2" fill="var(--soft)" opacity=".38"/>`});
+let p='';live.forEach((i,k)=>{const[a,b]=inner(i);p+=(k&&solid(i)&&solid(live[k-1])?'L':'M')+`${a},${y(v.mean[i])}L${b},${y(v.mean[i])}`});o+=`<path d="${p}" fill="none" stroke="var(--down)" stroke-width="2" stroke-linejoin="round"/>`;
+let last=-1e9;for(let i=0;i<n;i++){const[a,b]=span(i),h=c.count[i]/cm*(d1-d0),iv=c.intervals&&!(c.missing&&i==n-1),m=iv?a:(a+b)/2,t=iv?start(c.labels[i]):cut(c.labels[i],n<7?Math.max(6,Math.floor((b-a)/8)):14);o+=`<rect x="${a+1}" width="${Math.max(1,b-a-2)}" y="${d1-h}" height="${h}" fill="var(--axis)"/>`;
+const half=t.length*3.6;if((!real||c.missing&&i==n-1)&&m-half>=last+6&&(i==n-1||!c.missing||G==0||m+half<w-G)){o+=`<text x="${m}" y="${d1+18}" text-anchor="middle">${esc(t)}</text>`;last=m+half}
+if(c.count[i])o+=`<rect x="${a}" width="${Math.max(1,b-a)}" y="${top}" height="${d1-top}" fill="transparent" data-t="${esc(N[f])}: ${esc(c.labels[i])}\nAverage effect ${sg(v.mean[i])}${models(v.low[i],v.high[i])}\n${many(c.count[i],'row')}"/>`}
+if(real)for(const t of ticks(E[0],E[body],w<500?4:8))if(X(t)<w-G-14)o+=`<text x="${X(t)}" y="${d1+18}" text-anchor="middle">${fmt(t)}</text>`;
+s.innerHTML=o+`<line x1="${L}" x2="${w}" y1="${d1}" y2="${d1}" stroke="var(--axis)"/><text x="${L}" y="${d0-12}">Rows (most: ${cm.toLocaleString('en')})</text>`;hover(s);s.setAttribute('aria-label','Effect of '+N[f]);$('ft').textContent='Effect of '+N[f];
+$('ct').innerHTML='<tr><th>Value<th>Effect'+(K?'<th>Lowest<th>Highest':'')+'<th>Rows</tr>'+c.labels.map((l,i)=>`<tr><td>${esc(l)}<td>${sg(v.mean[i])}${K?`<td>${sg(v.low[i])}<td>${sg(v.high[i])}`:''}<td>${c.count[i]}</tr>`).join('')}
+function heat(){const P=V.pairs;$('together').hidden=!P.length;if(!P.length)return;$('pt').textContent='The part of the prediction that neither feature explains alone. Empty cells had no rows.'+(D.pairRows<D.rows?` Computed on ${many(D.pairRows,'row')}.`:'');
+const p=P[Q],s=$('heat'),n=p.xs.length,m=p.ys.length,ch=m<4?44:30,H=m*ch+44,w=size(s,H),yl=p.ys.map(l=>p.steps&&l!='missing'&&w<500?'≥ '+start(l):cut(l,w<500?12:22)),L=Math.max(...yl.map(l=>l.length))*7.5+14,cw=(w-L)/n,M=Math.max(...p.value.map(Math.abs))||1,x=N[p.x],y=N[p.y];let o='',last=-1e9;
+yl.forEach((l,j)=>{o+=`<text x="${L-8}" y="${j*ch+ch/2+5}" text-anchor="end">${esc(l)}</text>`;p.xs.forEach((u,i)=>{const k=i*m+j,v=p.value[k];if(p.count[k])o+=`<rect x="${L+i*cw+1}" y="${j*ch+1}" width="${Math.max(1,cw-2)}" height="${ch-2}" rx="2" style="fill:color-mix(in oklab,var(${v>0?'--up':'--down'}) ${Math.round(Math.abs(v)/M*100)}%,var(--mid))" data-t="${esc(x)}: ${esc(u)}\n${esc(y)}: ${esc(p.ys[j])}\nExtra effect ${sg(v)}\n${many(p.count[k],'row')}"/>`})});
+p.xs.forEach((u,i)=>{const iv=p.intervals&&u!='missing',c=L+(i+(iv?0:.5))*cw,t=iv?start(u):cut(u,n<7?Math.max(6,Math.floor(cw/8)):14),h=t.length*3.6;if(c-h>=last+8&&c+h<=w+6){o+=`<text x="${c}" y="${m*ch+18}" text-anchor="middle">${esc(t)}</text>`;last=c+h}});
+s.innerHTML=o+`<text x="${L}" y="${m*ch+38}">${esc(cut(x,40))} across, ${esc(cut(y,40))} down</text>`;hover(s);s.setAttribute('aria-label',x+' and '+y);$('pairs').innerHTML=P.map((q,i)=>`<button aria-pressed="${i==Q}" data-i="${i}">${esc(N[q.x])} and ${esc(N[q.y])}</button>`).join('');
+$('ht').innerHTML=`<tr><th>${esc(x)}`+p.ys.map(v=>`<th>${esc(y)} ${esc(v)}`).join('')+'</tr>'+p.xs.map((u,i)=>`<tr><td>${esc(u)}`+p.ys.map((_,j)=>`<td>${p.count[i*m+j]?sg(p.value[i*m+j]):''}`).join('')+'</tr>').join('')}
+const named=r=>r.title=='Your row'?'Row '+r.row:r.title;
+function fall(){const r=V.rows[R],s=$('fall'),all=r.parts.map((z,i)=>[N[i],...z]).sort((a,b)=>Math.abs(b[2])-Math.abs(a[2])),q=all.slice(0,14),rest=r.margin-r.base-q.reduce((a,b)=>a+b[2],0),left=D.features-q.length;if(left>0)q.push([many(left,'other feature'),'',rest,rest,rest]);
+const b0=r.base,bh=30,H=(q.length+2)*bh+6,w=size(s,H),chars=w<500?18:34,lab=q.map(z=>cut(z[1]===''?z[0]:`${z[0]}: ${z[1]}`,chars)),L=Math.max(80,...lab.map(l=>l.length*6.9+12)),xs=[b0,r.margin];let c=b0;q.forEach(z=>{const d=c;c+=z[2];xs.push(c,d+z[3],d+z[4])});
+const lo=Math.min(...xs),hi=Math.max(...xs),x=v=>L+6+(v-lo)/(hi-lo||1)*(w-L-70);let o='';const put=(i,t)=>o+=`<text x="${L-6}" y="${i*bh+20}" text-anchor="end" style="fill:var(--ink)">${esc(t)}</text>`;
+put(0,'Average');o+=`<circle cx="${x(b0)}" cy="15" r="4" fill="var(--ink)"/><text x="${x(b0)+9}" y="20">${fmt(b0)}</text>`;c=b0;
+q.forEach((z,k)=>{const i=k+1,d=c;c+=z[2];const a=x(Math.min(d,c)),b=x(Math.max(d,c)),yy=i*bh+5;put(i,lab[k]);o+=`<line x1="${x(d)}" x2="${x(d)}" y1="${yy-10}" y2="${yy+18}" stroke="var(--axis)"/><rect x="${a}" width="${Math.max(1,b-a)}" y="${yy}" height="18" rx="2" fill="var(${z[2]>0?'--up':'--down'})"/>${K&&z[3]!=z[4]?`<line x1="${x(d+z[3])}" x2="${x(d+z[4])}" y1="${yy+9}" y2="${yy+9}" stroke="var(--ink)" stroke-width="1.5"/>`:''}<text x="${Math.max(b,x(d+z[4]))+6}" y="${yy+14}">${sg(z[2])}</text><rect x="0" width="${w}" y="${i*bh}" height="${bh}" fill="transparent" data-t="${esc(z[0])}${z[1]===''?'':': '+esc(z[1])}\nEffect ${sg(z[2])}${z[1]===''?'':models(z[3],z[4])}"/>`});
+const i=q.length+1;put(i,D.identity?'Prediction':'Sum');o+=`<circle cx="${x(c)}" cy="${i*bh+15}" r="4" fill="var(--ink)"/><text x="${x(c)+9}" y="${i*bh+20}">${fmt(c)}</text>`;s.innerHTML=o;hover(s);s.setAttribute('aria-label','Parts of one prediction');
+$('rt').innerHTML=`Row ${r.row.toLocaleString('en')} of the data, counted from 0. Predicted <b>${fmt(r.value)}</b>`+(D.identity?'':`, from a sum of ${fmt(r.margin)}${unit}`)+(K?`; the averaged models say ${fmt(r.low)} to ${fmt(r.high)}`:'')+(r.actual===null?'.':`. Really <b>${fmt(r.actual)}</b>.`);
+$('rows').innerHTML=V.rows.map((r,i)=>`<button aria-pressed="${i==R}" data-i="${i}">${esc(named(r))}</button>`).join('');
+$('rtab').innerHTML='<tr><th>Feature<th>Value<th>Effect'+(K?'<th>Lowest<th>Highest':'')+'</tr>'+all.map(z=>`<tr><td>${esc(z[0])}<td>${esc(z[1])}<td>${sg(z[2])}${K?`<td>${sg(z[3])}<td>${sg(z[4])}`:''}</tr>`).join('')}
+function output(i){V=D.views[i];order=N.map((_,j)=>j).sort((a,b)=>V.effects[b].size-V.effects[a].size||a-b).filter((f,i)=>!i||V.effects[f].size);F=Q=R=0;head();feats();curve();heat();fall()}
+const on=(id,f)=>$(id).addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;const i=+b.dataset.i;f(i);$(id).children[i].focus()});
+if(!K)for(const e of document.querySelectorAll('.band'))e.hidden=true;
+if(D.views.length>1){$('which').hidden=false;$('out').innerHTML=D.views.map((_,i)=>`<option value="${i}">${i}</option>`).join('');$('out').onchange=e=>output(+e.target.value);if(D.outputs>D.views.length)$('which').append(` The first ${D.views.length} of ${D.outputs}.`)}
+on('feats',i=>{F=i;feats();curve()});on('pairs',i=>{Q=i;heat()});on('rows',i=>{R=i;fall()});output(0);
+const wide={};for(const[id,f]of[['curve',curve],['heat',heat],['fall',fall]])new ResizeObserver(()=>{const w=$(id).clientWidth;if(w&&w!==wide[id]){wide[id]=w;f()}}).observe($(id))
+}</script></body></html>
+"#

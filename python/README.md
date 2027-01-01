@@ -143,6 +143,16 @@ It takes as long as training five models, and a prediction goes through the tree
 (`grow_policy="lossguide"`, `max_leaves=128`, `max_depth=0`) are often better and faster. The project's tuning guide, `TUNING.md`, has the measurements.
 `folds` takes a scikit-learn splitter or your own pairs of rows, for example for data ordered by time. Not for `max_categories`, whose categories differ between folds, and `booster="gblinear"`.
 
+## A model on one page
+
+```python
+mean.report(valid, "report.html")          # or: html = mean.report(valid)
+```
+
+`valid` is a `Dataset` here; anything that `predict` takes works too. The page shows which features matter, the effect of each over its values, what pairs of features do together, and how single predictions come about; for a model
+of `train_folds` also how far the folds disagree. It needs no network and no plotting package. `rows=2000` sets how many rows are explained, `show=[17, 42]` adds rows of your choice.
+It contains values from the explained rows, so share it only with people who may see the data.
+
 ## Your own objective, metric and callbacks
 
 ```python
@@ -338,7 +348,7 @@ musl; macOS and Windows also the library's name (`.dylib`, `.dll`) in `_lib.py` 
 
 ## Not there
 
-Of XGBoost's Python package: `trees_to_dataframe`, plots, `coef_` and `intercept_` of linear models, scoring a finished model with orge's metrics (`Booster.eval`), training on data that does not fit in
+Of XGBoost's Python package: `trees_to_dataframe`, the `plot_*` functions (`Booster.report` makes a page of its own), `coef_` and `intercept_` of linear models, scoring a finished model with orge's metrics (`Booster.eval`), training on data that does not fit in
 memory (the command line program can), Dask and Spark, GPUs. Of scikit-learn: see "Differences" above.
 
 ## Development
