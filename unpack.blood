@@ -11,18 +11,11 @@ pub fn plausible(size: u64, packed: u64) -> bool { size <= std.num.max(67108864,
 /// The original bytes, of which there must be `size`.
 pub fn unpack(codec: Codec, data: [u8], size: u64) -> Vec<u8> fails { orge.Error } {
     let out: Vec<u8> = []
-    unpack_into(codec, data, size, mut out)?
-    out
-}
-
-/// [[unpack]] into memory that is used again.
-pub fn unpack_into(codec: Codec, data: [u8], size: u64, mut out: Vec<u8>) fails { orge.Error } {
-    out.clear()
     match codec {
         .Stored => out.push_bytes(data)
         .Snappy => snappy(data, size, mut out)?
-        .Lz4 => lz4(data, size, mut out)?
-        .Lz4Frame => lz4_frame(data, size, mut out)?
+        .Lz4 => out = lz4(data, size)?
+        .Lz4Frame => out = lz4(data, size, true)?
         .Gzip => {
             std.compress.gzip.decompress_into(data, size, mut out) catch { _ => fail orge.error("the GZIP data is damaged") }
         }
@@ -31,6 +24,7 @@ pub fn unpack_into(codec: Codec, data: [u8], size: u64, mut out: Vec<u8>) fails 
         }
     }
     if out.len() != size { fail orge.error("the compressed data holds ${out.len()} bytes, not $size") }
+    out
 }
 
 /// Appends the content of a Snappy block, which starts with its size.
@@ -76,58 +70,76 @@ priv fn snappy_elements(data: [u8], from: u64, mut w: std.bytes.SpareWriter) -> 
     true
 }
 
-/// Appends the content of an LZ4 block. A match may reach back into what `out` holds already.
-pub fn lz4(data: [u8], most: u64, mut out: Vec<u8>) fails { orge.Error } {
-    let good = false
-    out.write_spare_u8(most, { mut w => good = lz4_sequences(data, mut w) })
-    if !good { fail orge.error("the LZ4 data is damaged") }
+/// Room behind the output, so that short copies can take 16 bytes at once.
+const ROOM: u64 = 32
+
+/// The content of an LZ4 block, or of a frame, of at most `most` bytes.
+pub fn lz4(data: [u8], most: u64, framed: bool = false) -> Vec<u8> fails { orge.Error } {
+    let out = Vec.filled<u8>(most + ROOM, 0)
+    let n = if framed { lz4_frame(data, most, mut out)? } else { lz4_sequences(data, mut out[..], 0, most) ?? fail orge.error("the LZ4 data is damaged") }
+    out.truncate(n)
+    out
 }
 
-/// Appends the content of an LZ4 frame: blocks after a short description. Checksums are not looked at.
-pub fn lz4_frame(data: [u8], most: u64, mut out: Vec<u8>) fails { orge.Error } {
+// An LZ4 frame: blocks after a short description. Checksums are not looked at. Gives the length of the content.
+priv fn lz4_frame(data: [u8], most: u64, mut out: Vec<u8>) -> u64 fails { orge.Error } {
     if data.len() < 7 || std.bytes.load_u32_le(data, 0) != 0x184d_2204 || data[4] >> 6 != 1 { fail orge.error("the LZ4 frame is damaged") }
     let flags = data[4]
     if flags & 1 != 0 { fail orge.error("the LZ4 frame needs a dictionary, which is not supported") }
-    let at: u64 = if flags & 8 != 0 { 15 } else { 7 }
+    let (at, to): (u64, u64) = (if flags & 8 != 0 { 15 } else { 7 }, 0)
     loop {
         if data.len() < 4 || at > data.len() - 4 { fail orge.error("the LZ4 frame is damaged") }
         let size = std.bytes.load_u32_le(data, at).to_u64()
         at += 4
-        if size == 0 { return }
+        if size == 0 { return to }
         let n = size & 0x7fff_ffff
         if n > data.len() - at { fail orge.error("the LZ4 frame is damaged") }
         if size != n {
-            if n > most - out.len() { fail orge.error("the LZ4 frame holds more bytes than expected") }
-            out.push_bytes(data[at..at + n])
-        } else { lz4(data[at..at + n], most - out.len(), mut out)? }
+            if n > most - to { fail orge.error("the LZ4 frame holds more bytes than expected") }
+            let _ = std.slice.copy_from(mut out.slice_mut(to, to + n), data[at..at + n])
+            to += n
+        } else { to = lz4_sequences(data[at..at + n], mut out[..], to, most) ?? fail orge.error("the LZ4 data is damaged") }
         at += n + if flags & 16 != 0 { 4 } else { 0 }
         continue()
     }
 }
 
-// False if the data is damaged.
-priv fn lz4_sequences(data: [u8], mut w: std.bytes.SpareWriter) -> bool {
-    let at: u64 = 0
+// Writes the content of a block to `out` from `from` on, and not beyond `most`, behind which there are [[ROOM]] bytes. A match may reach back into
+// what was there before. Gives the end, or None if the data is damaged.
+priv fn lz4_sequences(data: [u8], mut out: [u8], from: u64, most: u64) -> Option<u64> {
+    let (at, to) = (0u64, from)
     while at < data.len() {
         let token = data[at].to_u64()
         at += 1
         let n = token >> 4
         if n == 15 { n += extra(data, mut at) }
-        if n > data.len() - at || n > w.remaining() { return false }
-        w.push_bytes(data[at..at + n])
+        if n > data.len() - at || n > most - to { return .None }
+        if n <= 16 && data.len() - at >= 16 { std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(data, at), mut out, to) } else { let _ = std.slice.copy_from(mut out[to..to + n], data[at..at + n]) }
         at += n
+        to += n
         // The last sequence is only literals.
         if at == data.len() { break }
-        if data.len() - at < 2 { return false }
-        let back = little(data, at, 2)
+        if data.len() - at < 2 { return .None }
+        let back = data[at].to_u64() | (data[at + 1].to_u64() << 8)
         at += 2
         let m = token & 15
         if m == 15 { m += extra(data, mut at) }
         m += 4
-        if back == 0 || back > w.total_len() || m > w.remaining() { return false }
-        w.copy_within(back, m)
+        if back == 0 || back > to || m > most - to { return .None }
+        let i: u64 = 0
+        if back < 16 {
+            // A short pattern that repeats is the same pattern at a multiple of the distance.
+            for k in 0..16u64 { out[to + k] = out[to + k - back] }
+            i = 16
+            back *= (15 + back) / back
+        }
+        while i < m {
+            std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(out, to + i - back), mut out, to + i)
+            i += 16
+        }
+        to += m
     }
-    true
+    .Some(to)
 }
 
 // The rest of a length: bytes that are added up until one is not 255. At the end of the data it is too large for any output.

@@ -410,8 +410,6 @@ pub struct Cursor {
     priv known: Vec<f32> = []
     // Which values of a page are there.
     priv mask: Vec<u8> = []
-    // The last page without its compression.
-    priv raw: Vec<u8> = []
 }
 
 pub fn Cursor.new() -> Cursor { Cursor {} }
@@ -486,8 +484,7 @@ pub fn File.fill(f: File, group: u64, k: u64, part: u64, from: u64, to: u64, mut
 priv fn Cursor.entries(mut c: Cursor, body: [u8], codec: orge.unpack.Codec, p: Page, l: Leaf, part: u64) fails { orge.Error } {
     if c.dictionary || p.encoding != 0 && p.encoding != 2 { fail orge.error("the dictionary is damaged") }
     c.dictionary = true
-    let raw = std.mem.take(mut c.raw)
-    orge.unpack.unpack_into(codec, body, p.size, mut raw)?
+    let raw = orge.unpack.unpack(codec, body, p.size)?
     if p.values > 8 * raw.len() { fail orge.error("the dictionary is damaged") }
     if l.stored.kind == .Text {
         if p.values.to_f32() > orge.bins.MAX_CATEGORY { fail orge.error("there are too many different texts for categories") }
@@ -496,26 +493,21 @@ priv fn Cursor.entries(mut c: Cursor, body: [u8], codec: orge.unpack.Codec, p: P
         c.known = Vec.filled<f32>(p.values, -1.0)
         c.plain = move raw
     } else {
-        if c.table.len() > p.values { c.table.truncate(p.values) } else if c.table.len() < p.values { c.table = Vec.filled<f32>(p.values, 0.0) }
+        c.table = Vec.filled<f32>(p.values, 0.0)
         orge.table.numbers(raw[..], l.stored, part, mut c.table)?
-        c.keep(move raw)
     }
 }
-
-// Memory for the next page, if it is not so much that all columns together would take a lot.
-priv fn Cursor.keep(mut c: Cursor, move raw: Vec<u8>) { if raw.len() <= 4194304 { c.raw = move raw } }
 
 // Reads the values of a page into `out`, with NaN for nulls.
 priv fn Cursor.values(mut c: Cursor, body: [u8], codec: orge.unpack.Codec, p: Page, l: Leaf, part: u64, mut out: [f32], mut names: orge.table.Names) fails { orge.Error } {
     let text = l.stored.kind == .Text
-    let raw = std.mem.take(mut c.raw)
-    raw.clear()
+    let raw: Vec<u8> = []
     // Before the values: one level for each, which tells the nulls.
     let (from, present, bits) = (0u64, p.values, 64 - l.optional.leading_zeros())
     // Values that are not compressed can stay where they are.
     let stored = codec == .Stored || p.kind == 3 && !p.packed
     if p.kind == 0 {
-        if !stored { orge.unpack.unpack_into(codec, body, p.size, mut raw)? } else if body.len() != p.size { fail orge.error("the compressed data holds ${body.len()} bytes, not ${p.size}") }
+        if !stored { raw = orge.unpack.unpack(codec, body, p.size)? } else if body.len() != p.size { fail orge.error("the compressed data holds ${body.len()} bytes, not ${p.size}") }
         if l.optional > 0 {
             if p.levels != 3 { fail orge.error("the levels have the encoding ${p.levels}, which is not supported") }
             let all = if stored { body } else { raw[..] }
@@ -530,7 +522,7 @@ priv fn Cursor.values(mut c: Cursor, body: [u8], codec: orge.unpack.Codec, p: Pa
         if stored {
             if start < p.len && p.len != p.size { fail orge.error("the compressed data holds ${p.len - start} bytes, not ${p.size - start}") }
             from = start
-        } else if start < p.len { orge.unpack.unpack_into(codec, body[start..], p.size - start, mut raw)? }
+        } else if start < p.len { raw = orge.unpack.unpack(codec, body[start..], p.size - start)? }
     }
     let values = if stored { body[from..] } else { raw[from..] }
     if present > 0 {
@@ -578,7 +570,6 @@ priv fn Cursor.values(mut c: Cursor, body: [u8], codec: orge.unpack.Codec, p: Pa
             out[i] = if there == 1 { v } else { std.f32.NAN }
         }
     }
-    c.keep(move raw)
 }
 
 // Reads which of `n` values are there: those whose level is `top`. Gives their number; if it is `n`, `mask` may hold anything.

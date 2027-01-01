@@ -4,3 +4,74 @@ test "Snappy and LZ4 blocks" {
     // The example of the format description: a literal, and a copy that overlaps itself.
     assert unpack(.Snappy, [7u8, 8, 'x', 'a', 'b', 0b01, 2], 7)? == std.bytes.of_str("xababab")
 }
+
+// A block of LZ4 with these sequences: literals, then a match of a length and a distance; the last one has only literals.
+priv fn packed(mut r: orge.num.Mt19937, mut plain: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let count = 1 + r.next() % 12
+    for i in 0..count {
+        let n = (if r.next() % 4 == 0 { r.next() % 600 } else { r.next() % 20 }).to_u64()
+        let m = 4 + (if r.next() % 4 == 0 { r.next() % 600 } else { r.next() % 24 }).to_u64()
+        let last = i + 1 == count
+        out.push(((std.num.min(n, 15) << 4) | if last { 0 } else { std.num.min(m - 4, 15) }).to_u8())
+        long(n, mut out)
+        for _k in 0..n {
+            let b = r.next().to_u8()
+            out.push(b)
+            plain.push(b)
+        }
+        if last { break }
+        if plain.len() == 0 { return [] }
+        let back = 1 + r.next().to_u64() % std.num.min(plain.len(), if r.next() % 2 == 0 { 20 } else { 5000 })
+        out.push_u16_le(back.to_u16())
+        long(m - 4, mut out)
+        for _k in 0..m { plain.push(plain[plain.len() - back]) }
+    }
+    out
+}
+
+// What follows the first 15 of a length.
+priv fn long(n: u64, mut out: Vec<u8>) {
+    if n < 15 { return }
+    let left = n - 15
+    while left >= 255 {
+        out.push(255)
+        left -= 255
+    }
+    out.push(left.to_u8())
+}
+
+test "LZ4 with literals and matches of any length and distance" (seed: u64) {
+    let (r, damaged) = (orge.num.Mt19937.new(seed.to_u32() + 2), 0u64)
+    for _i in 0..500 {
+        let plain: Vec<u8> = []
+        let block = packed(mut r, mut plain)
+        if block.len() == 0 { continue }
+        assert unpack(.Lz4, block, plain.len())? == plain
+        // In a frame, the second block may use the first one; a third one is not packed.
+        let frame: Vec<u8> = []
+        frame.push_u32_le(0x184d_2204)
+        for b in [0x40u8, 0x40, 0] { frame.push(b) }
+        for _k in 0..2 {
+            frame.push_u32_le(block.len().to_u32())
+            frame.append_copy(block)
+        }
+        frame.push_u32_le(0x8000_0003)
+        for b in [1u8, 2, 3, 0, 0, 0, 0] { frame.push(b) }
+        let all = plain.clone()
+        all.append_copy(plain)
+        for b in [1u8, 2, 3] { all.push(b) }
+        assert unpack(.Lz4Frame, frame, all.len())? == all
+        // Too little room, and any damage, give an error or other bytes, and never more than asked for.
+        if plain.len() > 0 { assert (unpack(.Lz4, block, plain.len() - 1) catch { _ => [] }).len() == 0 }
+        block[r.next().to_u64() % block.len()] = r.next().to_u8()
+        let other = unpack(.Lz4, block, plain.len()) catch { _ => {
+            damaged += 1
+            continue
+        } }
+        assert other.len() == plain.len()
+    }
+    assert damaged > 10
+    // A distance beyond the start, a distance of 0, and ends in the middle of everything.
+    for bad in [[0x10u8, 'a', 2, 0, 0], [0x10, 'a', 0, 0, 0], [0x10, 'a', 1, 0xff, 0xff], [0xf0, 255, 255, 255, 255], [0x1f, 'a', 1, 0, 255]] { assert (unpack(.Lz4, bad, 5) catch { _ => [] }).len() == 0 }
+}
