@@ -312,37 +312,45 @@ pub fn File.dictionaries(f: File, columns: Vec<u64>) -> Vec<Option<orge.table.Co
             // A small file can claim any number of entries.
             if f.lookups[i].rows > std.num.max(16777216, 256 * f.data.size) - rows { fail orge.error("the dictionary of `${f.leaves[k].name}` is too large") }
             rows += f.lookups[i].rows
-            out[i] = .Some(f.values(f.lookups[i], l, 0, []) catch { e => fail orge.error("the dictionary of `${f.leaves[k].name}`: ${e.message}") })
+            let s = orge.table.Strip { names: orge.table.Names.new(0) }
+            f.values(f.lookups[i], l, 0, [], mut s) catch { e => fail orge.error("the dictionary of `${f.leaves[k].name}`: ${e.message}") }
+            s.values.truncate(f.lookups[i].rows)
+            out[i] = .Some(orge.table.Column { words: s.names.words()?, values: std.mem.take(mut s.values), text: l.is_text() })
         }
     }
     out
 }
 
-/// Reads column `k` of a record batch. `part` is that of [[orge.table.numbers]].
-pub fn File.column(f: File, batch: u64, k: u64, part: u64, dictionaries: Vec<Option<orge.table.Column>>) -> orge.table.Column needs { std.sys.Fs } fails { orge.Error } { f.values(f.batches[batch], f.leaves[k], part, dictionaries)? }
+/// Puts column `k` of a record batch into `s`. `part` is that of [[orge.table.numbers]].
+pub fn File.fill(f: File, batch: u64, k: u64, part: u64, dictionaries: Vec<Option<orge.table.Column>>, mut s: orge.table.Strip) needs { std.sys.Fs } fails { orge.Error } { f.values(f.batches[batch], f.leaves[k], part, dictionaries, mut s)? }
 
-priv fn File.values(f: File, b: Batch, l: Leaf, part: u64, dictionaries: Vec<Option<orge.table.Column>>) -> orge.table.Column needs { std.sys.Fs } fails { orge.Error } {
+priv fn File.values(f: File, b: Batch, l: Leaf, part: u64, dictionaries: Vec<Option<orge.table.Column>>, mut s: orge.table.Strip) needs { std.sys.Fs } fails { orge.Error } {
     let rows = b.rows
-    let to = Vec.filled<f32>(rows, std.f32.NAN)
-    let names = orge.table.Names.within(if l.form == .Codes { 1u64 << 32 } else { b.len })
+    s.names = orge.table.Names.within(if l.form == .Codes { 1u64 << 32 } else { b.len })
+    s.first = 0
     let (nodes, n) = list(b.meta[..], b.table, 1, 16)?
     if l.node >= n || get(b.meta[..], nodes + 16 * l.node, 8)? != rows { fail orge.error("the column does not have $rows rows") }
-    if l.form == .Nothing || rows == 0 { return orge.table.Column { values: to, words: [], text: l.is_text() } }
+    s.stretch(rows, 0)
+    let to = s.values.slice_mut(0, rows)
+    if l.form == .Nothing || rows == 0 {
+        std.slice.fill(mut to, std.f32.NAN)
+        return
+    }
     let first = l.buffer + more_buffers(b, l.views)?
-    // The nulls, as bits. An empty buffer means that there are none.
-    let valid: Vec<Vec<u8>> = []
-    for (k, views) in l.above { valid.push(f.buffer(b, k + more_buffers(b, views)?)?) }
-    valid.push(f.buffer(b, first)?)
-    valid.retain({ v => v.len() > 0 })
-    for v in valid { if v.len() < (rows + 7) / 8 { fail orge.error("the nulls are damaged") } }
-    let is_null = Vec.filled<bool>(if valid.len() > 0 { rows } else { 0 }, false)
-    for v in valid { for i in 0..rows { if (v[i / 8].to_u64() >> (i % 8)) & 1 == 0 { is_null[i] = true } } }
+    // The nulls, as bits: one for each row in which all of the columns around it have a value. An empty buffer means that there are none.
+    let valid: Vec<u8> = []
+    for i in 0..l.above.len() + 1 {
+        let bits = f.buffer(b, if i < l.above.len() { l.above[i].0 + more_buffers(b, l.above[i].1)? } else { first })?
+        if bits.len() == 0 { continue }
+        if bits.len() < (rows + 7) / 8 { fail orge.error("the nulls are damaged") }
+        if valid.len() == 0 { valid = move bits } else { for k in 0..(rows + 7) / 8 { valid[k] = valid[k] & bits[k] } }
+    }
     let data = f.buffer(b, first + 1)?
     match l.form {
         .Numbers => {
             // Decimals have their lowest byte first here.
             if l.stored.kind == .Decimal { for i in 0..data.len() / l.stored.width { for j in 0..l.stored.width / 2 { data.swap(i * l.stored.width + j, (i + 1) * l.stored.width - 1 - j) } } }
-            orge.table.numbers(data[..], l.stored, part, mut to[..])?
+            orge.table.numbers(data[..], l.stored, part, mut to)?
         }
         .Codes => {
             let which = b.before
@@ -351,15 +359,15 @@ priv fn File.values(f: File, b: Batch, l: Leaf, part: u64, dictionaries: Vec<Opt
             let .Some(entries) = dictionaries[which - 1] else { fail orge.error("the dictionary is missing") }
             if part > 0 && !entries.text { fail orge.error("a query id must be a whole number or a text, without a dictionary") }
             if entries.values.len() > 16777216 { fail orge.error("the dictionary is too large") }
-            orge.table.numbers(data[..], orge.table.Stored { kind: l.stored.kind, width: l.stored.width }, 0, mut to[..])?
+            orge.table.numbers(data[..], orge.table.Stored { kind: l.stored.kind, width: l.stored.width }, 0, mut to)?
             let known = Vec.filled<f32>(entries.words.len(), -1.0)
             for i in 0..rows {
-                if is_null.len() > 0 && is_null[i] { continue }
+                if is_null(valid, i) { continue }
                 if !(to[i] >= 0.0 && to[i] < entries.values.len().to_f32()) { fail orge.error("the index ${to[i]} is outside of the dictionary") }
                 let v = entries.values[to[i].to_u64()]
                 if entries.text && !v.is_nan() {
                     let k = v.to_u64()
-                    if known[k] == -1.0 { known[k] = names.code(std.bytes.of_str(entries.words[k])[..])? }
+                    if known[k] == -1.0 { known[k] = s.names.code(std.bytes.of_str(entries.words[k])[..])? }
                     v = known[k]
                 }
                 to[i] = v
@@ -372,7 +380,7 @@ priv fn File.values(f: File, b: Batch, l: Leaf, part: u64, dictionaries: Vec<Opt
             for i in 0..rows {
                 let (from, end) = (orge.unpack.little(data[..], i * width, width), orge.unpack.little(data[..], (i + 1) * width, width))
                 if from > end || end > bytes.len() { fail orge.error("a text is outside of its buffer") }
-                if is_null.len() == 0 || !is_null[i] { to[i] = names.code(bytes[from..end])? }
+                if !is_null(valid, i) { to[i] = s.names.code(bytes[from..end])? }
             }
         }
         _ => {
@@ -382,18 +390,32 @@ priv fn File.values(f: File, b: Batch, l: Leaf, part: u64, dictionaries: Vec<Opt
             for k in first + 2..end { parts.push(f.buffer(b, k)?) }
             if data.len() / 16 < rows { fail orge.error("a buffer is too short") }
             for i in 0..rows {
-                if is_null.len() > 0 && is_null[i] { continue }
+                if is_null(valid, i) { continue }
                 let len = std.bytes.load_u32_le(data, 16 * i).to_u64()
                 if len <= 12 {
-                    to[i] = names.code(data[16 * i + 4..16 * i + 4 + len])?
+                    to[i] = s.names.code(data[16 * i + 4..16 * i + 4 + len])?
                     continue
                 }
                 let (k, from) = (std.bytes.load_u32_le(data, 16 * i + 8).to_u64(), std.bytes.load_u32_le(data, 16 * i + 12).to_u64())
                 if k >= parts.len() || from + len > parts[k].len() { fail orge.error("a text is outside of its buffer") }
-                to[i] = names.code(parts[k][from..from + len])?
+                to[i] = s.names.code(parts[k][from..from + len])?
             }
         }
     }
-    for i in 0..is_null.len() { if is_null[i] { to[i] = std.f32.NAN } }
-    orge.table.Column { values: to, words: names.words()?, text: l.is_text() }
+    blank(valid, mut to)
+}
+
+@inline
+priv fn is_null(valid: Vec<u8>, i: u64) -> bool { valid.len() > 0 && (valid[i / 8] >> (i % 8).to_u8()) & 1 == 0 }
+
+// Writes NaN where there is no value.
+priv fn blank(valid: Vec<u8>, mut to: [f32]) {
+    if valid.len() == 0 { return }
+    let i: u64 = 0
+    while i < to.len() {
+        let b = valid[i / 8].to_u64()
+        // Most often all eight are there.
+        if b != 255 { for j in i..std.num.min(i + 8, to.len()) { if (b >> (j - i)) & 1 == 0 { to[j] = std.f32.NAN } } }
+        i += 8
+    }
 }

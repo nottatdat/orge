@@ -91,12 +91,11 @@ pub fn load(i: Input, threads: u64, cols: u64 = 0, features: Vec<str> = [], leni
     if i.delimiter.len() != 1 { fail orge.error("the delimiter must be one character") }
     if orge.binned.open(i.data)? is .Some(f) { return described(i, f.values(i.data)?)? }
     described(i, if i.named() && i.data.ends_with(".csv") {
-        let text = read(i.data)?
-        let h = orge.io.Header.read(text[..], i.delimiter.byte(0))?
+        let h = orge.io.Header.of(i.data, i.delimiter.byte(0))?
         let plan = i.roles(features, lenient).plan(h.fields)?
         let texts: Vec<u64> = []
         for name in i.texts { texts.push(orge.table.find(h.fields, name) ?? fail orge.error("there is no column `$name` for text_features")) }
-        provide { orge.Threads(threads) } { h.rows(text[..], h.body, plan, texts)? }
+        provide { orge.Threads(threads) } { h.rows(i.data, [], h.body, plan, texts)? }
     } else if i.named() {
         if i.texts.len() > 0 { fail orge.error("text_features is not needed: the file itself says which columns hold text") }
         let f = orge.table.File.open(orge.table.Bytes.of(i.data)?)?
@@ -105,8 +104,7 @@ pub fn load(i: Input, threads: u64, cols: u64 = 0, features: Vec<str> = [], leni
     } else if i.data.ends_with(".orgedata") { orge.data.from_bytes(read(i.data)?)? } else if i.data.ends_with(".npy") {
         orge.data.Dataset.new(orge.io.parse_npy(read(i.data)?)?.to_matrix()?, orge.data.Meta {})?
     } else if i.data.ends_with(".csv") {
-        let text = read(i.data)?
-        provide { orge.Threads(threads) } { orge.io.parse_csv_parts(text, i.delimiter.byte(0), i.label_position()?, position("weight_column", i.weight_column, -1)?, [number("text_features", s)? for s in i.texts])? }
+        provide { orge.Threads(threads) } { orge.io.read_csv(i.data, i.delimiter.byte(0), i.label_position()?, position("weight_column", i.weight_column, -1)?, [number("text_features", s)? for s in i.texts])? }
     } else {
         let text = read(i.data)?
         if orge.dmatrix.is_binary(text[..]) { orge.dmatrix.read(move text)? } else { provide { orge.Threads(threads) } { orge.io.parse_libsvm_parts(text, cols, i.one_based)? } }

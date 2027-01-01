@@ -1,9 +1,9 @@
 namespace orge.io
 
-priv fn rows(text: str, texts: Vec<u64>, roles: orge.table.Roles, part: u64) -> orge.data.Dataset needs { std.tasks.Tasks } fails { orge.Error } {
+priv fn rows(text: str, texts: Vec<u64>, roles: orge.table.Roles, part: u64) -> orge.data.Dataset needs { std.tasks.Tasks, std.sys.Fs } fails { orge.Error } {
     let data = std.bytes.of_str(text)
     let h = Header.read(data[..], ',')?
-    h.rows(data[..], h.body, roles.plan(h.fields)?, texts, part)?
+    h.rows("", data[..], h.body, roles.plan(h.fields)?, texts, part)?
 }
 
 test "CSV with names and quotation marks" {
@@ -22,7 +22,7 @@ test "CSV with names and quotation marks" {
     }
 }
 
-priv fn said(text: str, texts: Vec<u64>, part: u64) -> str needs { std.tasks.Tasks } {
+priv fn said(text: str, texts: Vec<u64>, part: u64) -> str needs { std.tasks.Tasks, std.sys.Fs } {
     let _ = rows(text, texts, orge.table.Roles {}, part) catch { e => return e.message.clone() }
     ""
 }

@@ -45,7 +45,7 @@ priv fn damage(move data: Vec<u8>, mut r: orge.num.Mt19937) -> Vec<u8> {
 }
 
 // Uses a loaded model in every way.
-priv fn exercise(m: orge.model.Model) needs { std.tasks.Tasks } fails { orge.Error } {
+priv fn exercise(m: orge.model.Model) needs { std.tasks.Tasks, std.sys.Fs } fails { orge.Error } {
     let json = m.to_json()?
     assert orge.model.load(std.bytes.of_str(json))?.to_json()? == json
     let _ = m.to_ubjson()?
@@ -102,18 +102,18 @@ test "damaged data files" (seed: u64) {
 }
 
 // What text holds, as a file, or the error. With `part`, in parts of about that many bytes.
-priv fn outcome(text: Vec<u8>, csv: bool, texts: Vec<u64>, part: u64 = 0) -> Vec<u8> needs { std.tasks.Tasks } {
+priv fn outcome(text: Vec<u8>, csv: bool, texts: Vec<u64>, part: u64 = 0) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Fs } {
     read_text(text, csv, texts, part) catch { e => std.bytes.of_str(e.message) }
 }
 
-priv fn read_text(text: Vec<u8>, csv: bool, texts: Vec<u64>, part: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { orge.Error } {
+priv fn read_text(text: Vec<u8>, csv: bool, texts: Vec<u64>, part: u64) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Fs } fails { orge.Error } {
     let d = if csv { if part == 0 { orge.io.parse_csv(text, ',', 0, -1, texts)? } else { orge.io.parse_csv_parts(text, ',', 0, -1, texts, part)? } }
         else if part == 0 { orge.io.parse_libsvm(text)? } else { orge.io.parse_libsvm_parts(text, 0, false, part)? }
     d.to_bytes()?
 }
 
 test "text gives the same data and the same errors in parts" (seed: u64) {
-    provide { std.tasks.PoolTasks, orge.Threads(3) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, orge.Threads(3) } {
         let r = orge.num.Mt19937.new(seed.to_u32() + 5)
         let (good, bad): (u64, u64) = (0, 0)
         for i in 0..400 {
@@ -181,8 +181,8 @@ test "damaged Parquet and Arrow files" (seed: u64) {
 }
 
 // The data set as bytes, or the error.
-priv fn outcome_of(data: Vec<u8>, h: orge.io.Header, plan: orge.table.Plan, part: u64) -> Vec<u8> needs { std.tasks.Tasks } {
-    let d = h.rows(data[..], h.body, plan, [1], part) catch { e => return std.bytes.of_str(e.message) }
+priv fn outcome_of(data: Vec<u8>, h: orge.io.Header, plan: orge.table.Plan, part: u64) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Fs } {
+    let d = h.rows("", data[..], h.body, plan, [1], part) catch { e => return std.bytes.of_str(e.message) }
     d.to_bytes() catch { e => std.bytes.of_str(e.message) }
 }
 
@@ -201,7 +201,7 @@ test "damaged CSV files with names, in parts of any size" (seed: u64) {
 }
 
 // What a file with bins holds, with the bins in memory or in the file itself.
-priv fn training_of(file: Vec<u8>, map: bool) -> str needs { std.tasks.Tasks } fails { orge.Error } {
+priv fn training_of(file: Vec<u8>, map: bool) -> str needs { std.tasks.Tasks, std.sys.Fs } fails { orge.Error } {
     let (at, len) = orge.binned.place(file, file.len())?
     let f = orge.binned.parse(std.slice.to_vec(file[at..at + len]), at, file.len())?
     let bins = file[orge.binned.HEAD..at]
@@ -216,7 +216,7 @@ priv fn training_of(file: Vec<u8>, map: bool) -> str needs { std.tasks.Tasks } f
     t.model.to_json()?
 }
 
-priv fn expanded(file: Vec<u8>) -> orge.data.Dataset needs { std.tasks.Tasks } fails { orge.Error } {
+priv fn expanded(file: Vec<u8>) -> orge.data.Dataset needs { std.tasks.Tasks, std.sys.Fs } fails { orge.Error } {
     let (at, len) = orge.binned.place(file, file.len())?
     orge.binned.parse(std.slice.to_vec(file[at..at + len]), at, file.len())?.expand(file[orge.binned.HEAD..at])?
 }
@@ -262,7 +262,7 @@ test "a configuration can be written and read back" {
 }
 
 // A model with a limit on two features with bare codes; the file has the attribute "5;0:3:3,40,900;2:2:0,1".
-priv fn limited_model() -> orge.model.Model needs { std.tasks.Tasks } fails { orge.Error } {
+priv fn limited_model() -> orge.model.Model needs { std.tasks.Tasks, std.sys.Fs } fails { orge.Error } {
     let codes = [3.0f32, 40.0f32, 900.0f32]
     let x: Vec<f32> = []
     for i in 0..90u64 {
@@ -276,7 +276,7 @@ priv fn limited_model() -> orge.model.Model needs { std.tasks.Tasks } fails { or
 }
 
 test "attributes of the category limit that do not fit" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let good = "5;0:3:3,40,900;2:2:0,1"
         let json = limited_model()?.to_json()?
         assert json.contains(good)
@@ -303,7 +303,7 @@ test "attributes of the category limit that do not fit" {
 }
 
 test "damaged files with a category limit" (seed: u64) {
-    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = orge.num.Mt19937.new(seed.to_u32() + 5)
         let whole = limited_model()?
         let (json, ubj) = (std.bytes.of_str(whole.to_json()?), whole.to_ubjson()?)

@@ -1,0 +1,67 @@
+/// From columns to rows. Eight columns at a time become eight values of every row, with instructions that move eight numbers at once.
+namespace orge.table
+
+@inline(always)
+priv fn mixed(a: simd<f32, 8>, b: simd<f32, 8>, high: bool) -> simd<f32, 8> {
+    if high { std.simd.f32x8.from_array([a.lane(2), b.lane(2), a.lane(3), b.lane(3), a.lane(6), b.lane(6), a.lane(7), b.lane(7)]) } else { std.simd.f32x8.from_array([a.lane(0), b.lane(0), a.lane(1), b.lane(1), a.lane(4), b.lane(4), a.lane(5), b.lane(5)]) }
+}
+
+@inline(always)
+priv fn mixed_pairs(a: simd<f32, 8>, b: simd<f32, 8>, high: bool) -> simd<f32, 8> {
+    if high { std.simd.f32x8.from_array([a.lane(2), a.lane(3), b.lane(2), b.lane(3), a.lane(6), a.lane(7), b.lane(6), b.lane(7)]) } else { std.simd.f32x8.from_array([a.lane(0), a.lane(1), b.lane(0), b.lane(1), a.lane(4), a.lane(5), b.lane(4), b.lane(5)]) }
+}
+
+@inline(always)
+priv fn mixed_halves(a: simd<f32, 8>, b: simd<f32, 8>, high: bool) -> simd<f32, 8> {
+    if high { std.simd.f32x8.from_array([a.lane(4), a.lane(5), a.lane(6), a.lane(7), b.lane(4), b.lane(5), b.lane(6), b.lane(7)]) } else { std.simd.f32x8.from_array([a.lane(0), a.lane(1), a.lane(2), a.lane(3), b.lane(0), b.lane(1), b.lane(2), b.lane(3)]) }
+}
+
+@inline(always)
+priv fn infinite(v: simd<f32, 8>) -> u32 { (v.abs() == std.simd.f32x8.splat(std.f32.INFINITY)).bitmask() }
+
+// Eight columns of the same length, whose number of rows is a multiple of eight. The first value goes to `at`. Not 0 if one is infinite.
+priv fn turn_eight(c: [[f32]; 8], mut out: [f32], at: u64, cols: u64) -> u32 {
+    let (i, found) = (0u64, 0u32)
+    while i < c[0].len() {
+        let (a0, a1, a2, a3) = (std.simd.f32x8.load_slice(c[0], i), std.simd.f32x8.load_slice(c[1], i), std.simd.f32x8.load_slice(c[2], i), std.simd.f32x8.load_slice(c[3], i))
+        let (a4, a5, a6, a7) = (std.simd.f32x8.load_slice(c[4], i), std.simd.f32x8.load_slice(c[5], i), std.simd.f32x8.load_slice(c[6], i), std.simd.f32x8.load_slice(c[7], i))
+        found = found | infinite(a0) | infinite(a1) | infinite(a2) | infinite(a3) | infinite(a4) | infinite(a5) | infinite(a6) | infinite(a7)
+        let (b0, b1, b2, b3) = (mixed(a0, a1, false), mixed(a0, a1, true), mixed(a2, a3, false), mixed(a2, a3, true))
+        let (b4, b5, b6, b7) = (mixed(a4, a5, false), mixed(a4, a5, true), mixed(a6, a7, false), mixed(a6, a7, true))
+        let (d0, d1, d2, d3) = (mixed_pairs(b0, b2, false), mixed_pairs(b0, b2, true), mixed_pairs(b1, b3, false), mixed_pairs(b1, b3, true))
+        let (d4, d5, d6, d7) = (mixed_pairs(b4, b6, false), mixed_pairs(b4, b6, true), mixed_pairs(b5, b7, false), mixed_pairs(b5, b7, true))
+        let o = at + i * cols
+        std.simd.f32x8.store_slice(mixed_halves(d0, d4, false), mut out, o)
+        std.simd.f32x8.store_slice(mixed_halves(d1, d5, false), mut out, o + cols)
+        std.simd.f32x8.store_slice(mixed_halves(d2, d6, false), mut out, o + 2 * cols)
+        std.simd.f32x8.store_slice(mixed_halves(d3, d7, false), mut out, o + 3 * cols)
+        std.simd.f32x8.store_slice(mixed_halves(d0, d4, true), mut out, o + 4 * cols)
+        std.simd.f32x8.store_slice(mixed_halves(d1, d5, true), mut out, o + 5 * cols)
+        std.simd.f32x8.store_slice(mixed_halves(d2, d6, true), mut out, o + 6 * cols)
+        std.simd.f32x8.store_slice(mixed_halves(d3, d7, true), mut out, o + 7 * cols)
+        i += 8
+    }
+    found
+}
+
+// Writes `n` rows from `row` on into `out`, one slot for each column. True if a value is infinite.
+priv fn turn(columns: [Slot], row: u64, n: u64, mut out: [f32]) -> bool {
+    let cols = columns.len()
+    // The rows that squares cover. The last square of a row may overlap the one before.
+    let (even, found) = (if cols < 8 { 0 } else { n / 8 * 8 }, 0u32)
+    let k: u64 = 0
+    while even > 0 && k < cols {
+        let c = std.num.min(k, cols - 8)
+        found = found | turn_eight([rows_of(columns[c], row, even), rows_of(columns[c + 1], row, even), rows_of(columns[c + 2], row, even), rows_of(columns[c + 3], row, even), rows_of(columns[c + 4], row, even), rows_of(columns[c + 5], row, even), rows_of(columns[c + 6], row, even), rows_of(columns[c + 7], row, even)], mut out, c, cols)
+        k += 8
+    }
+    if even < n { for c in 0..cols {
+        let at = even * cols + c
+        for v in rows_of(columns[c], row + even, n - even) {
+            if v.is_infinite() { found = 1 }
+            out[at] = v
+            at += cols
+        }
+    } }
+    found != 0
+}

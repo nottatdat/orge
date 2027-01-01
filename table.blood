@@ -88,7 +88,7 @@ pub struct Column { values: Vec<f32>, words: Vec<str>, text: bool }
 
 /// Gives texts codes in the order in which they first come. The key keeps hostile texts from slowing down the lookup.
 /// `room` is how many bytes the different texts may still take.
-pub struct Names { priv map: std.SecureMap<Vec<u8>, bool>, priv room: u64 }
+pub struct Names { priv map: std.SecureMap<Vec<u8>, bool>, priv room: u64, priv quick: Vec<u32> = [], priv frozen: u64 = 0 }
 
 pub fn Names.new(room: u64 = 1099511627776) -> Names {
     let key = [0u8; 16]
@@ -110,20 +110,74 @@ pub fn Names.code(mut n: Names, text: [u8]) -> f32 fails { orge.Error } {
     i.to_f32()
 }
 
+pub fn Names.len(n: Names) -> u64 { n.map.len() }
+
+/// A table for finding most of the texts so far without the slow hash. Whoever makes texts for the same places in it gains nothing but the slow way.
+pub fn Names.freeze(mut n: Names) {
+    if n.frozen == n.map.len() { return }
+    n.frozen = n.map.len()
+    let size: u64 = 64
+    while size < 4 * n.frozen { size *= 2 }
+    n.quick = Vec.filled<u32>(size, 0)
+    for i in 0..n.frozen {
+        let at = quick_hash(n.map.keys_view()[i][..])
+        for k in 0..4u64 {
+            let p = (at + k) & (size - 1)
+            if n.quick[p] != 0 { continue }
+            n.quick[p] = (i + 1).to_u32()
+            break
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn quick_hash(text: [u8]) -> u64 {
+    let (h, i, n) = (text.len() * 0x9e37_79b9_7f4a_7c15, 0u64, text.len())
+    while i + 8 <= n {
+        h = (h ^ std.bytes.load_u64_le(text, i)) * 0x9e37_79b9_7f4a_7c15
+        h = h ^ (h >> 32)
+        i += 8
+    }
+    let x: u64 = 0
+    while i < n {
+        x = (x << 8) | text[i].to_u64()
+        i += 1
+    }
+    h = (h ^ x) * 0x9e37_79b9_7f4a_7c15
+    h ^ (h >> 32)
+}
+
+/// The code of a text. If `n` does not have it, it goes to `fresh`, whose codes follow those of `n`. Needs [[Names.freeze]].
+pub fn Names.code_after(n: Names, text: [u8], mut fresh: Names) -> f32 fails { orge.Error } {
+    if text.len() == 0 { return std.f32.NAN }
+    if n.frozen > 0 {
+        let at = quick_hash(text)
+        for k in 0..4u64 {
+            let i = n.quick[(at + k) & (n.quick.len() - 1)].to_u64()
+            if i == 0 { break }
+            if n.map.keys_view()[i - 1][..] == text { return (i - 1).to_f32() }
+        }
+        if n.map.index_of_slice_opt(text) is .Some(i) { return i.to_f32() }
+    }
+    let all = n.map.len().to_f32() + fresh.code(text)?
+    if !orge.bins.valid_category(all) { fail orge.error("there are too many different texts for categories") }
+    all
+}
+
+/// Gives the texts of `fresh` codes in `n`. The result is empty if they are those that [[Names.code_after]] gave.
+pub fn Names.added_to(fresh: Names, mut n: Names, known: u64) -> Vec<f32> fails { orge.Error } {
+    let (out, same): (Vec<f32>, bool) = (Vec.with_capacity(fresh.map.len()), true)
+    for text in fresh.map.keys_view() {
+        let code = n.code(text[..])?
+        if code != (known + out.len()).to_f32() { same = false }
+        out.push(code)
+    }
+    if same { [] } else { out }
+}
+
 /// The names for data that takes `bytes` in a file, which bounds what a damaged or hostile file can use.
 pub fn Names.within(bytes: u64) -> Names { Names.new(65536 + 256 * bytes) }
-
-/// Changes the codes of `c` to those of all texts so far.
-pub fn Names.merge(mut n: Names, mut c: Column) fails { orge.Error } {
-    let codes: Vec<f32> = Vec.with_capacity(c.words.len())
-    let same = true
-    for w in c.words {
-        let code = n.code(std.bytes.of_str(w))?
-        if code != codes.len().to_f32() { same = false }
-        codes.push(code)
-    }
-    if !same { for v in mut c.values { if !v.is_nan() { v = codes[v.to_u64()] } } }
-}
 
 pub fn Names.words(n: Names) -> Vec<str> fails { orge.Error } {
     let out: Vec<str> = Vec.with_capacity(n.map.len())
@@ -131,23 +185,58 @@ pub fn Names.words(n: Names) -> Vec<str> fails { orge.Error } {
     out
 }
 
-/// Where a part of a column belongs. After the features come the places [[LABEL]], [[WEIGHT]] and [[QUERY]], the last with three
+/// Rows of a column, numbers or codes of texts. The codes are those of `names`, in the order of the first use, until [[Builder.take]] gives
+/// the texts their codes in the whole column. What is in it is used again for the next part of the file, so that there is no new memory to ask for.
+pub struct Strip {
+    /// Those of the rows from `first` on. The vector can be longer than what is there.
+    values: Vec<f32> = []
+    first: u64 = 0
+    names: Names
+}
+
+/// Makes room for `n` values and keeps the first `used` ones.
+pub fn Strip.stretch(mut s: Strip, n: u64, used: u64) {
+    if n <= s.values.len() { return }
+    let more = Vec.filled<f32>(std.num.max(n, s.values.len() * 3 / 2), 0.0)
+    let _ = std.slice.copy_from(mut more, s.values[..used])
+    s.values = more
+}
+
+/// Where a strip belongs. After the features come the places [[LABEL]], [[WEIGHT]] and [[QUERY]], the last with three
 /// parts, so that ids of 64 bits fit into floats.
-pub struct Piece { slot: u64, row: u64, column: Column }
+priv struct Slot {
+    // The part of the file, which of the wanted columns, and the rows of that part.
+    part: u64 = 0, wanted: u64 = 0, from: u64 = 0, to: u64 = 0
+    // The row in the data set that `from` is.
+    row: u64 = 0
+    strip: Strip = Strip { names: Names.new(0) }
+    cursor: orge.parquet.Cursor = orge.parquet.Cursor.new()
+    // The codes in the whole column of the texts in `strip.names`, and whether they differ.
+    codes: Vec<f32> = [], other: bool = false
+    error: str = ""
+}
+
+// The values of `n` rows from `row` of the data set on.
+@inline
+priv fn rows_of(s: Slot, row: u64, n: u64) -> [f32] {
+    let at = row - s.row + s.from - s.strip.first
+    s.strip.values[at..at + n]
+}
 
 pub const LABEL: u64 = 0
 pub const WEIGHT: u64 = 1
 pub const QUERY: u64 = 2
 pub const SIDES: u64 = 5
 
-/// Puts parts of columns together.
+/// Puts strips of columns together.
 pub struct Builder {
-    priv rows: u64
-    priv plan: Plan
-    priv values: Vec<f32>
-    priv sides: Vec<Vec<f32>>
-    priv words: Vec<Names>
-    priv text: Vec<bool>
+    rows: u64
+    plan: Plan
+    values: Vec<f32>
+    infinite: bool = false
+    sides: Vec<Vec<f32>>
+    words: Vec<Names>
+    text: Vec<bool>
 }
 
 pub fn Builder.new(rows: u64, move plan: Plan) -> Builder {
@@ -155,48 +244,63 @@ pub fn Builder.new(rows: u64, move plan: Plan) -> Builder {
     Builder { rows, values: Vec.filled<f32>(rows * plan.features.len(), 0.0), sides: [[] for _i in 0..SIDES], words: [Names.new() for _i in 0..slots], text: Vec.filled<bool>(slots, false), plan }
 }
 
-/// Takes parts of columns. Those of the same column must come in the order of the rows.
-pub fn Builder.put(mut b: Builder, move pieces: Vec<Piece>) needs { std.tasks.Tasks } fails { orge.Error } {
+/// Writes the rows of the slots, which hold `each` columns for every piece of rows: first the features, then `places` of the others.
+priv fn Builder.take(mut b: Builder, mut slots: [Slot], each: u64, places: Vec<u64>, text: Vec<bool>) needs { std.tasks.Tasks } fails { orge.Error } {
     let cols = b.plan.features.len()
-    let (low, high) = (b.rows, 0u64)
-    for p in mut pieces {
-        if p.column.text {
-            if p.slot == cols + LABEL || p.slot == cols + WEIGHT { fail orge.error("the ${if p.slot == cols + LABEL { "label" } else { "weight" }} column holds texts, not numbers") }
-            b.text[p.slot] = true
-            b.words[p.slot].merge(mut p.column)?
+    for i in 0..slots.len() {
+        let (k, rows) = (slots[i].wanted, slots[i].to - slots[i].from)
+        let place = if k < cols { k } else { places[k - cols] }
+        if text[k] {
+            if place == cols + LABEL || place == cols + WEIGHT { fail orge.error("the ${if place == cols + LABEL { "label" } else { "weight" }} column holds texts, not numbers") }
+            b.text[place] = true
+            while slots[i].codes.len() < slots[i].strip.names.map.len() {
+                let n = slots[i].codes.len()
+                let code = b.words[place].code(slots[i].strip.names.map.keys_view()[n][..])?
+                if code != n.to_f32() { slots[i].other = true }
+                slots[i].codes.push(code)
+            }
         }
-        if p.slot >= cols {
-            let side = p.slot - cols
-            if b.sides[side].len() == 0 { b.sides[side] = Vec.filled<f32>(b.rows, std.f32.NAN) }
-            for i in 0..p.column.values.len() { b.sides[side][p.row + i] = p.column.values[i] }
-        } else {
-            low = std.num.min(low, p.row)
-            high = std.num.max(high, p.row + p.column.values.len())
-        }
+        if k < cols { continue }
+        let side = place - cols
+        if b.sides[side].len() == 0 { b.sides[side] = Vec.filled<f32>(b.rows, std.f32.NAN) }
+        let at = slots[i].from - slots[i].strip.first
+        let _ = std.slice.copy_from(mut b.sides[side].slice_mut(slots[i].row, slots[i].row + rows), slots[i].strip.values[at..at + rows])
+        if text[k] && slots[i].other { for r in slots[i].row..slots[i].row + rows {
+            let v = b.sides[side][r]
+            if !v.is_nan() { b.sides[side][r] = slots[i].codes[v.to_u64()] }
+        } }
     }
-    if low >= high { return }
+    let (low, last) = (slots[0].row, slots.len() - 1)
+    let high = slots[last].row + slots[last].to - slots[last].from
     // Blocks of rows that fit into a fast cache.
-    let block = std.num.clamp(65536 / cols, 16, 4096)
+    let block = std.num.clamp(65536 / cols, 16, 4096) / 8 * 8
+    let infinite = std.sync.Atomic.new(false)
+    let held: [Slot] = slots
     let changed = b.values.slice_mut(low * cols, high * cols)
     std.tasks.par_for_chunks_mut(mut changed, 8 * block * cols, { i, mut out =>
         let from = low + 8 * block * i
         let end = from + out.len() / cols
-        while from < end {
-            let to = std.num.min(from + block, end)
-            for p in pieces {
-                if p.slot >= cols { continue }
-                let (a, z) = (std.num.max(from, p.row), std.num.min(to, p.row + p.column.values.len()))
-                if a >= z { continue }
-                let part = p.column.values[a - p.row..z - p.row]
-                let at = (a - low - 8 * block * i) * cols + p.slot
-                for v in part {
-                    out[at] = v
-                    at += cols
+        for p in 0..held.len() / each {
+            let s = held[p * each]
+            let (a, z) = (std.num.max(from, s.row), std.num.min(end, s.row + s.to - s.from))
+            while a < z {
+                let n = std.num.min(block, z - a)
+                let to = (a - from) * cols
+                if turn(held[p * each..p * each + cols], a, n, mut out[to..to + n * cols]) { infinite.store(true, .Relaxed) }
+                for k in 0..cols {
+                    let c = held[p * each + k]
+                    if !c.other { continue }
+                    let at = to + k
+                    for v in rows_of(c, a, n) {
+                        if !v.is_nan() { out[at] = c.codes[v.to_u64()] }
+                        at += cols
+                    }
                 }
+                a += n
             }
-            from = to
         }
     })
+    if infinite.load(.Relaxed) { b.infinite = true }
 }
 
 /// The data set, once all parts are there.
@@ -212,7 +316,8 @@ pub fn Builder.finish(move b: Builder) -> orge.data.Dataset fails { orge.Error }
             meta.feature_types.push(if b.text[f] { orge.data.FeatureType.Categorical } else { orge.data.FeatureType.Quantitative })
         }
     }
-    orge.data.Dataset.new(orge.data.Matrix.dense(std.mem.take(mut b.values), b.rows, cols)?, move meta)?
+    let values = std.mem.take(mut b.values)
+    orge.data.Dataset.new(if b.infinite { orge.data.Matrix.dense(move values, b.rows, cols)? } else { orge.data.Matrix.finite(move values, b.rows, cols)? }, move meta)?
 }
 
 priv fn Builder.id_part(b: Builder, k: u64, row: u64) -> u32 {
@@ -348,6 +453,12 @@ pub fn Bytes.of(path: str) -> Bytes needs { std.sys.Fs } fails { orge.Error } {
     Bytes { path: path.clone(), size }
 }
 
+/// Appends bytes of the file to `into`.
+pub fn Bytes.append(b: Bytes, at: u64, len: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { orge.Error } {
+    if at > b.size || len > b.size - at { fail orge.error("the file ends too early") }
+    if b.path.len() == 0 { into.push_bytes(b.data[at..at + len]) } else { orge.io.append_part(b.path, at, len, mut into)? }
+}
+
 pub fn Bytes.read(b: Bytes, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { orge.Error } {
     if at > b.size || len > b.size - at { fail orge.error("the file ends too early") }
     if b.path.len() == 0 { return std.slice.to_vec(b.data[at..at + len]) }
@@ -398,15 +509,15 @@ priv fn File.size(f: File) -> u64 {
     }
 }
 
-priv fn File.column(f: File, at: u64, k: u64, part: u64, dictionaries: Vec<Option<Column>>) -> Column needs { std.sys.Fs } fails { orge.Error } {
+priv fn File.fill(f: File, mut s: Slot, column: u64, part: u64, dictionaries: Vec<Option<Column>>) needs { std.sys.Fs } fails { orge.Error } {
     match f {
-        .Parquet(p) => p.column(at, k, part)?
-        .Arrow(a) => a.column(at, k, part, dictionaries)?
+        .Parquet(p) => p.fill(s.part, column, part, s.from, s.to, mut s.cursor, mut s.strip)?
+        .Arrow(a) => a.fill(s.part, column, part, dictionaries, mut s.strip)?
     }
 }
 
-/// How many cells are decoded before they go into the matrix.
-const CELLS: u64 = 33554432
+/// How many cells are decoded before they go into the matrix. They should fit into the cache that the cores share.
+const CELLS: u64 = 6291456
 
 /// Reads the columns of the plan from the parts `from` to `to` of the file.
 pub fn File.read(f: File, plan: Plan, from: u64, to: u64) -> orge.data.Dataset needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
@@ -429,36 +540,51 @@ pub fn File.read(f: File, plan: Plan, from: u64, to: u64) -> orge.data.Dataset n
         .Arrow(a) => ("record batch", a.dictionaries([w.0 for w in wanted])?)
     }
     let b = Builder.new(rows, plan.clone())
-    let (g, w, row) = (from, 0u64, 0u64)
+    let (places, text): (Vec<u64>, Vec<bool>) = ([w.1 for w in wanted[cols..]], [fields[w.0].text for w in wanted])
+    let each = wanted.len()
+    let most = std.num.max(CELLS / each, 1024)
+    let slots: Vec<Slot> = []
+    // The next row: its part of the file, its place there, and its place in the data set.
+    let (g, a, row) = (from, 0u64, 0u64)
     while g < to {
-        let work: Vec<(u64, u64, u64)> = []
-        let cells: u64 = 0
-        while g < to && (cells == 0 || cells + f.rows(g) <= CELLS) {
-            if f.rows(g) > 0 { work.push((g, w, row)) }
-            cells += f.rows(g)
-            w += 1
-            if w == wanted.len() {
-                row += f.rows(g)
-                w = 0
+        // Small parts go together. A large one comes in pieces, always with the same slots, which know how far they are.
+        let (used, cells) = (0u64, 0u64)
+        while g < to {
+            let n = f.rows(g)
+            let large = f is .Parquet(_) && n > most
+            let take = if large && n - a > most + most / 2 { most } else { n - a }
+            if used > 0 && (large || cells + take * each > CELLS) { break }
+            if take > 0 {
+                for w in 0..each {
+                    if slots.len() == used { slots.push(Slot {}) }
+                    slots[used].part = g
+                    slots[used].wanted = w
+                    slots[used].from = a
+                    slots[used].to = a + take
+                    slots[used].row = row
+                    used += 1
+                }
+            }
+            cells += take * each
+            a += take
+            row += take
+            if a == n {
                 g += 1
+                a = 0
             }
+            if large { break }
         }
-        let done = std.tasks.par_map_dynamic(work, 1, { job =>
-            let (g, w, _row) = job
-            let c: Result<Column, orge.Error> = .Ok(f.column(g, wanted[w].0, wanted[w].2, dictionaries) catch { e => return Result<Column, orge.Error>.Err(e) })
-            c
+        if used == 0 { continue }
+        std.tasks.par_for_chunks_mut(mut slots.slice_mut(0, used), 1, { _i, mut s =>
+            if s[0].from == 0 {
+                s[0].codes.clear()
+                s[0].other = false
+            }
+            let (column, _place, part) = wanted[s[0].wanted]
+            f.fill(mut s[0], column, part, dictionaries) catch { e => s[0].error = e.message }
         })
-        let pieces: Vec<Piece> = []
-        let i: u64 = 0
-        for d in move done {
-            let (k, slot, _part) = wanted[work[i].1]
-            match move d {
-                .Ok(column) => pieces.push(Piece { slot, row: work[i].2, column })
-                .Err(e) => fail orge.error("$unit ${work[i].0}, column `${fields[k].name}`: ${e.message}")
-            }
-            i += 1
-        }
-        b.put(move pieces)?
+        for s in slots[..used] { if s.error.len() > 0 { fail orge.error("$unit ${s.part}, column `${fields[wanted[s.wanted].0].name}`: ${s.error}") } }
+        b.take(mut slots.slice_mut(0, used), each, places, text)?
     }
     b.finish()?
 }

@@ -212,39 +212,14 @@ pub fn parse_csv(data: Vec<u8>, delimiter: u8 = ',', label: i64 = 0, weight: i64
 }
 
 /// [[parse_csv]] with several threads, each of which reads about `part` bytes at a time. Results and errors are the same.
-pub fn parse_csv_parts(data: Vec<u8>, delimiter: u8 = ',', label: i64 = 0, weight: i64 = -1, texts: Vec<u64> = [], part: u64 = PART) -> orge.data.Dataset needs { std.tasks.Tasks } fails { orge.Error } {
-    let starts = if std.tasks.Tasks.width() == 1 { [] } else { line_starts(data, part) }
-    if starts.len() < 3 { return parse_csv(data, delimiter, label, weight, texts)? }
-    let parts = std.tasks.par_map_dynamic([i for i in 0..starts.len() - 1], 1, { i =>
-        let l: Option<Lines> = .Some(csv_lines(data, starts[i], starts[i + 1], delimiter, label, weight, texts) catch { _ => return Option<Lines>.None })
-        l
-    })
-    let (rows, cols, good) = (0u64, 0u64, true)
-    for p in parts {
-        let .Some(l) = p else {
-            good = false
-            break
-        }
-        if l.rows == 0 { continue }
-        if rows > 0 && l.cols != cols { good = false }
-        cols = l.cols
-        rows += l.rows
-    }
-    // The error of the first bad line, with its number, comes from reading everything once more.
-    if !good { return parse_csv(data, delimiter, label, weight, texts)? }
-    let all = Lines { rows, cols, words: [[] for _t in texts] }
-    all.values.reserve(rows * cols)
-    for p in move parts {
-        let .Some(l) = move p else { continue }
-        all.values.append_copy(l.values)
-        all.labels.append_copy(l.labels)
-        all.weights.append_copy(l.weights)
-        for i in 0..texts.len() { for w in l.words[i] { all.words[i].push(w.clone()) } }
-    }
-    csv_dataset(move all, texts)?
+pub fn parse_csv_parts(data: Vec<u8>, delimiter: u8 = ',', label: i64 = 0, weight: i64 = -1, texts: Vec<u64> = [], part: u64 = PART) -> orge.data.Dataset needs { std.tasks.Tasks, std.sys.Fs } fails { orge.Error } {
+    if move csv_sheet("", data, delimiter, label, weight, texts, part)? is .Some(d) { d } else { parse_csv(data, delimiter, label, weight, texts)? }
 }
 
-const PART: u64 = 1048576
+/// [[parse_csv]] for a file, which is never in memory as a whole.
+pub fn read_csv(path: str, delimiter: u8 = ',', label: i64 = 0, weight: i64 = -1, texts: Vec<u64> = []) -> orge.data.Dataset needs { std.tasks.Tasks, std.sys.Fs } fails { orge.Error } {
+    if move csv_sheet(path, [], delimiter, label, weight, texts, PART)? is .Some(d) { d } else { parse_csv(orge.input.read(path)?, delimiter, label, weight, texts)? }
+}
 
 // Divides text into parts of about `part` bytes that start where a line starts. The last entry is the end.
 priv fn line_starts(data: Vec<u8>, part: u64) -> Vec<u64> {
@@ -411,6 +386,22 @@ pub struct Source {
     priv table: Option<orge.table.File>
 }
 
+/// Appends `len` bytes of a file from `at` on.
+pub fn append_part(path: str, at: u64, len: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { orge.Error } {
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => fail orge.error("cannot read `$path`") }
+    let (start, failed) = (into.len(), false)
+    while into.len() - start < len {
+        let n = std.sys.Fs.read_at(fd, at + into.len() - start, len - (into.len() - start), mut into) catch { _ => {
+            failed = true
+            0u64
+        } }
+        if n == 0 { break }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if failed { fail orge.error("cannot read `$path`") }
+    if into.len() - start != len { fail orge.error("the file ends too early") }
+}
+
 /// Up to `len` bytes of a file from `at` on, and the size of the file.
 pub fn read_part(path: str, at: u64, len: u64) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { orge.Error } {
     let fd = std.sys.Fs.open(path, .Read) catch { _ => fail orge.error("cannot read `$path`") }
@@ -557,7 +548,7 @@ pub fn Source.next(mut s: Source) -> Option<orge.data.Dataset> needs { std.sys.F
         s.at += end
         let d = if s.header is .Some(h) && s.plan is .Some(p) {
             if std.bytes.find_byte(data[..], 0, data.len(), '"') < data.len() { fail orge.error("quotation marks in CSV files do not work with batches") }
-            h.rows(data[..], 0, p, [])?
+            h.rows("", data[..], 0, p, [])?
         } else if s.kind == 'c' { parse_csv_parts(data, s.delimiter, s.label, s.weight)? } else { parse_libsvm_parts(data, s.cols, s.one_based)? }
         if d.x.rows() > 0 { return .Some(move d) }
         want = s.batch

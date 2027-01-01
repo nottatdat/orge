@@ -1,4 +1,4 @@
-/// CSV text whose first line names the columns. Cells may stand in quotation marks, as RFC 4180 describes: between them, delimiters
+/// CSV text. If its first line names the columns, cells may stand in quotation marks, as RFC 4180 describes: between them, delimiters
 /// and line breaks are part of the text, and two marks mean one.
 namespace orge.io
 
@@ -51,8 +51,6 @@ priv fn Cell.text(c: Cell, data: [u8]) -> Vec<u8> {
     out
 }
 
-priv fn Cell.code(c: Cell, data: [u8], mut names: orge.table.Names) -> f32 fails { orge.Error } { if c.marks { names.code(c.text(data)[..])? } else { names.code(data[c.from..c.to])? } }
-
 /// Reads the names. A column without a name gets the one that pandas would give it, such as `Unnamed: 0`.
 pub fn Header.read(data: [u8], delimiter: u8) -> Header fails { orge.Error } {
     let h = Header { fields: [], body: if data.starts_with(b"\xef\xbb\xbf") { 3 } else { 0 }, delimiter }
@@ -67,105 +65,524 @@ pub fn Header.read(data: [u8], delimiter: u8) -> Header fails { orge.Error } {
     }
 }
 
-// Divides rows into parts of about `part` bytes. A line break between quotation marks does not end a row; a mark opens a cell
-// only where the cell starts.
-priv fn row_starts(data: [u8], from: u64, delimiter: u8, part: u64) -> Vec<u64> {
-    let out: Vec<u64> = [from]
-    let at = from
-    while at < data.len() {
-        let mark = std.bytes.find_byte(data, at, data.len(), '"')
-        // No marks before this one.
-        loop {
-            let want = std.num.max(at, out[out.len() - 1] + std.num.max(part, 1))
-            if want >= mark { break }
-            let next = std.bytes.find_byte(data, want, mark, '\n')
-            if next == mark { break }
-            out.push(next + 1)
-            continue()
-        }
-        if mark == data.len() { break }
-        at = mark + 1
-        if mark > from && data[mark - 1] != delimiter && data[mark - 1] != '\n' { continue }
-        while at < data.len() {
-            at = std.bytes.find_byte(data, at, data.len(), '"') + 1
-            if at >= data.len() || data[at] != '"' { break }
-            at += 1
-        }
+/// The names of a file's columns.
+pub fn Header.of(path: str, delimiter: u8) -> Header needs { std.sys.Fs } fails { orge.Error } {
+    let want: u64 = 65536
+    loop {
+        let (head, size) = read_part(path, 0, want)?
+        if head.len() == size { return Header.read(head[..], delimiter)? }
+        // The line may end later.
+        let h: Result<Header, orge.Error> = try Header.read(head[..], delimiter)
+        if h is .Ok(x) { if x.body < head.len() { return x.clone() } }
+        want *= 8
+        continue()
     }
-    if out[out.len() - 1] < data.len() { out.push(data.len()) }
+}
+
+// Reading the rows. The text is never in memory as a whole. First every block of it says how many rows end there, which tells where the rows of
+// each part start and where they go in the matrix. Then the parts are read into their places.
+
+/// What to do with a column: nothing, or read numbers or texts for a place in the data set. First come the features, then the label, the weight and the query id.
+priv struct Use { slot: u64, text: bool }
+
+priv struct Sheet {
+    /// The file, or empty if the text is in memory.
+    path: str
+    size: u64
+    /// Where the first row starts.
+    from: u64
+    delimiter: u8
+    /// Whether cells may stand in quotation marks.
+    quotes: bool
+    /// For each column: its place, [[NOWHERE]], or a place and [[TEXT]].
+    uses: Vec<u64>
+    names: Vec<str>
+    plan: orge.table.Plan
+}
+
+const NOWHERE: u64 = 0xffff_ffff_ffff
+const TEXT: u64 = 0x1_0000_0000
+
+/// How much text the rows of a part have, about.
+const PART: u64 = 524288
+/// Rows are counted for this much text at a time.
+const BLOCK: u64 = 65536
+/// Zeros after a text, so that reading many bytes at once needs no care.
+const PAD: u64 = 64
+
+// The bytes from `at` to `to`, and zeros.
+priv fn Sheet.text(s: Sheet, data: [u8], at: u64, to: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { orge.Error } {
+    let out = std.bytes.Bytes.with_capacity(to - at + PAD)
+    if s.path.len() == 0 { out.push_bytes(data[at..to]) } else { append_part(s.path, at, to - at, mut out)? }
+    out.resize(to - at + PAD, 0)
     out
 }
 
-/// What to do with a column of the file: nothing, or read numbers or texts for a place in the data set.
-priv struct Use { slot: u64, text: bool }
+/// Finds the ends of rows, 64 bytes at a time. Empty lines are no rows. The fields are what the next 64 bytes need to know: whether the last
+/// two bytes were line breaks, whether the last one was `\r`, and whether there was an odd number of quotation marks, as 64 equal bits.
+@derive(Copy)
+priv struct Ends { breaks: u64, returns: u64, inside: u64 = 0 }
 
-// Reads the rows of a part. An error has the place in the text.
-priv fn named_rows(data: [u8], from: u64, h: Header, uses: Vec<Option<Use>>) -> Result<Vec<orge.table.Column>, (u64, str)> {
-    let out: Vec<orge.table.Column> = []
-    let names: Vec<orge.table.Names> = []
-    for u in uses {
-        out.push(orge.table.Column { values: [], words: [], text: if u is .Some(x) { x.text } else { false } })
-        names.push(orge.table.Names.new())
+// At the start of a text everything is as after an empty line.
+priv fn Ends.before(d: [u8], at: u64) -> Ends {
+    if at < 2 { return Ends { breaks: 3, returns: 0 } }
+    Ends { breaks: (if d[at - 1] == '\n' { 2u64 } else { 0 }) | if d[at - 2] == '\n' { 1 } else { 0 }, returns: if d[at - 1] == '\r' { 1 } else { 0 } }
+}
+
+// A bit for each of 64 bytes.
+@inline(always)
+priv fn equal(d: [u8], at: u64, b: u8) -> u64 {
+    let v = std.simd.u8x32.splat(b)
+    (std.simd.u8x32.load_slice(d, at) == v).bitmask().to_u64() | ((std.simd.u8x32.load_slice(d, at + 32) == v).bitmask().to_u64() << 32)
+}
+
+// A bit for every byte that ends a row: if the text starts outside of quotation marks, and if it starts inside of them.
+@inline(always)
+@overflow(wrap)
+priv fn Ends.next(mut e: Ends, d: [u8], at: u64, quotes: bool) -> (u64, u64) {
+    let (n, r) = (equal(d, at, '\n'), equal(d, at, '\r'))
+    let empty = (n << 1) | (e.breaks >> 1) | (((r << 1) | e.returns) & ((n << 2) | e.breaks))
+    e.breaks = n >> 62
+    e.returns = r >> 63
+    let ends = n & ~empty
+    if !quotes { return (ends, 0) }
+    // Every bit becomes the parity of the marks up to it.
+    let q = equal(d, at, '"')
+    for shift in [1u64, 2, 4, 8, 16, 32] { q = q ^ (q << shift) }
+    q = q ^ e.inside
+    e.inside = 0u64 - (q >> 63)
+    (ends & ~q, ends & q)
+}
+
+// The text of some blocks with two bytes before it, where it starts in there, and its end. The last line gets a line break if it has none.
+priv fn Sheet.blocks(s: Sheet, data: [u8], from: u64, to: u64) -> (std.bytes.Bytes, u64, u64) needs { std.sys.Fs } fails { orge.Error } {
+    let (at, end) = (s.from + from * BLOCK, std.num.min(s.from + to * BLOCK, s.size))
+    let back = if from == 0 { 0u64 } else { 2 }
+    let d = s.text(data, at - back, end)?
+    let n = end - at + back
+    if end == s.size && d.byte(n - 1) != '\n' {
+        d.truncate(n)
+        d.push_byte('\n')
+        d.resize(n + PAD, 0)
+        n += 1
     }
-    let at = from
-    while at < data.len() {
-        if data[at] == '\n' || data[at] == '\r' && (at + 1 == data.len() || data[at + 1] == '\n') {
-            at += if data[at] == '\n' { 1 } else { 2 }
+    (d, back, n)
+}
+
+/// How many rows end in a block, if it starts outside or inside of quotation marks, and whether it has an odd number of marks.
+@derive(Copy)
+priv struct Count { outside: u64 = 0, inside: u64 = 0, odd: bool = false }
+
+priv fn Sheet.count(s: Sheet, data: [u8], from: u64, to: u64) -> Vec<Count> needs { std.sys.Fs } fails { orge.Error } {
+    let (text, at, end) = s.blocks(data, from, to)?
+    let d: [u8] = text
+    let out: Vec<Count> = []
+    while at < end {
+        // A line break that was added belongs to the last block.
+        let stop = if out.len() + 1 == to - from { end } else { at + BLOCK }
+        let (e, c) = (Ends.before(d, at), Count {})
+        while at < stop {
+            let (x, y) = e.next(d, at, s.quotes)
+            c.outside += x.popcount()
+            c.inside += y.popcount()
+            at += 64
+        }
+        c.odd = e.inside != 0
+        out.push(c)
+    }
+    out
+}
+
+// Where the row after the `n`-th end of a row in block `b` starts.
+priv fn Sheet.skip(s: Sheet, data: [u8], b: u64, inside: bool, n: u64) -> u64 needs { std.sys.Fs } fails { orge.Error } {
+    let (text, start, end) = s.blocks(data, b, b + 1)?
+    let d: [u8] = text
+    let (at, left, e) = (start, n, Ends.before(d, start))
+    while at < end {
+        let (x, y) = e.next(d, at, s.quotes)
+        let ends = if inside { y } else { x }
+        if ends.popcount() >= left {
+            for _i in 1..left { ends = ends & (ends - 1) }
+            return s.from + b * BLOCK + at - start + ends.trailing_zeros() + 1
+        }
+        left -= ends.popcount()
+        at += 64
+    }
+    fail orge.error("the file changed while it was read")
+}
+
+/// Where the parts start, and the end of the text. Every part but the last has `each` rows.
+priv struct Parts { starts: Vec<u64>, each: u64, rows: u64 }
+
+// How many rows a part has. Very many columns make it fewer.
+priv fn Sheet.each(s: Sheet, rows: u64, part: u64) -> u64 { std.num.max(std.num.min(part / std.num.max((s.size - s.from) / std.num.max(rows, 1), 1), part / s.uses.len()), 1) }
+
+// Finds the parts, if all quotation marks open or close a cell or are doubled. This is not checked here, but follows from the parts: if the first
+// one ends where the second one starts, the second one starts at a row, and so on. None if the text ends inside of marks.
+priv fn Sheet.divide(s: Sheet, data: [u8], part: u64) -> Option<Parts> needs { std.tasks.Tasks, std.sys.Fs } fails { orge.Error } {
+    let blocks = (s.size - s.from + BLOCK - 1) / BLOCK
+    let many: u64 = 16
+    let counted = std.tasks.par_map_dynamic([i for i in 0..(blocks + many - 1) / many], 1, { i =>
+        let r: Result<Vec<Count>, orge.Error> = .Ok(s.count(data, i * many, std.num.min((i + 1) * many, blocks)) catch { e => return Result<Vec<Count>, orge.Error>.Err(e) })
+        r
+    })
+    let (before, inside): (Vec<u64>, Vec<bool>) = ([], [])
+    let (rows, open) = (0u64, false)
+    for c in move counted {
+        let counts = (move c)?
+        for x in counts {
+            before.push(rows)
+            inside.push(open)
+            rows += if open { x.inside } else { x.outside }
+            if x.odd { open = !open }
+        }
+    }
+    if open { return .None }
+    let each = s.each(rows, part)
+    let found = std.tasks.par_map_dynamic([i * each for i in 1..std.num.max((rows + each - 1) / each, 1)], 1, { row =>
+        // The last block with fewer rows before it.
+        let b = std.slice.partition_point(before, { x => x < row }) - 1
+        let r: Result<u64, orge.Error> = .Ok(s.skip(data, b, inside[b], row - before[b]) catch { e => return Result<u64, orge.Error>.Err(e) })
+        r
+    })
+    let starts: Vec<u64> = [s.from]
+    for f in move found { starts.push((move f)?) }
+    starts.push(s.size)
+    .Some(Parts { starts, each, rows })
+}
+
+// The same for any text, one row after the other: a mark opens a cell only where the cell starts.
+priv fn Sheet.walk(s: Sheet, data: [u8], part: u64) -> Parts {
+    let n = data.len()
+    // Where every 64th row starts, which is enough for long texts.
+    let step: u64 = if n > 1048576 { 64 } else { 1 }
+    let marks: Vec<u64> = [s.from]
+    let (rows, start, at) = (0u64, s.from, s.from)
+    let quote = if s.quotes { std.bytes.find_byte(data, at, n, '"') } else { n }
+    while start < n {
+        let end = std.bytes.find_byte(data, at, std.num.max(quote, at), '\n')
+        if end == quote && quote < n {
+            at = quote + 1
+            if quote == s.from || data[quote - 1] == s.delimiter || data[quote - 1] == '\n' {
+                while at < n {
+                    at = std.num.min(std.bytes.find_byte(data, at, n, '"') + 1, n)
+                    if at >= n || data[at] != '"' { break }
+                    at += 1
+                }
+            }
+            quote = std.bytes.find_byte(data, at, n, '"')
             continue
         }
+        if end > start && !(end == start + 1 && data[start] == '\r') {
+            rows += 1
+            if rows % step == 0 { marks.push(end + 1) }
+        }
+        start = end + 1
+        at = start
+    }
+    let each = (s.each(rows, part) + step - 1) / step * step
+    let starts: Vec<u64> = [marks[i * each / step] for i in 0..std.num.max((rows + each - 1) / each, 1)]
+    starts.push(n)
+    Parts { starts, each, rows }
+}
+
+/// What a part has besides the features.
+@derive(std.Default)
+priv struct Read {
+    rows: u64 = 0
+    /// For the label, the weight and the query id.
+    sides: Vec<Vec<f32>> = []
+    /// For every place the texts that were not known before. Their codes follow those of the known ones.
+    fresh: Vec<orge.table.Names> = []
+    infinite: bool = false
+    /// Where the first error is, and what it is.
+    at: u64 = 0
+    error: str = ""
+}
+
+priv fn Read.wrong(mut r: Read, at: u64, move error: str) {
+    r.at = at
+    r.error = error
+}
+
+// Reads the rows in the first `end` bytes of `d`, which has zeros after them.
+priv fn Sheet.rows(s: Sheet, d: [u8], end: u64, known: Vec<orge.table.Names>, mut out: [f32]) -> Read {
+    let cols = s.plan.features.len()
+    let r = Read { sides: [[] for _i in 0..orge.table.SIDES], fresh: [orge.table.Names.new() for _k in known] }
+    let uses = s.uses[..]
+    let (at, room) = (0u64, out.len() / cols)
+    // Not if a delimiter could be part of a number.
+    let quick = !(s.delimiter >= '0' && s.delimiter <= '9' || s.delimiter == '.' || s.delimiter == '-' || s.delimiter == '"' || s.delimiter == '\r')
+    while at < end {
+        if d[at] == '\n' || d[at] == '\r' && (at + 1 == end || d[at + 1] == '\n') {
+            at += if d[at] == '\n' { 1 } else { 2 }
+            continue
+        }
+        if r.rows == room {
+            r.wrong(at, "there are more rows than expected")
+            return r
+        }
+        let row = r.rows * cols
         let (start, k) = (at, 0u64)
         loop {
-            let c = cell(data, at, h.delimiter) ?? return .Err((at, "the quotation marks in column ${k + 1} are damaged"))
-            if k < uses.len() && uses[k] is .Some(u) {
-                let v = if u.text {
-                    c.code(data, mut names[k]) catch { e => return .Err((at, "column `${h.fields[k].name}`: ${e.message}")) }
-                } else {
-                    cell_number(data[c.from..c.to]) catch { _ => return .Err((at, "column `${h.fields[k].name}` is not a number; if it holds categories, add it to text_features")) }
+            let u = if k < uses.len() { uses[k] } else { NOWHERE }
+            let (v, last) = (std.f32.NAN, false)
+            let next = at
+            if quick && u < TEXT { v = simple(d, at, mut next) }
+            let b = d[next]
+            // Most cells are simple numbers or empty.
+            if quick && u < TEXT && next < end && (b == s.delimiter || b == '\n') {
+                last = b == '\n'
+                next += 1
+            } else if quick && u < TEXT && b == '\r' && next + 1 < end && d[next + 1] == '\n' {
+                last = true
+                next += 2
+            } else {
+                let c = (if s.quotes { cell(d[..end], at, s.delimiter) } else { plain_cell(d, at, end, s.delimiter) }) ?? {
+                    r.wrong(at, "the quotation marks in column ${k + 1} are damaged")
+                    return r
                 }
-                out[k].values.push(v)
+                if u < TEXT {
+                    v = cell_number(d[c.from..c.to]) catch { _ => {
+                        r.wrong(at, "column `${s.names[k]}` is not a number; if it holds categories, add it to text_features")
+                        return r
+                    } }
+                    if v.is_infinite() && u < cols { r.infinite = true }
+                } else if u != NOWHERE {
+                    let slot = u - TEXT
+                    let text = if c.marks { c.text(d) } else { [] }
+                    v = known[slot].code_after(if c.marks { text[..] } else { d[c.from..c.to] }, mut r.fresh[slot]) catch { e => {
+                        r.wrong(at, "column `${s.names[k]}`: ${e.message}")
+                        return r
+                    } }
+                }
+                last = c.last
+                next = c.next
+            }
+            if u != NOWHERE {
+                let slot = u & (TEXT - 1)
+                if slot < cols { out[row + slot] = v } else { r.sides[slot - cols].push(v) }
             }
             k += 1
-            at = c.next
-            if c.last { break }
+            at = next
+            if last { break }
             continue()
         }
-        if k != uses.len() { return .Err((start, "there are $k cells, the first line has ${uses.len()}")) }
+        if k != uses.len() {
+            r.wrong(start, "there are $k cells, the first line has ${uses.len()}")
+            return r
+        }
+        r.rows += 1
     }
-    for k in 0..out.len() { out[k].words = names[k].words() catch { e => return .Err((from, e.message.clone())) } }
-    .Ok(out)
+    r
+}
+
+// The cell that starts at `at`, without quotation marks.
+@inline
+priv fn plain_cell(d: [u8], at: u64, end: u64, delimiter: u8) -> Option<Cell> {
+    let i = at
+    while i < end && d[i] != delimiter && d[i] != '\n' { i += 1 }
+    let last = i >= end || d[i] == '\n'
+    .Some(Cell { from: at, to: if last && i > at && d[i - 1] == '\r' { i - 1 } else { i }, next: i + 1, last })
+}
+
+// Reads the whole text. If something is wrong with it, nothing comes back, and [[Sheet.explain]] says what it is.
+priv fn Sheet.read(s: Sheet, data: [u8], parts: Parts) -> Option<orge.table.Builder> needs { std.tasks.Tasks, std.sys.Fs } fails { orge.Error } {
+    let (cols, rows) = (s.plan.features.len(), parts.rows)
+    // Every cell takes a byte, so this many rows cannot be right, and they could need any amount of memory.
+    if rows > (s.size - s.from + 1) / s.uses.len() || cols == 0 { return .None }
+    let b = orge.table.Builder.new(rows, s.plan.clone())
+    for u in s.uses { if u >= TEXT && u != NOWHERE { b.text[u - TEXT] = true } }
+    let texts = [u - TEXT for u in s.uses if u >= TEXT && u != NOWHERE]
+    let count = if rows == 0 { 0 } else { parts.starts.len() - 1 }
+    // Texts that earlier rounds have seen are found without changing anything, so the first rounds are short.
+    let (from, round) = (0u64, if texts.len() == 0 { count } else { 8 })
+    while from < count {
+        let to = std.num.min(from + round, count)
+        let results = std.sync.Mutex.new([Read {} for _i in from..to])
+        for t in texts { b.words[t].freeze() }
+        let low = from * parts.each * cols
+        let changed = b.values.slice_mut(low, std.num.min(to * parts.each, rows) * cols)
+        let words = b.words
+        std.tasks.par_for_chunks_mut(mut changed, parts.each * cols, { i, mut out =>
+            let (start, end) = (parts.starts[from + i], parts.starts[from + i + 1])
+            let r = Read {}
+            let text = s.text(data, start, end) catch { e => {
+                r.wrong(start, e.message)
+                std.bytes.Bytes.new()
+            } }
+            if r.error.len() == 0 {
+                r = s.rows(text, end - start, words, mut out)
+                if r.error.len() == 0 && r.rows != out.len() / cols { r.wrong(end, "there are fewer rows than expected") }
+            }
+            results.with { mut all => all[i] = std.mem.take(mut r) }
+        })
+        let all = std.sync.Mutex.into_inner(move results)
+        // New texts get their codes in the order of the rows.
+        let codes: Vec<Vec<Vec<f32>>> = []
+        let bases = [w.len().to_f32() for w in b.words]
+        for r in mut all {
+            if r.error.len() > 0 { return .None }
+            if r.infinite { b.infinite = true }
+            let own: Vec<Vec<f32>> = [[] for _w in b.words]
+            for t in texts { own[t] = r.fresh[t].added_to(mut b.words[t], bases[t].to_u64())? }
+            codes.push(move own)
+        }
+                for i in 0..all.len() { for side in 0..orge.table.SIDES {
+            if all[i].sides[side].len() == 0 { continue }
+            if b.sides[side].len() == 0 { b.sides[side].reserve(rows) }
+            if codes[i][cols + side].len() > 0 { settle(codes[i][cols + side], bases[cols + side], mut all[i].sides[side], 0, 1) }
+            b.sides[side].append_copy(all[i].sides[side])
+        } }
+        if std.slice.any(codes, { own => std.slice.any(own[..cols], { c => c.len() > 0 }) }) {
+            let again = b.values.slice_mut(low, std.num.min(to * parts.each, rows) * cols)
+            std.tasks.par_for_chunks_mut(mut again, parts.each * cols, { i, mut out => for t in texts { if t < cols && codes[i][t].len() > 0 { settle(codes[i][t], bases[t], mut out, t, cols) } } })
+        }
+        from = to
+        round *= 2
+    }
+    .Some(move b)
+}
+
+// Gives the values that are codes from `base` on the codes that `codes` has for them.
+priv fn settle(codes: Vec<f32>, base: f32, mut out: [f32], from: u64, step: u64) {
+    let i = from
+    while i < out.len() {
+        if out[i] >= base { out[i] = codes[(out[i] - base).to_u64()] }
+        i += step
+    }
 }
 
 /// Reads the rows from `from` on. `texts` are the columns that hold categories as text; empty cells are missing. The query id can be any text.
-pub fn Header.rows(h: Header, data: [u8], from: u64, plan: orge.table.Plan, texts: Vec<u64>, part: u64 = PART) -> orge.data.Dataset needs { std.tasks.Tasks } fails { orge.Error } {
-    let uses: Vec<Option<Use>> = [.None for _f in h.fields]
+/// The text is that of the file `path` or, without a path, `data`.
+pub fn Header.rows(h: Header, path: str, data: [u8], from: u64, plan: orge.table.Plan, texts: Vec<u64>, part: u64 = PART) -> orge.data.Dataset needs { std.tasks.Tasks, std.sys.Fs } fails { orge.Error } {
     let cols = plan.features.len()
-    for i in 0..cols { uses[plan.features[i]] = .Some(Use { slot: i, text: texts.contains(plan.features[i]) }) }
-    for s in 0..plan.sides.len() { if plan.sides[s] is .Some(k) { uses[k] = .Some(Use { slot: cols + s, text: s == orge.table.QUERY }) } }
-    let starts = row_starts(data, from, h.delimiter, part)
-    let parts = std.tasks.par_map_dynamic([i for i in 0..starts.len() - 1], 1, { i => named_rows(data[0..starts[i + 1]], starts[i], h, uses) })
-    let pieces: Vec<orge.table.Piece> = []
-    let rows: u64 = 0
-    for p in move parts {
-        match move p {
-            .Err(e) => {
-                let line: u64 = 1
-                for b in data[0..e.0] { if b == '\n' { line += 1 } }
-                fail orge.error("${if from > 0 { "line" } else { "in a batch, line" }} $line: ${e.1}")
-            }
-            .Ok(columns) => {
-                let (k, more) = (0u64, 0u64)
-                for column in move columns {
-                    if uses[k] is .Some(u) {
-                        more = column.values.len()
-                        pieces.push(orge.table.Piece { slot: u.slot, row: rows, column })
-                    }
-                    k += 1
-                }
-                rows += more
-            }
+    let uses = Vec.filled<u64>(h.fields.len(), NOWHERE)
+    for i in 0..cols { uses[plan.features[i]] = i + if texts.contains(plan.features[i]) { TEXT } else { 0 } }
+    for s in 0..plan.sides.len() { if plan.sides[s] is .Some(k) { uses[k] = cols + s + if s == orge.table.QUERY { TEXT } else { 0 } } }
+    let size = if path.len() == 0 { data.len() } else { orge.table.Bytes.of(path)?.size }
+    let s = Sheet { path: path.clone(), size, from, delimiter: h.delimiter, quotes: true, uses, names: [f.name.clone() for f in h.fields], plan: plan.clone() }
+    if s.divide(data, part)? is .Some(parts) { if move s.read(data, parts)? is .Some(b) { return (move b).finish()? } }
+    // Something is wrong, or there are quotation marks inside of cells.
+    let all = if path.len() == 0 { std.slice.to_vec(data) } else { orge.input.read(path)? }
+    s.path = ""
+    s.size = all.len()
+    let parts = s.walk(all, part)
+    if move s.read(all, parts)? is .Some(b) { return (move b).finish()? }
+    let out = Vec.filled<f32>(parts.each * cols, 0.0)
+    for i in 0..parts.starts.len() - 1 {
+        let (start, end) = (parts.starts[i], parts.starts[i + 1])
+        let r = s.rows(s.text(all, start, end)?, end - start, [orge.table.Names.new() for _i in 0..cols + orge.table.SIDES], mut out)
+        if r.error.len() == 0 { continue }
+        let line: u64 = 1
+        for b in all[0..start + r.at] { if b == '\n' { line += 1 } }
+        fail orge.error("${if from > 0 { "line" } else { "in a batch, line" }} $line: ${r.error}")
+    }
+    fail orge.error("there are too many different texts for categories")
+}
+
+// Text without names in its first line. None if something is not as expected.
+priv fn csv_sheet(path: str, data: [u8], delimiter: u8, label: i64, weight: i64, texts: Vec<u64>, part: u64) -> Option<orge.data.Dataset> needs { std.tasks.Tasks, std.sys.Fs } fails { orge.Error } {
+    let size = if path.len() == 0 { data.len() } else { orge.table.Bytes.of(path)?.size }
+    if delimiter == '\n' || delimiter == '\r' || label >= 0 && label == weight { return .None }
+    // The first line that is not empty says how many columns there are.
+    let (at, n, want) = (0u64, 0u64, 65536u64)
+    loop {
+        let head = if path.len() == 0 { std.slice.to_vec(data[..std.num.min(want, size)]) } else { read_part(path, 0, want)?.0 }
+        at = 0
+        while at < head.len() && (head[at] == '\n' || head[at] == '\r' && at + 1 < head.len() && head[at + 1] == '\n') { at += if head[at] == '\n' { 1 } else { 2 } }
+        let end = line_end(head, at)
+        if end == head.len() && head.len() < size {
+            want *= 8
+            continue()
+        }
+        if at == head.len() { return .None }
+        n = 1
+        for b in head[at..end] { if b == delimiter { n += 1 } }
+        break
+    }
+    let (uses, kept): (Vec<u64>, u64) = ([], 0)
+    for c in 0..n.to_i64() { if c != label && c != weight { kept += 1 } }
+    if kept == 0 || label >= n.to_i64() || weight >= n.to_i64() { return .None }
+    for t in texts { if t >= kept { return .None } }
+    let f: u64 = 0
+    for c in 0..n.to_i64() {
+        if c == label { uses.push(kept + orge.table.LABEL) } else if c == weight { uses.push(kept + orge.table.WEIGHT) } else {
+            uses.push(f + if texts.contains(f) { TEXT } else { 0 })
+            f += 1
         }
     }
-    let b = orge.table.Builder.new(rows, plan.clone())
-    b.put(move pieces)?
-    b.finish()?
+    let plan = orge.table.Plan { features: [i for i in 0..kept], sides: [], names: [], any_size: false }
+    let s = Sheet { path: path.clone(), size, from: 0, delimiter, quotes: false, uses, names: Vec.filled<str>(n, ""), plan }
+    let parts = s.divide(data, part)? ?? return .None
+    if move s.read(data, parts)? is .Some(b) { .Some((move b).finish()?) } else { .None }
+}
+// Numbers.
+
+const TENTHS: [f64; 20] = [1e0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12, 1e-13, 1e-14, 1e-15, 1e-16, 1e-17, 1e-18, 1e-19]
+const TENS: [u64; 8] = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000]
+
+// How many of the eight bytes of `x`, from the lowest on, are digits before the first one that is not.
+@inline(always)
+@overflow(wrap)
+priv fn digits_in(x: u64) -> u64 {
+    let y = x ^ 0x3030_3030_3030_3030
+    (((y + 0x7676_7676_7676_7676) | y) & 0x8080_8080_8080_8080).trailing_zeros() >> 3
+}
+
+// The number that eight digits stand for, the first one in the lowest byte. Bytes that are zero count as the digit 0.
+@inline(always)
+@overflow(wrap)
+priv fn eight(x: u64) -> u64 {
+    let y = ((x & 0x0f0f_0f0f_0f0f_0f0f) * 2561) >> 8
+    y = ((y & 0x00ff_00ff_00ff_00ff) * 6553601) >> 16
+    ((y & 0x0000_ffff_0000_ffff) * 42949672960001) >> 32
+}
+
+/// Reads a number such as -12.5 at `at` if it has at most 19 digits that count, and sets `next` behind it. Otherwise the result is NaN and `next`
+/// stays as it is. There must be [[PAD]] bytes after `at`.
+///
+/// The result is the nearest `f32`, as from [[std.num.parse_f32_bytes]]. The digits as an `f64` times a power of ten is wrong by less than 4 units
+/// in the last place, from three roundings. So it is on the right side of every middle between two numbers of 32 bits, unless it is that close to one.
+@inline(always)
+@overflow(wrap)
+priv fn simple(d: [u8], at: u64, mut next: u64) -> f32 {
+    let negative = d[at] == '-'
+    let i = at + if negative { 1 } else { 0 }
+    let x = std.bytes.load_u64_le(d, i)
+    let n = digits_in(x)
+    if n == 0 { return std.f32.NAN }
+    let (whole, point) = (if n == 8 { eight(x) } else { eight(x << (64 - 8 * n)) }, 0u64)
+    i += n
+    if n == 8 {
+        x = std.bytes.load_u64_le(d, i)
+        n = digits_in(x)
+        if n == 8 { return std.f32.NAN }
+        if n > 0 { whole = whole * TENS[n] + eight(x << (64 - 8 * n)) }
+        i += n
+        n += 8
+    }
+    if d[i] == '.' {
+        i += 1
+        x = std.bytes.load_u64_le(d, i)
+        let m = digits_in(x)
+        if m == 0 { return std.f32.NAN }
+        while m == 8 && point < 16 {
+            whole = whole * 100000000 + eight(x)
+            point += 8
+            i += 8
+            x = std.bytes.load_u64_le(d, i)
+            m = digits_in(x)
+        }
+        if m == 8 { return std.f32.NAN }
+        if m > 0 { whole = whole * TENS[m] + eight(x << (64 - 8 * m)) }
+        point += m
+        i += m
+        // A single zero before the point does not count.
+        if point + n > 19 && !(point <= 19 && n == 1 && d[i - point - 2] == '0') { return std.f32.NAN }
+    }
+    let v = whole.to_f64() * TENTHS[point]
+    if (v.to_bits() & 0x1fff_ffff) - 0x0fff_fffc <= 8 { return std.f32.NAN }
+    next = i
+    if negative { -v.to_f32() } else { v.to_f32() }
 }

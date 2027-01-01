@@ -63,6 +63,12 @@ pub fn Matrix.dense(move values: Vec<f32>, rows: u64, cols: u64, missing: f32 = 
     Matrix { rows, cols, sparse: false, values, indptr: [], indices: [] }
 }
 
+/// A dense matrix whose maker has made sure that no value is infinite.
+pub fn Matrix.finite(move values: Vec<f32>, rows: u64, cols: u64) -> Matrix fails { orge.Error } {
+    if cols == 0 || cols > 0x7fff_ffff || rows > 0xffff_fffe || values.len() / cols != rows || values.len() % cols != 0 { return Matrix.dense(move values, rows, cols)? }
+    Matrix { rows, cols, sparse: false, values, indptr: [], indices: [] }
+}
+
 /// A sparse matrix from CSR arrays. Entries equal to `missing` or NaN are dropped, and each row is sorted by column.
 pub fn Matrix.csr(indptr: [u64], indices: [u32], values: [f32], cols: u64, missing: f32 = std.f32.NAN) -> Matrix fails { orge.Error } {
     if indptr.len() == 0 || indptr[0] != 0 { fail orge.error("CSR row pointers must start with 0") }
