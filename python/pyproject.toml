@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pyorge"
-version = "0.2.0"
+version = "0.2.1"
 description = "Boosted trees with XGBoost's training and CatBoost's categorical features, and scikit-learn's linear models, trees and forests, for the CPU"
 readme = "README.md"
 requires-python = ">=3.10"

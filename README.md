@@ -13,6 +13,7 @@ Boosted trees, linear models and forests, written in [Blood](https://blood-lang.
 We wanted to know whether boosted trees could take the place of the neural network inside a chess engine. An engine like Stockfish judges one
 position at a time, up to a million times a second, so the model has to answer for a single row within microseconds. Most boosting libraries are made for
 large batches. We built orge for this: training on a par with the established libraries, and prediction that is fast for one row.
+Large batches are fast as well: 4096 rows through 1000 trees of depth 6 take 4.4 ms on one core, and 30 ms with XGBoost ([measurements](bench/notes.md)).
 
 ## What it does
 

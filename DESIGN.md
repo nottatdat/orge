@@ -22,7 +22,7 @@ One package, `orge`; one namespace per file group.
 | `grow`, `single`, `multi`, `exact`, `update`, `linear` | histogram grower: the shared part, and what differs for leaves with one and with several values; exact method; refresh and prune; linear booster |
 | `borders`, `ctr`, `leaves`, `symmetric`, `statistics` | CatBoost's borders, target statistics, leaf values and symmetric trees; statistics as columns for the other growers |
 | `model`, `native` | the model and XGBoost's formats; orge's own format |
-| `predict`, `explain`, `dump` | prediction, contributions, dumps and importance |
+| `predict`, `tops`, `explain`, `dump` | prediction and the first levels of its trees for 32 rows at once; contributions; dumps and importance |
 | `report`, `report_page` | a model on one HTML page: the numbers; the page's layout and script |
 | `train`, `fit` | one round at a time; whole runs with evaluation, early stopping and cross-validation |
 
@@ -95,6 +95,11 @@ Written from the formats' own descriptions, not from other readers.
 ## Prediction
 One forest layout serves a single row and large batches. A node's likelier child follows it in memory, missing values are looked up as an infinity
 on the side they go to, and leaves point to themselves, so that 8 rows can walk down a tree together without asking which has arrived.
+
+**From 8 rows on, `tops` takes the first levels of the trees** (from 16 if some trees go deeper): six, or eight of symmetric trees. Each value becomes its rank among the forest's thresholds for that feature, one byte; a split then asks whether a rank
+is below another, for 32 rows with one instruction. All questions of a level are asked, and blends pick the answers that count, so nothing depends on where a row goes. What a tree has below is walked as above.
+A forest with more than 255 thresholds for a feature or 1024 columns of ranks is cut into groups of trees. `Group.pays` decides by rows, trees and features whether the ranks are worth their cost; for one row they never are.
+Ranking has the meaning of `<` on the values, so both ways give the same bits (`tops_tests` compares them with the definition of a tree).
 
 **The mean of several models is one model** (`model.average`): all their trees, with leaves divided by the number of models. The statistics of the models follow each other, and the trees'
 features are renumbered. Round `i` holds the trees of round `i` of every model, so a range of the first rounds is the mean of the same rounds. Everything that works with a model therefore works with the mean.
