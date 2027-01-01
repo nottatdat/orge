@@ -126,7 +126,7 @@ test "more thresholds or columns than fit into one group of trees" (seed: u64) {
     provide { std.tasks.PoolTasks } {
         // Up to 20000 thresholds for a feature, just as many as fit, and few enough for the short table.
         for pool in [20000u64, 255, 256, 16, 17, 9] { check(seed, Case { features: 2, trees: 90, depth: 6, pool, leaf: 0.0 })? }
-        check(seed, Case { features: 1500, trees: 120, depth: 6, pool: 500, leaf: 0.0 })?
+        check(seed, Case { features: 1500, trees: 1200, depth: 6, pool: 500, leaf: 0.0 })?
     }
 }
 
