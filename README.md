@@ -156,7 +156,8 @@ processor; the file is in the system's cache. Medians of 5 to 7 runs in millisec
 | Parquet from DuckDB | 128 | 266 | polars | 133 | 875 |
 | Parquet with nulls | 130 | 295 | polars | 196 | 1260 |
 | Parquet, 10 of the columns texts | 144 | 311 | pyarrow | 198 | 962 |
-| Parquet, 120,000 rows and 500 features | 107 | 273 | polars | 102 | 623 |
+| Parquet, 120,000 rows and 500 features, few distinct values | 58 | 241 | polars | 87 | 632 |
+| the same, every value different, yet with dictionaries | 107 | 273 | polars | 102 | 623 |
 | Arrow | 61 | 251 | pyarrow | 121 | 835 |
 | Arrow, LZ4 | 114 | 256 | polars | 135 | 944 |
 | CSV, numbers with few digits | 218 | 272 | polars | 495 | 1015 |
@@ -172,7 +173,8 @@ processor; the file is in the system's cache. Medians of 5 to 7 runs in millisec
 
 The matrix of 3,000,000 rows takes 240 MB. The others are the fastest of polars 2.2.0 and pyarrow 27.0.0 for tables, and NumPy 2.6.0 and XGBoost 3.5.0. polars and pyarrow read into
 columns, and turning these into a matrix is part of their time: for the first file, polars had its columns after 73 ms, and for the CSV file with few digits after 448 ms. Their memory includes Python with its modules, about 140 MB.
-With one thread, orge was behind only for `.npy` files of 32-bit floats (63 ms, NumPy 50 ms); with 4 and 8 threads only for the file with 500 features.
+With one thread, orge was behind only for `.npy` files of 32-bit floats (63 ms, NumPy 50 ms); with 4 and 8 threads only for the file with
+500 features whose dictionaries are as large as the columns. Without dictionaries, the same 500 features took 61 ms, and polars 88 ms.
 
 Files that XGBoost's `DMatrix.save_binary` wrote are recognized under any name but those in the table, and `./orge convert data=train.csv out=train.buffer`
 writes one for XGBoost 3.1 or newer. `out=train.orgedata` writes orge's own format, which is half as large for dense data.
