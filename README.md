@@ -144,19 +144,35 @@ A small file that claims very many rows is refused; `any_size=1` reads it all th
 Not supported: Brotli, LZO and the LZ4 of old Parquet files, encryption, Feather version 1.
 Parquet, Arrow and CSV files also work in batches (`batch_mb`, `cache`) if all features are numbers; Parquet and Arrow files then come in whole row groups.
 
-400,000 and 3,000,000 rows with 20 features and a label, on 4 cores of a computer that was also doing other work; milliseconds for the first read into one matrix of
-32-bit floats, and the highest memory use of the process in MB:
+Time from the file to one matrix of 32-bit floats, row by row, and the labels, with 20 features if nothing else is said. Each run is a new process with 4 threads on a desktop
+processor; the file is in the system's cache. Medians of 5 to 7 runs in milliseconds, and the highest memory use of the process in MB:
 
-| File | orge | | polars 2.2.0 | | pyarrow 27.0.0 | |
-|---|---|---|---|---|---|---|
-| Parquet from pyarrow, 400,000 rows | 26 | 88 | 25 | 226 | 211 | 248 |
-| Parquet from polars | 28 | 72 | 27 | 203 | 206 | 225 |
-| Parquet from DuckDB | 19 | 70 | 23 | 195 | 201 | 246 |
-| Arrow / `.npy` / CSV | 20 / 17 / 105 | 67 / 65 / 143 | | | | |
-| Parquet from pyarrow, 3,000,000 rows | 140 | 430 | 111 | 764 | 718 | 763 |
-| Parquet from polars | 150 | 368 | 126 | 627 | 754 | 792 |
-| Parquet from DuckDB | 116 | 387 | 97 | 632 | 736 | 868 |
-| Arrow / `.npy` / CSV | 112 / 150 / 675 | 364 / 461 / 1041 | | | | |
+| File | orge, ms | MB | fastest other | ms | MB |
+|---|---|---|---|---|---|
+| Parquet, Snappy, 3,000,000 rows | 95 | 296 | polars | 141 | 974 |
+| Parquet, ZSTD | 126 | 291 | polars | 155 | 964 |
+| Parquet, GZIP | 213 | 290 | polars | 227 | 971 |
+| Parquet from polars | 143 | 268 | polars | 165 | 871 |
+| Parquet from DuckDB | 128 | 266 | polars | 133 | 875 |
+| Parquet with nulls | 130 | 295 | polars | 196 | 1260 |
+| Parquet, 10 of the columns texts | 144 | 311 | pyarrow | 198 | 962 |
+| Parquet, 120,000 rows and 500 features | 107 | 273 | polars | 102 | 623 |
+| Arrow | 61 | 251 | pyarrow | 121 | 835 |
+| Arrow, LZ4 | 114 | 256 | polars | 135 | 944 |
+| CSV, numbers with few digits | 218 | 272 | polars | 495 | 1015 |
+| CSV, numbers with all digits | 303 | 275 | polars | 630 | 1119 |
+| CSV, 10 of the columns texts | 521 | 267 | polars | 745 | 1934 |
+| `.npy` | 39 | 244 | NumPy | 43 | 270 |
+| LibSVM | 231 | 561 | XGBoost | 866 | 603 |
+| Parquet, Snappy, 400,000 rows | 16 | 65 | polars | 29 | 274 |
+| Arrow | 11 | 43 | pyarrow | 20 | 231 |
+| CSV, numbers with few digits | 37 | 44 | polars | 73 | 234 |
+| `.npy` | 6 | 36 | NumPy | 7 | 62 |
+| LibSVM | 40 | 80 | XGBoost | 156 | 192 |
+
+The matrix of 3,000,000 rows takes 240 MB. The others are the fastest of polars 2.2.0 and pyarrow 27.0.0 for tables, and NumPy 2.6.0 and XGBoost 3.5.0. polars and pyarrow read into
+columns, and turning these into a matrix is part of their time: for the first file, polars had its columns after 73 ms, and for the CSV file with few digits after 448 ms. Their memory includes Python with its modules, about 140 MB.
+With one thread, orge was behind only for `.npy` files of 32-bit floats (63 ms, NumPy 50 ms); with 4 and 8 threads only for the file with 500 features.
 
 Files that XGBoost's `DMatrix.save_binary` wrote are recognized under any name but those in the table, and `./orge convert data=train.csv out=train.buffer`
 writes one for XGBoost 3.1 or newer. `out=train.orgedata` writes orge's own format, which is half as large for dense data.

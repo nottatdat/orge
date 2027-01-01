@@ -39,6 +39,8 @@ scikit-learn; the Python modules use its checks of input.
 
 Published methods: the cumulative L1 penalty of Tsuruoka, Tsujii and Ananiadou (2009); sampling without replacement by weight of Efraimidis and Spirakis (2006); BayesianRidge and ARD
 after MacKay (1992) and Tipping (2001); LARS after Efron, Hastie, Johnstone and Tibshirani (2004). The mixing function "lowbias32" is by Chris Wellons (public domain).
+In `csv`, eight digits become a number with three multiplications, as Johnny Lee and Daniel Lemire have described; line breaks are counted for both cases of quotation marks as in
+Ge, Li, Eilebrecht, Chandramouli and Kossmann, "Speculative Distributed CSV Data Parsing for Big Data Analytics" (2019). No code was taken.
 
 tests/fixtures/quality has small parts of three datasets of the UCI Machine Learning Repository, converted to numbers, under CC BY 4.0
 (https://creativecommons.org/licenses/by/4.0/):
