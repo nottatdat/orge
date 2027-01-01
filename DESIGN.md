@@ -83,6 +83,9 @@ Written from the formats' own descriptions, not from other readers.
 One forest layout serves a single row and large batches. A node's likelier child follows it in memory, missing values are looked up as an infinity
 on the side they go to, and leaves point to themselves, so that 8 rows can walk down a tree together without asking which has arrived.
 
+**The mean of several models is one model** (`model.average`): all their trees, with leaves divided by the number of models. The statistics of the models follow each other, and the trees'
+features are renumbered. Round `i` holds the trees of round `i` of every model, so a range of the first rounds is the mean of the same rounds. Everything that works with a model therefore works with the mean.
+
 ## Safety
 - No `std.Unsafe` in the library. Parallel writes go through `par_for_chunks_mut`, whose chunks are disjoint slices.
 - Bounds checks stay on. Integer overflow wraps only in kernels marked `@overflow(wrap)`, whose indices are still checked.

@@ -2,7 +2,28 @@
 
 orge starts with XGBoost's defaults: learning rate 0.3, trees of depth 6. They work, but are rarely the best. The names below are those of `orge.train`; the scikit-learn classes accept them too.
 
-## A good start
+## Small data: symmetric trees first
+
+With up to some ten thousand rows, try this before anything else:
+
+```python
+params = {"objective": "binary:logistic", "grow_policy": "symmetric", "eta": 0.05}
+model = orge.train(params, train, 2000, evals=[(valid, "valid")], early_stopping_rounds=50)
+```
+
+Symmetric trees, as in CatBoost, use one split for a whole level. They were better than the default trees on 38 of 41 data sets that we had set aside for this question, typically by 4 to 5 %;
+[below](#what-symmetric-trees-and-folds-did) are the numbers. Know the price:
+
+- Training took 4.6 times as long as with the default trees, about as long as CatBoost.
+- **On large data they can lose clearly.** With 200,000 rows of `covertype` their loss was more than twice that of trees with many leaves. From about 50,000 rows on, compare both, and begin with the next section.
+- On two small sets they were worse, once by far: compare them with the default trees on your data.
+- `max_depth` (default 6) sets their size. `max_leaves`, `gamma`, `alpha`, `colsample_bytree`, `colsample_bynode` and monotone constraints do not work with them.
+- Categories become target statistics, and the model can then only be saved as `.orge`.
+
+**Folds** add a little. In Python, `orge.train_folds(params, train, 2000)` trains five models, each stopped early on another fifth of the rows, and returns their mean as one model. So no data has to be set aside.
+For regression that was typically 0.6 % better than one model of all rows whose rounds came from the same folds; for two classes there was no typical gain. A prediction goes through the trees of all five.
+
+## Larger data: trees with many leaves
 
 ```python
 params = {"objective": "binary:logistic", "eta": 0.1, "max_bin": 255,
@@ -34,6 +55,7 @@ In the order to try them:
 
 ## Better accuracy
 
+- **Symmetric trees** for small data, and the mean of folds: see [above](#small-data-symmetric-trees-first).
 - **More leaves**, if there is enough data: four times as many were the largest gain on two of three data sets. On `adult` they made it worse.
 - **A lower `eta` with more rounds**: a small gain that can be relied on, for twice the time.
 - **`colsample_bytree` below 1** helped both small data sets, and hurt the large one, which has only 28 features.
@@ -48,6 +70,34 @@ The score on the validation data gets worse while the one on the training data s
 - `colsample_bytree` and `subsample` below 1
 - larger `lambda` (1 to 30) or `gamma`
 - early stopping
+
+## What symmetric trees and folds did
+
+42 data sets that no earlier experiment had used, with 437 to 8,000 rows for training, two splits each. `eta=0.05`, rounds from early stopping in five folds, everything else at its default. The change of the loss on test data (RMSE, or
+log loss for two classes) against orge's default trees; less is better. The middle value of all sets, because a few sets with nearly no loss would rule the mean:
+
+| | regression | two classes | better / worse by more than 0.5 % |
+|---|---|---|---|
+| symmetric trees | −5.4 % | −3.8 % | 38 / 2 of 41 |
+| symmetric trees, mean of five folds | −5.5 % | −3.0 % | 38 / 2 of 41 |
+| CatBoost 1.2.10 with its defaults, rounds from one split | −4.9 % | −1.6 % | 32 / 4 of 42 |
+| default trees, `subsample=0.7`, `colsample_bynode=0.5` | −2.3 % | −0.7 % | 27 / 10 of 42 |
+
+Worse were `auction`, by 154 %, and `phishing`, by 12 %; CatBoost lost on both, too. On one set, `wave`, symmetric trees did not finish within our limit of 300 seconds on one thread.
+
+How it goes on with more rows: one run each, `eta=0.1`, at most 2000 rounds with early stopping on other rows, 8 threads. Loss on test data, and seconds of training. Best loss in **bold**:
+
+| data, rows for training | default trees, depth 6 | `lossguide`, 128 leaves | symmetric |
+|---|---|---|---|
+| `california`, 14,000 | 0.460 · 0.3 s | 0.454 · 0.5 s | **0.442** · 1.7 s |
+| `letters`, 13,000 | 0.144 · 5.6 s | 0.157 · 11.3 s | **0.120** · 13.1 s |
+| `covertype`, 20,000 | 0.391 · 3.2 s | **0.351** · 2.4 s | 0.376 · 13.9 s |
+| `covertype`, 200,000 | 0.154 · 39 s | **0.115** · 45 s | 0.259 · 80 s |
+| `higgs`, 10,000 | 0.555 · 0.2 s | 0.559 · 0.3 s | **0.554** · 0.6 s |
+| `higgs`, 100,000 | 0.525 · 1.1 s | 0.524 · 1.0 s | **0.522** · 6.1 s |
+| `higgs`, 900,000 | 0.499 · 17 s | **0.498** · 16 s | 0.498 · 103 s |
+
+Symmetric trees were still improving after 2000 rounds on `letters`, `covertype` and the largest `higgs`, and the default trees on the larger `covertype`; more rounds would lower those losses.
 
 ## What the changes did
 

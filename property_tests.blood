@@ -242,6 +242,47 @@ test "any batch size gives a row the same bits" (seed: u64) {
     }
 }
 
+test "the average of models predicts the mean of their margins" {
+    provide { std.tasks.PoolTasks } {
+        let d = data(1, 400, 0)?
+        for text in ["", "objective=binary:logistic cat_encoding=ctr", "objective=binary:logistic grow_policy=symmetric", "objective=multi:softprob num_class=3", "objective=multi:softprob num_class=3 multi_strategy=multi_output_tree", "booster=dart rate_drop=0.5 objective=count:poisson",
+            "objective=binary:hinge", "objective=reg:quantileerror quantile_alpha=[0.2,0.8]", "objective=reg:expectileerror expectile_alpha=[0.2,0.8]", "objective=reg:squaredlog1perror", "objective=reg:gamma num_parallel_tree=2"] {
+            let p = params("max_depth=3 $text")?
+            let classes: u64 = if text.contains("softprob") { 3 } else if text.contains("binary") { 2 } else { 0 }
+            let models: Vec<orge.model.Model> = []
+            // Other rows, and another number of rounds, for every model.
+            for i in 0..3u64 {
+                let own = data(i + 2, 300, classes)?
+                if classes == 0 { for j in 0..300u64 { own.meta.labels[j] = own.meta.labels[j].abs() + 0.1f32 } }
+                models.push(orge.train.train(p, own, 3 + 2 * i)?)
+            }
+            let mean = orge.model.average(models)?
+            assert mean.boosted_rounds() == 7
+            for m in [mean, orge.model.load(mean.to_native())?] { for last in [2u64, 0] {
+                let got = orge.predict.margins(m, d, 0, last)?
+                let want = Vec.filled<f64>(got.len(), 0.0)
+                for one in models {
+                    let x = orge.predict.margins(one, d, 0, last)?
+                    for j in 0..x.len() { want[j] += x[j].to_f64() / 3.0 }
+                }
+                for j in 0..got.len() { if !near(got[j].to_f64(), want[j], 1.0e-5) { std.test.fail_msg("$text: margin $j is ${got[j]}, the mean is ${want[j]}") } }
+            } }
+        }
+        let a = orge.train.train(params("")?, d, 2)?
+        assert orge.model.average([a.clone()])?.to_json()? == a.to_json()?
+        for text in ["objective=reg:absoluteerror", "max_categories=3", "booster=gblinear"] {
+            let own = if text.contains("gblinear") { orge.data.Dataset.new(d.x.clone(), orge.data.Meta { labels: d.meta.labels.clone() })? } else { d.clone() }
+            let b = orge.train.train(params(text)?, own, 2)?
+            let refused = false
+            let _ = orge.model.average([a.clone(), b]) catch { _ => {
+                refused = true
+                a.clone()
+            } }
+            assert refused
+        }
+    }
+}
+
 test "slices, continued training and your own gradients" {
     provide { std.tasks.PoolTasks } {
         let d = data(1, 500, 0)?

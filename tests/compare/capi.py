@@ -14,7 +14,7 @@ for name, args, res in [
     ("model_load", [C.c_char_p, Z, P, Z], U), ("model_save", [U, I, P, Z], U), ("model_outputs", [U], U), ("model_rounds", [U], U), ("model_free", [U], None),
     ("model_predict", [U, U, I, U, U, P, Z, P, Z], U), ("predictor_new", [U, P, Z], U), ("predictor_row", [U, P, Z, I, P, Z], I), ("predictor_rows", [U, P, Z, I, U, P, Z], I), ("predictor_free", [U], None),
     ("predictor_batch", [U, P, Z, I, U, P, Z, P, Z], I), ("model_predict_on", [U, U, I, U, U, U, P, Z, P, Z], U), ("model_describe", [U, C.c_char_p, Z, P, Z], U), ("model_set_attribute", [U, C.c_char_p, Z, C.c_char_p, Z, I, P, Z], I),
-    ("model_slice", [U, U, U, U, P, Z], U), ("model_dump", [U, C.c_char_p, Z, I, C.c_char_p, Z, P, Z, P, Z], U), ("model_importance", [U, C.c_char_p, Z, P, Z, P, Z], U),
+    ("model_slice", [U, U, U, U, P, Z], U), ("model_average", [P, Z, P, Z], U), ("model_dump", [U, C.c_char_p, Z, I, C.c_char_p, Z, P, Z, P, Z], U), ("model_importance", [U, C.c_char_p, Z, P, Z, P, Z], U),
     ("data_set_names", [U, P, Z, C.c_char_p, Z, P, Z], I), ("data_set_categories", [U, U, P, Z, C.c_char_p, Z, P, Z], I), ("data_set_integers", [U, U, P, Z, P, Z], I), ("data_select", [U, P, Z, I, P, Z], U),
     ("trainer_set_learning_rate", [U, F, P, Z], I), ("trainer_plan", [U, U, I], I), ("trainer_metrics", [U, P, Z], U), ("trainer_score", [U, U, U, P, Z, P, Z], I), ("trainer_predictions", [U, U, I, P, Z], U),
     ("watch_new", [U, U, P, Z], U), ("watch_free", [U], None),
@@ -153,6 +153,9 @@ report("wrong batch", L.orge_predictor_rows(handles[0], X.ctypes.data, 11, 0, 1,
 
 # Errors give a message and never a crash.
 def fails(x, part): return x == 0 and part in err.value.decode()
+def averaged(models):
+    numbers = np.array(models, "u8")
+    return L.orge_model_average(numbers.ctypes.data, numbers.size, *E)
 a, p, n = arr(X, "f4")
 report("wrong size", fails(L.orge_data_dense(p, n, 3000, 7, np.nan, *E), "expected 3000 x 7"))
 report("bad parameter", fails(L.orge_trainer_new(b"max_depth=x", 11, d, 0, *E), "max_depth"))
@@ -278,7 +281,7 @@ handle_calls = {
              lambda h: L.orge_watch_new(tk, h, *E), lambda h: L.orge_trainer_score(tk, 0, h, sc.ctypes.data, 1, *E), lambda h: L.orge_model_predict_on(m, h, 0, 0, 0, 1, o.ctypes.data, 3000, *E), lambda h: L.orge_model_predict_on(m, h, 5, 0, 0, 1, o.ctypes.data, 3000, *E)],
     "trainer": [lambda h: L.orge_trainer_set_learning_rate(h, .1, *E), lambda h: L.orge_watch_new(h, d, *E), lambda h: L.orge_trainer_score(h, 0, d, sc.ctypes.data, 1, *E), lambda h: L.orge_trainer_plan(h, 5, 0), lambda h: L.orge_trainer_metrics(h, None, 0), lambda h: L.orge_trainer_predictions(h, 0, 1, None, 0)],
     "watch": [lambda h: L.orge_trainer_score(tk, h or 77, hk, sc.ctypes.data, 1, *E), lambda h: L.orge_trainer_predictions(tk, h or 77, 1, None, 0)],
-    "model": [lambda h: L.orge_model_describe(h, b"", 0, None, 0), lambda h: L.orge_model_set_attribute(h, b"a", 1, b"b", 1, 1, *E), lambda h: L.orge_model_slice(h, 0, 1, 1, *E), lambda h: L.orge_model_dump(h, b"text", 4, 0, b"", 0, None, 0, *E),
+    "model": [lambda h: L.orge_model_describe(h, b"", 0, None, 0), lambda h: L.orge_model_set_attribute(h, b"a", 1, b"b", 1, 1, *E), lambda h: L.orge_model_slice(h, 0, 1, 1, *E), lambda h: averaged([m, h]), lambda h: L.orge_model_dump(h, b"text", 4, 0, b"", 0, None, 0, *E),
               lambda h: L.orge_model_importance(h, b"gain", 4, o.ctypes.data, 3000, *E), lambda h: L.orge_model_predict_on(h, d, 0, 0, 0, 1, o.ctypes.data, 3000, *E), lambda h: L.orge_predictor_new(h, *E), lambda h: L.orge_trainer_new(tx, len(tx), hk, h or 77, *E)],
     "predictor": [lambda h: L.orge_predictor_batch(h, X.ctypes.data, 12, 0, 1, o.ctypes.data, 2, *E), lambda h: L.orge_predictor_rows(h, X.ctypes.data, 12, 0, 1, o.ctypes.data, 2), lambda h: L.orge_predictor_row(h, X.ctypes.data, 6, 0, o.ctypes.data, 1)]}
 of_kind = dict(data=d, trainer=t, watch=wk, model=m, predictor=shared)
@@ -301,6 +304,9 @@ report("wrong arguments", fails(L.orge_model_predict_on(m, d, 9, 0, 0, 1, o.ctyp
        and fails(L.orge_model_set_attribute(m, b"orge_max_categories", 19, b"3", 1, 1, *E), "max_categories") and fails(L.orge_model_set_attribute(m, b"a", 1, b"\xff", 1, 1, *E), "UTF-8") and fails(L.orge_trainer_set_learning_rate(t, np.nan, *E), ""))
 good(L.orge_model_set_attribute(m, b"best_iteration", 14, b"4", 1, 1, *E)); cut = good(L.orge_model_slice(m, 1, 3, 1, *E))
 report("attributes and slices", json.loads(about(m))["attributes"]["best_iteration"] == "4" and np.array_equal(predict(cut, d, 1, 3000), ranges[1, 3]) and good(L.orge_model_set_attribute(m, b"best_iteration", 14, None, 0, 0, *E)) and "best_iteration" not in json.loads(about(m))["attributes"])
+
+twice = good(averaged([m, m]))
+report("the average of models", np.allclose(predict(twice, d, 1, 3000), predict(m, d, 1, 3000), atol=1e-5) and fails(averaged([]), "no model"))
 
 L.orge_model_free(m); L.orge_model_free(m)
 report("freed twice", L.orge_model_outputs(m) == 0)

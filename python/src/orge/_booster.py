@@ -256,6 +256,14 @@ class Booster:
         out._set_model(Handle("model", call("model_slice", handle.value, first, last, step)))
         return out
 
+    @classmethod
+    def _average(cls, params, models):
+        """One model that predicts the mean of the margins of `models`."""
+        out, handles = cls(params), [m._handle() for m in models]
+        numbers = np.array([h.value for h in handles], np.uint64)
+        out._set_model(Handle("model", call("model_average", *array(numbers, np.uint64))))
+        return out
+
     # ---- Inspection ----
 
     def num_boosted_rounds(self) -> int:

@@ -158,7 +158,13 @@ rare or unseen codes other predictions, because it does not take them for missin
 
 XGBoost's formats cannot hold target statistics, so such models are saved as `.orge` files.
 
-[TUNING.md](TUNING.md) says which parameters to change for faster training or better accuracy, with measurements.
+### Better accuracy
+
+**With up to some ten thousand rows, try `grow_policy=symmetric` first.** On 41 small data sets set aside for this test it was better than the default trees on 38, typically by 4 to 5 %, for about 4.6 times the training time.
+On large data, trees with many leaves (`grow_policy=lossguide max_leaves=128 max_depth=0`) are often as good or much better, and faster. The default stays XGBoost's.
+
+In Python, `orge.train_folds` trains a model per fold with early stopping and returns their mean as one model, which gains a little more for regression.
+[TUNING.md](TUNING.md) has the measurements, the cases where symmetric trees lose, and what to change for faster training.
 
 ### Scikit-learn's methods
 

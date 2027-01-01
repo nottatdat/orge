@@ -68,6 +68,7 @@ for _name, _result, *_arguments in [
     ("model_describe", c_uint64, c_uint64, *_TEXT, c_void_p, c_size_t),
     ("model_set_attribute", c_int32, c_uint64, *_TEXT, *_TEXT, c_int32, *_ERROR),
     ("model_slice", c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, *_ERROR),
+    ("model_average", c_uint64, *_IN, *_ERROR),
     ("model_dump", c_uint64, c_uint64, *_TEXT, c_int32, *_TEXT, c_void_p, c_size_t, *_ERROR),
     ("model_importance", c_uint64, c_uint64, *_TEXT, *_IN, *_ERROR),
     ("model_predict_on", c_uint64, c_uint64, c_uint64, c_int32, c_uint64, c_uint64, c_uint64, *_IN, *_ERROR),

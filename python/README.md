@@ -126,6 +126,23 @@ print(e.predict(new))
 - `enable_categorical=False` turns the automatic part off: a text or categorical column that `cat_features` does not name is then an error.
 - For codes 0, 1, 2 and so on without names, as in XGBoost, use `feature_types=["c", "q", ...]`.
 
+## More accuracy: symmetric trees and folds
+
+`train_folds` trains one model per fold, stops each early on the rows that it did not see, and returns their mean as one ordinary model. So no data has to be set aside for early stopping:
+
+```python
+params = {"objective": "binary:logistic", "grow_policy": "symmetric", "eta": 0.05}
+scores = {}
+mean = orge.train_folds(params, train, 2000, nfold=5, early_stopping_rounds=50, evals_result=scores)
+print(mean.best_score, [len(s["logloss"]) for s in scores.values()])    # the folds' mean score, and how many rounds each was trained
+print(mean.predict(X_test[:3]))
+mean.save_model("mean.orge")
+```
+
+It takes as long as training five models, and a prediction goes through the trees of all five. Symmetric trees are the first thing to try with up to some ten thousand rows; with many more, trees with many leaves
+(`grow_policy="lossguide"`, `max_leaves=128`, `max_depth=0`) are often better and faster. The project's tuning guide, `TUNING.md`, has the measurements.
+`folds` takes a scikit-learn splitter or your own pairs of rows, for example for data ordered by time. Not for `max_categories`, whose categories differ between folds, and `booster="gblinear"`.
+
 ## Your own objective, metric and callbacks
 
 ```python
@@ -150,6 +167,7 @@ print(orge.cv({"objective": "binary:logistic"}, train, 10, nfold=5, metrics="auc
 | `Dataset(X, y)` | `DMatrix(X, y)` | `Dataset(X, y)` | `Pool(X, y)` |
 | `train(params, data, 100, evals=[(d, "name")])` | the same | `valid_sets=[d]` | `fit(..., eval_set=d)` |
 | `cv(...)` | the same, same folds | `cv` | `cv` |
+| `train_folds(...)`, the mean of the folds' models | none | `cv(..., return_cvbooster=True)`, several models | `sum_models` |
 | `Booster.predict(X)` | `inplace_predict(X)`, `predict(DMatrix)` | `predict(X)` | `predict(X, prediction_type="Probability")` |
 | `predict(X, output_margin=True)` | the same | `raw_score=True` | `prediction_type="RawFormulaVal"` |
 | `predict(X, pred_contribs=True)` | the same | the same | `get_feature_importance(type="ShapValues")` |

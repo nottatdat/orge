@@ -84,6 +84,40 @@ def _score(booster, evals, custom_metric, margin):
     return out
 
 
+def train_folds(params: Params | None, dtrain: Dataset, num_boost_round: int = 1000, *, nfold: int = 5, stratified: bool = False, folds: Any = None,
+                obj: Callable | None = None, custom_metric: Callable | None = None, maximize: bool | None = None, early_stopping_rounds: int | None = 50,
+                evals_result: dict | None = None, verbose_eval: bool | int | None = False, seed: int = 0, shuffle: bool = True) -> Booster:
+    """Trains a model per fold, each on the rows of the other folds, and returns one model that predicts the mean of their margins.
+
+    Every model stops early on its own fold and keeps its rounds up to the best one. So all rows are used for training, and no data has to be set
+    aside. The result is an ordinary model with the trees of all folds, and predicts as slowly as that many trees do. Its round `i` has the
+    trees of round `i` of every fold. `best_score` is the mean of the folds' best scores; there is no `best_iteration`.
+
+    nfold, stratified, folds, seed, shuffle: the folds, as in `orge.cv`; `folds` may be any pairs of rows for training and for early stopping.
+    early_stopping_rounds: None trains all rounds in every fold.
+    evals_result: a dictionary that receives the scores of every round: `{"fold 0": {"rmse": [...]}, ...}`.
+    The rest is as in `orge.train`. Not for `max_categories` and `booster="gblinear"`.
+    """
+    given = _params.pairs(params)
+    for name, wrong in (("max_categories", lambda v: str(v) != "0"), ("booster", lambda v: v == "gblinear")):
+        if any(k == name and wrong(v) for k, v in given):
+            raise ValueError(f"train_folds does not work with {name}: such models cannot be averaged")
+    cut = dtrain.slice if dtrain.group is None else dtrain.slice_groups
+    log = {} if evals_result is None else evals_result
+    log.clear()
+    boosters = []
+    for k, (rows, rest) in enumerate(_folds(dtrain, nfold, stratified, folds, seed, shuffle)):
+        name, scores = f"fold {k}", {}
+        stop = [EarlyStopping(rounds=early_stopping_rounds, maximize=maximize, save_best=True)] if early_stopping_rounds else []
+        boosters.append(train(given, cut(rows), num_boost_round, evals=[(cut(rest), name)], obj=obj, custom_metric=custom_metric, callbacks=stop,
+                              evals_result=scores, verbose_eval=verbose_eval))
+        log.update(scores)
+    out = Booster._average(given, boosters)
+    if early_stopping_rounds and num_boost_round:
+        out.set_attr(best_score=float(np.mean(np.array([b.best_score for b in boosters]))))
+    return out
+
+
 class _Folds:
     """What callbacks see as the model during cross-validation."""
 

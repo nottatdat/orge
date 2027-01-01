@@ -23,7 +23,7 @@ from . import callback
 from ._booster import Booster
 from ._data import Dataset
 from ._lib import OrgeError
-from ._training import cv, train
+from ._training import cv, train, train_folds
 
 if TYPE_CHECKING:
     from . import ensemble, linear_model, tree
@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 __version__ = "0.1.1"
 __all__ = [
     "Booster", "Dataset", "OrgeClassifier", "OrgeError", "OrgeRanker", "OrgeRegressor", "backend_info", "callback", "config_context", "cv", "ensemble", "get_config", "linear_model",
-    "patch_sklearn", "patched", "set_config", "show_backend", "train", "tree", "unpatch_sklearn",
+    "patch_sklearn", "patched", "set_config", "show_backend", "train", "train_folds", "tree", "unpatch_sklearn",
 ]
 
 # These import scikit-learn if it is there, which takes a second, so they wait until they are asked for.

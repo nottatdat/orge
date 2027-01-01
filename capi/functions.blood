@@ -325,6 +325,21 @@ pub fn model_slice(model: u64, first: u64, last: u64, step: u64, mut error: [u8]
     keep_model(move part, mut error)
 }
 
+/// One model whose margins are the means of those of `models`, a list of handles. See `orge.model.average`.
+@export("orge_model_average")
+pub fn model_average(models: [u64], mut error: [u8]) -> u64 {
+    let all: Vec<orge.model.Model> = []
+    for h in models { all.push(with_model(h, { m => m.clone() }) ?? {
+        say(GONE, mut error)
+        return 0
+    }) }
+    let mean = orge.model.average(all) catch { e => {
+        say(e.message, mut error)
+        return 0
+    } }
+    keep_model(move mean, mut error)
+}
+
 /// The trees as a JSON list of texts, one per tree. `format` is text, json or dot; `fmap` is the content of a feature map or empty.
 /// Returns the size, 0 on failure; too small an `out` is left as it is.
 @export("orge_model_dump")

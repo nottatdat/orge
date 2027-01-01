@@ -120,6 +120,7 @@ All are done and compared in `T`:
 | feature importance: weight, gain, cover, total_gain, total_cover | done | E | |
 | text, JSON and dot dumps, feature maps | done | E | same text |
 | slicing | done | P | |
+| the mean of several models as one (`model.average`, `train_folds` in Python) | done | P C | orge only. The result is an ordinary model, which XGBoost reads if it has no target statistics. Not with `max_categories` or `gblinear` |
 | attributes | done | R | |
 | JSON and UBJSON models, both directions | done | T F Z | |
 | saving the parameter configuration (`save_config`) | done | Z R | as `key=value` lines, not XGBoost's JSON; only what was set by name |
