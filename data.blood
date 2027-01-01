@@ -111,6 +111,13 @@ pub fn Matrix.csr(indptr: [u64], indices: [u32], values: [f32], cols: u64, missi
     Matrix { rows, cols, sparse: true, values: out_val, indptr: out_ptr, indices: out_idx }
 }
 
+/// A sparse matrix whose maker has made sure that every value is finite and that the columns ascend in every row and are less than `cols`.
+pub fn Matrix.ready(move indptr: Vec<u64>, move indices: Vec<u32>, move values: Vec<f32>, cols: u64) -> Matrix fails { orge.Error } {
+    let rows = indptr.len() - 1
+    if rows > 0xffff_fffe || cols == 0 || cols > 0x7fff_ffff || indptr[rows] != indices.len() || indices.len() != values.len() { return Matrix.csr(indptr, indices, values, cols)? }
+    Matrix { rows, cols, sparse: true, values, indptr, indices }
+}
+
 pub fn Matrix.rows(m: Matrix) -> u64 { m.rows }
 pub fn Matrix.cols(m: Matrix) -> u64 { m.cols }
 

@@ -393,6 +393,7 @@ priv fn Sheet.read(s: Sheet, data: [u8], parts: Parts) -> Option<orge.table.Buil
     if rows > (s.size - s.from + 1) / s.uses.len() || cols == 0 { return .None }
     let b = orge.table.Builder.new(rows, s.plan.clone())
     for u in s.uses { if u >= TEXT && u != NOWHERE { b.text[u - TEXT] = true } }
+    orge.table.touch(mut b.values, 0, rows * cols)
     let texts = [u - TEXT for u in s.uses if u >= TEXT && u != NOWHERE]
     let count = if rows == 0 { 0 } else { parts.starts.len() - 1 }
     // Texts that earlier rounds have seen are found without changing anything, so the first rounds are short.

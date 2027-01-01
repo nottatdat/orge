@@ -205,10 +205,9 @@ pub fn Strip.stretch(mut s: Strip, n: u64, used: u64) {
 /// Where a strip belongs. After the features come the places [[LABEL]], [[WEIGHT]] and [[QUERY]], the last with three
 /// parts, so that ids of 64 bits fit into floats.
 priv struct Slot {
-    // The part of the file, which of the wanted columns, and the rows of that part.
-    part: u64 = 0, wanted: u64 = 0, from: u64 = 0, to: u64 = 0
-    // The row in the data set that `from` is.
-    row: u64 = 0
+    piece: Piece = Piece { part: 0, from: 0, to: 0, row: 0 }
+    // Which of the wanted columns.
+    wanted: u64 = 0
     strip: Strip = Strip { names: Names.new(0) }
     cursor: orge.parquet.Cursor = orge.parquet.Cursor.new()
     // The codes in the whole column of the texts in `strip.names`, and whether they differ.
@@ -219,7 +218,7 @@ priv struct Slot {
 // The values of `n` rows from `row` of the data set on.
 @inline
 priv fn rows_of(s: Slot, row: u64, n: u64) -> [f32] {
-    let at = row - s.row + s.from - s.strip.first
+    let at = row - s.piece.row + s.piece.from - s.strip.first
     s.strip.values[at..at + n]
 }
 
@@ -227,6 +226,16 @@ pub const LABEL: u64 = 0
 pub const WEIGHT: u64 = 1
 pub const QUERY: u64 = 2
 pub const SIDES: u64 = 5
+
+const PAGE: u64 = 524288
+
+/// Writes zeros in some places between `from` and `to`, so that the system provides this part of a new matrix. It does so in pages of up to 2 MB,
+/// which is [[PAGE]] values. Threads that need the same page first would all do that work, so here each page is for one thread.
+pub fn touch(mut values: [f32], from: u64, to: u64) needs { std.tasks.Tasks } {
+    let at = (from + PAGE - 1) / PAGE * PAGE
+    if at >= to { return }
+    std.tasks.par_for_chunks_mut(mut values[at..to], PAGE, { _i, mut part => part[std.num.min(part.len() - 1, 16)] = 0.0 })
+}
 
 /// Puts strips of columns together.
 pub struct Builder {
@@ -244,12 +253,12 @@ pub fn Builder.new(rows: u64, move plan: Plan) -> Builder {
     Builder { rows, values: Vec.filled<f32>(rows * plan.features.len(), 0.0), sides: [[] for _i in 0..SIDES], words: [Names.new() for _i in 0..slots], text: Vec.filled<bool>(slots, false), plan }
 }
 
-/// Writes the rows of the slots, which hold `each` columns for every piece of rows: first the features, then `places` of the others.
+/// Writes the rows of the slots, which hold the same `each` columns for every piece of rows. `places` and `text` are about all columns of the plan.
 priv fn Builder.take(mut b: Builder, mut slots: [Slot], each: u64, places: Vec<u64>, text: Vec<bool>) needs { std.tasks.Tasks } fails { orge.Error } {
     let cols = b.plan.features.len()
     for i in 0..slots.len() {
-        let (k, rows) = (slots[i].wanted, slots[i].to - slots[i].from)
-        let place = if k < cols { k } else { places[k - cols] }
+        let (k, p) = (slots[i].wanted, slots[i].piece)
+        let place = places[k]
         if text[k] {
             if place == cols + LABEL || place == cols + WEIGHT { fail orge.error("the ${if place == cols + LABEL { "label" } else { "weight" }} column holds texts, not numbers") }
             b.text[place] = true
@@ -263,15 +272,18 @@ priv fn Builder.take(mut b: Builder, mut slots: [Slot], each: u64, places: Vec<u
         if k < cols { continue }
         let side = place - cols
         if b.sides[side].len() == 0 { b.sides[side] = Vec.filled<f32>(b.rows, std.f32.NAN) }
-        let at = slots[i].from - slots[i].strip.first
-        let _ = std.slice.copy_from(mut b.sides[side].slice_mut(slots[i].row, slots[i].row + rows), slots[i].strip.values[at..at + rows])
-        if text[k] && slots[i].other { for r in slots[i].row..slots[i].row + rows {
+        let _ = std.slice.copy_from(mut b.sides[side].slice_mut(p.row, p.row + p.to - p.from), rows_of(slots[i], p.row, p.to - p.from))
+        if text[k] && slots[i].other { for r in p.row..p.row + p.to - p.from {
             let v = b.sides[side][r]
             if !v.is_nan() { b.sides[side][r] = slots[i].codes[v.to_u64()] }
         } }
     }
-    let (low, last) = (slots[0].row, slots.len() - 1)
-    let high = slots[last].row + slots[last].to - slots[last].from
+    // The features among the columns.
+    let first = slots[0].wanted
+    if first >= cols { return }
+    let count = std.num.min(each, cols - first)
+    let (low, last) = (slots[0].piece.row, slots[slots.len() - 1].piece)
+    let high = last.row + last.to - last.from
     // Blocks of rows that fit into a fast cache.
     let block = std.num.clamp(65536 / cols, 16, 4096) / 8 * 8
     let infinite = std.sync.Atomic.new(false)
@@ -281,16 +293,16 @@ priv fn Builder.take(mut b: Builder, mut slots: [Slot], each: u64, places: Vec<u
         let from = low + 8 * block * i
         let end = from + out.len() / cols
         for p in 0..held.len() / each {
-            let s = held[p * each]
+            let s = held[p * each].piece
             let (a, z) = (std.num.max(from, s.row), std.num.min(end, s.row + s.to - s.from))
             while a < z {
                 let n = std.num.min(block, z - a)
                 let to = (a - from) * cols
-                if turn(held[p * each..p * each + cols], a, n, mut out[to..to + n * cols]) { infinite.store(true, .Relaxed) }
-                for k in 0..cols {
+                if turn(held[p * each..p * each + count], a, n, mut out[to..to + n * cols], first, cols) { infinite.store(true, .Relaxed) }
+                for k in 0..count {
                     let c = held[p * each + k]
                     if !c.other { continue }
-                    let at = to + k
+                    let at = to + first + k
                     for v in rows_of(c, a, n) {
                         if !v.is_nan() { out[at] = c.codes[v.to_u64()] }
                         at += cols
@@ -511,13 +523,38 @@ priv fn File.size(f: File) -> u64 {
 
 priv fn File.fill(f: File, mut s: Slot, column: u64, part: u64, dictionaries: Vec<Option<Column>>) needs { std.sys.Fs } fails { orge.Error } {
     match f {
-        .Parquet(p) => p.fill(s.part, column, part, s.from, s.to, mut s.cursor, mut s.strip)?
-        .Arrow(a) => a.fill(s.part, column, part, dictionaries, mut s.strip)?
+        .Parquet(p) => p.fill(s.piece.part, column, part, s.piece.from, s.piece.to, mut s.cursor, mut s.strip)?
+        .Arrow(a) => a.fill(s.piece.part, column, part, dictionaries, mut s.strip)?
     }
 }
 
-/// How many cells are decoded before they go into the matrix. They should fit into the cache that the cores share.
-const CELLS: u64 = 6291456
+/// How many cells are decoded before they go into the matrix. They and what they are made of should fit into the cache that the cores share.
+const CELLS: u64 = 2097152
+
+/// Rows of a part of the file, and the row in the data set of the first one.
+@derive(Copy)
+priv struct Piece { part: u64, from: u64, to: u64, row: u64 }
+
+// Reads some of the wanted columns, those from `first` on, of the pieces and puts them in their places.
+priv fn File.round(f: File, mut b: Builder, mut slots: Vec<Slot>, pieces: Vec<Piece>, first: u64, wanted: [(u64, u64, u64)], places: Vec<u64>, text: Vec<bool>, dictionaries: Vec<Option<Column>>) needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
+    let each = wanted.len()
+    let used = pieces.len() * each
+    while slots.len() < used { slots.push(Slot {}) }
+    for i in 0..used {
+        slots[i].piece = pieces[i / each]
+        slots[i].wanted = first + i % each
+    }
+    std.tasks.par_for_chunks_mut(mut slots.slice_mut(0, used), 1, { _i, mut s =>
+        if s[0].piece.from == 0 {
+            s[0].codes.clear()
+            s[0].other = false
+        }
+        let (column, _place, part) = wanted[s[0].wanted - first]
+        f.fill(mut s[0], column, part, dictionaries) catch { e => s[0].error = e.message }
+    })
+    for s in slots[..used] { if s.error.len() > 0 { fail orge.error("${if f is .Parquet(_) { "row group" } else { "record batch" }} ${s.piece.part}, column `${f.fields()[wanted[s.wanted - first].0].name}`: ${s.error}") } }
+    b.take(mut slots.slice_mut(0, used), each, places, text)?
+}
 
 /// Reads the columns of the plan from the parts `from` to `to` of the file.
 pub fn File.read(f: File, plan: Plan, from: u64, to: u64) -> orge.data.Dataset needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
@@ -535,56 +572,47 @@ pub fn File.read(f: File, plan: Plan, from: u64, to: u64) -> orge.data.Dataset n
     if rows >= 1u64 << 32 { fail orge.error("the file has $rows rows, too many") }
     // A small file can claim any number of rows.
     if !plan.any_size && rows * wanted.len() > std.num.max(134217728, 256 * f.size()) { fail orge.error("the file claims $rows rows, a lot for its size; if you trust it, add any_size=1") }
-    let (unit, dictionaries): (str, Vec<Option<Column>>) = match f {
-        .Parquet(_) => ("row group", [])
-        .Arrow(a) => ("record batch", a.dictionaries([w.0 for w in wanted])?)
+    let dictionaries: Vec<Option<Column>> = match f {
+        .Parquet(_) => []
+        .Arrow(a) => a.dictionaries([w.0 for w in wanted])?
     }
     let b = Builder.new(rows, plan.clone())
-    let (places, text): (Vec<u64>, Vec<bool>) = ([w.1 for w in wanted[cols..]], [fields[w.0].text for w in wanted])
+    let (places, text): (Vec<u64>, Vec<bool>) = ([w.1 for w in wanted], [fields[w.0].text for w in wanted])
     let each = wanted.len()
-    let most = std.num.max(CELLS / each, 1024)
     let slots: Vec<Slot> = []
-    // The next row: its part of the file, its place there, and its place in the data set.
-    let (g, a, row) = (from, 0u64, 0u64)
+    // The next part of the file, and its first row in the data set.
+    let (g, row) = (from, 0u64)
     while g < to {
-        // Small parts go together. A large one comes in pieces, always with the same slots, which know how far they are.
-        let (used, cells) = (0u64, 0u64)
-        while g < to {
+        // Small parts go together.
+        let pieces: Vec<Piece> = []
+        let cells: u64 = 0
+        while g < to && (pieces.len() == 0 || cells + f.rows(g) * each <= CELLS) {
             let n = f.rows(g)
-            let large = f is .Parquet(_) && n > most
-            let take = if large && n - a > most + most / 2 { most } else { n - a }
-            if used > 0 && (large || cells + take * each > CELLS) { break }
-            if take > 0 {
-                for w in 0..each {
-                    if slots.len() == used { slots.push(Slot {}) }
-                    slots[used].part = g
-                    slots[used].wanted = w
-                    slots[used].from = a
-                    slots[used].to = a + take
-                    slots[used].row = row
-                    used += 1
-                }
-            }
-            cells += take * each
-            a += take
-            row += take
-            if a == n {
-                g += 1
-                a = 0
-            }
-            if large { break }
+            if n > 0 { pieces.push(Piece { part: g, from: 0, to: n, row }) }
+            cells += n * each
+            row += n
+            g += 1
         }
-        if used == 0 { continue }
-        std.tasks.par_for_chunks_mut(mut slots.slice_mut(0, used), 1, { _i, mut s =>
-            if s[0].from == 0 {
-                s[0].codes.clear()
-                s[0].other = false
+        if pieces.len() == 0 { continue }
+        touch(mut b.values, pieces[0].row * cols, row * cols)
+        if pieces.len() > 1 || cells <= CELLS + CELLS / 2 {
+            f.round(mut b, mut slots, pieces, 0, wanted, places, text, dictionaries)?
+            continue
+        }
+        // Of a large part some columns at a time. If it is long as well, they come in pieces, always with the same slots, which know how far they are.
+        let (whole, cut) = (pieces[0], f is .Parquet(_))
+        let wide = std.num.max(CELLS / if cut { std.num.min(whole.to, 262144) } else { whole.to }, 16)
+        let k: u64 = 0
+        while k < each {
+            let m = if each - k < wide + wide / 2 { each - k } else { wide }
+            let (most, a) = (std.num.max(CELLS / m, 1024), 0u64)
+            while a < whole.to {
+                let z = if cut && whole.to - a > most + most / 2 { a + most } else { whole.to }
+                f.round(mut b, mut slots, [Piece { part: whole.part, from: a, to: z, row: whole.row + a }], k, wanted[k..k + m], places, text, dictionaries)?
+                a = z
             }
-            let (column, _place, part) = wanted[s[0].wanted]
-            f.fill(mut s[0], column, part, dictionaries) catch { e => s[0].error = e.message }
-        })
-        for s in slots[..used] { if s.error.len() > 0 { fail orge.error("$unit ${s.part}, column `${fields[wanted[s.wanted].0].name}`: ${s.error}") } }
-        b.take(mut slots.slice_mut(0, used), each, places, text)?
+            k += m
+        }
     }
     b.finish()?
 }

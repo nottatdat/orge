@@ -44,24 +44,35 @@ priv fn turn_eight(c: [[f32]; 8], mut out: [f32], at: u64, cols: u64) -> u32 {
     found
 }
 
-// Writes `n` rows from `row` on into `out`, one slot for each column. True if a value is infinite.
-priv fn turn(columns: [Slot], row: u64, n: u64, mut out: [f32]) -> bool {
-    let cols = columns.len()
+// Writes `n` rows from `row` on into `out`, one slot for each column from `first` on. A row has `cols` values. True if a value is infinite.
+priv fn turn(columns: [Slot], row: u64, n: u64, mut out: [f32], first: u64, cols: u64) -> bool {
+    let count = columns.len()
     // The rows that squares cover. The last square of a row may overlap the one before.
-    let (even, found) = (if cols < 8 { 0 } else { n / 8 * 8 }, 0u32)
+    let (even, found) = (if count < 8 { 0 } else { n / 8 * 8 }, 0u32)
     let k: u64 = 0
-    while even > 0 && k < cols {
-        let c = std.num.min(k, cols - 8)
-        found = found | turn_eight([rows_of(columns[c], row, even), rows_of(columns[c + 1], row, even), rows_of(columns[c + 2], row, even), rows_of(columns[c + 3], row, even), rows_of(columns[c + 4], row, even), rows_of(columns[c + 5], row, even), rows_of(columns[c + 6], row, even), rows_of(columns[c + 7], row, even)], mut out, c, cols)
+    while even > 0 && k < count {
+        let c = std.num.min(k, count - 8)
+        found = found | turn_eight([rows_of(columns[c], row, even), rows_of(columns[c + 1], row, even), rows_of(columns[c + 2], row, even), rows_of(columns[c + 3], row, even), rows_of(columns[c + 4], row, even), rows_of(columns[c + 5], row, even), rows_of(columns[c + 6], row, even), rows_of(columns[c + 7], row, even)], mut out, first + c, cols)
         k += 8
     }
-    if even < n { for c in 0..cols {
-        let at = even * cols + c
+    if even < n { for c in 0..count {
+        let at = even * cols + first + c
         for v in rows_of(columns[c], row + even, n - even) {
             if v.is_infinite() { found = 1 }
             out[at] = v
             at += cols
         }
     } }
+    found != 0
+}
+
+/// Whether a value is infinite.
+pub fn any_infinite(v: [f32]) -> bool {
+    let (i, found) = (0u64, 0u32)
+    while i + 8 <= v.len() {
+        found = found | infinite(std.simd.f32x8.load_slice(v, i))
+        i += 8
+    }
+    for x in v[i..] { if x.is_infinite() { found = 1 } }
     found != 0
 }

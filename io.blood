@@ -143,6 +143,54 @@ pub fn Array.to_matrix(move a: Array, missing: f32 = std.f32.NAN) -> orge.data.M
     orge.data.Matrix.dense(a.values, a.shape[0], cols, missing)?
 }
 
+/// The matrix in a `.npy` file, read by several threads in blocks that fit into the cache. Results and errors are those of [[parse_npy]].
+pub fn read_npy(path: str) -> orge.data.Matrix needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
+    let (head, size) = read_part(path, 0, 65536)?
+    let layout: Result<Layout, orge.Error> = try layout_of(head)
+    if layout is .Ok(l) { if !l.fortran && l.shape.len() <= 2 && l.count > 0 && size >= l.body && (size - l.body) / l.width >= l.count {
+        let kind: orge.table.Kind = match (l.kind, l.width) {
+            ('f', 4) => .F32
+            ('f', _) => .F64
+            ('i', 1) => .I8
+            ('i', 2) => .I16
+            ('i', 4) => .I32
+            ('i', _) => .I64
+            (_, 1) => .U8
+            (_, 2) => .U16
+            (_, 4) => .U32
+            _ => .U64
+        }
+        let stored = orge.table.Stored { kind, width: l.width }
+        let values = Vec.filled<f32>(l.count, 0.0)
+        let (infinite, failed) = (std.sync.Atomic.new(false), std.sync.Mutex.new(""))
+        orge.table.touch(mut values, 0, l.count)
+        let task: u64 = 4 * NPY_PART
+        std.tasks.par_for_chunks_mut(mut values, task, { i, mut out =>
+            let (text, at) = (std.bytes.Bytes.with_capacity(NPY_PART * l.width), 0u64)
+            while at < out.len() {
+                let to = std.num.min(at + NPY_PART, out.len())
+                let r: Result<(), orge.Error> = try npy_block(path, l.body + (i * task + at) * l.width, stored, mut text, mut out[at..to])
+                if r is .Err(e) { failed.with { mut f => f = e.message.clone() } }
+                if orge.table.any_infinite(out[at..to]) { infinite.store(true, .Relaxed) }
+                at = to
+            }
+        })
+        let error = std.sync.Mutex.into_inner(move failed)
+        if error.len() > 0 { fail orge.error(error) }
+        let cols = if l.shape.len() == 2 { l.shape[1] } else { 1u64 }
+        return if infinite.load(.Relaxed) { orge.data.Matrix.dense(move values, l.shape[0], cols)? } else { orge.data.Matrix.finite(move values, l.shape[0], cols)? }
+    } }
+    parse_npy(orge.input.read(path)?)?.to_matrix()?
+}
+
+const NPY_PART: u64 = 65536
+
+priv fn npy_block(path: str, at: u64, stored: orge.table.Stored, mut text: std.bytes.Bytes, mut out: [f32]) needs { std.sys.Fs } fails { orge.Error } {
+    text.clear()
+    append_part(path, at, out.len() * stored.width, mut text)?
+    orge.table.numbers(text, stored, 0, mut out)?
+}
+
 // The end of the line that starts at `at`, without its line break.
 priv fn line_end(data: Vec<u8>, at: u64) -> u64 {
     let i = at
@@ -258,10 +306,22 @@ priv fn cell_number(data: [u8]) -> f32 fails { orge.Error } {
 }
 
 // What some lines of LibSVM text hold. `indptr` has the end of every row.
-priv struct Entries { labels: Vec<f32> = [], weights: Vec<f32> = [], qids: Vec<u64> = [], indptr: Vec<u64> = [0], indices: Vec<u32> = [], values: Vec<f32> = [], widest: u64 = 0 }
+priv struct Entries {
+    labels: Vec<f32> = [], weights: Vec<f32> = [], qids: Vec<u64> = [], indptr: Vec<u64> = [0], indices: Vec<u32> = [], values: Vec<f32> = [], widest: u64 = 0
+    /// Whether the indices ascend in every row and all values are finite, which is what a sparse matrix needs.
+    clean: bool = true
+}
 
-// Reads the lines between `from` and `to`, where a line starts.
-priv fn libsvm_lines(data: Vec<u8>, from: u64, to: u64, one_based: bool) -> Entries fails { orge.Error } {
+@inline(always)
+priv fn Entries.add(mut l: Entries, k: u32, v: f32) {
+    let n = l.indices.len()
+    if !v.is_finite() || n > l.indptr[l.indptr.len() - 1] && l.indices[n - 1] >= k { l.clean = false }
+    l.indices.push(k)
+    l.values.push(v)
+}
+
+// Reads the lines between `from` and `to`, where a line starts. `quick` says that there are [[PAD]] bytes after `to`.
+priv fn libsvm_lines(data: Vec<u8>, from: u64, to: u64, one_based: bool, quick: bool = false) -> Entries fails { orge.Error } {
     let l = Entries {}
     let line: u64 = 0
     let at = from
@@ -276,6 +336,24 @@ priv fn libsvm_lines(data: Vec<u8>, from: u64, to: u64, one_based: bool) -> Entr
             if c == ' ' || c == '\t' || c == '\r' {
                 i += 1
                 continue
+            }
+            if !first && quick {
+                // Most entries are a short index and a simple number.
+                let x = std.bytes.load_u64_le(data, i)
+                let n = digits_in(x)
+                if n > 0 && n < 8 && data[i + n] == ':' {
+                    let next = i + n + 1
+                    let v = simple(data[..], i + n + 1, mut next)
+                    let b = data[next]
+                    let k = eight(x << (64 - 8 * n))
+                    if next <= end && (b == ' ' || b == '\n' || b == '\t' || b == '\r' || b == '#') && (k > 0 || !one_based) {
+                        if one_based { k -= 1 }
+                        if k + 1 > l.widest { l.widest = k + 1 }
+                        l.add(k.to_u32(), v)
+                        i = next
+                        continue
+                    }
+                }
             }
             let j = i
             let colon = end
@@ -301,8 +379,7 @@ priv fn libsvm_lines(data: Vec<u8>, from: u64, to: u64, one_based: bool) -> Entr
                         k -= 1
                     }
                     if k.to_u64() + 1 > l.widest { l.widest = k.to_u64() + 1 }
-                    l.indices.push(k)
-                    l.values.push(number(data, colon + 1, j) catch { _ => fail orge.error("line $line has an invalid value") })
+                    l.add(k, number(data, colon + 1, j) catch { _ => fail orge.error("line $line has an invalid value") })
                 }
             }
             i = j
@@ -314,7 +391,7 @@ priv fn libsvm_lines(data: Vec<u8>, from: u64, to: u64, one_based: bool) -> Entr
 }
 
 priv fn libsvm_dataset(move l: Entries, cols: u64) -> orge.data.Dataset fails { orge.Error } {
-    let Entries { labels, weights, qids, indptr, indices, values, widest } = move l
+    let Entries { labels, weights, qids, indptr, indices, values, widest, clean } = move l
     let meta = orge.data.Meta { labels, weights }
     let rows = indptr.len() - 1
     if meta.weights.len() != 0 && meta.weights.len() != rows { fail orge.error("only some lines have a weight") }
@@ -323,7 +400,7 @@ priv fn libsvm_dataset(move l: Entries, cols: u64) -> orge.data.Dataset fails { 
         meta.group_ptr = orge.data.groups_from_qid(qids)?
     }
     let n = if cols > 0 { cols } else if widest > 0 { widest } else { 1u64 }
-    let x = orge.data.Matrix.csr(indptr, indices, values, n)?
+    let x = if clean && widest <= n { orge.data.Matrix.ready(move indptr, move indices, move values, n)? } else { orge.data.Matrix.csr(indptr, indices, values, n)? }
     orge.data.Dataset.new(x, meta)?
 }
 
@@ -338,30 +415,100 @@ pub fn parse_libsvm_parts(data: Vec<u8>, cols: u64 = 0, one_based: bool = false,
     let starts = if std.tasks.Tasks.width() == 1 { [] } else { line_starts(data, part) }
     if starts.len() < 3 { return parse_libsvm(data, cols, one_based)? }
     let parts = std.tasks.par_map_dynamic([i for i in 0..starts.len() - 1], 1, { i =>
-        let l: Option<Entries> = .Some(libsvm_lines(data, starts[i], starts[i + 1], one_based) catch { _ => return Option<Entries>.None })
-        l
+        let r: Result<Entries, orge.Error> = try libsvm_lines(data, starts[i], starts[i + 1], one_based)
+        r
     })
-    let count: u64 = 0
-    for p in parts {
-        // The error of the first bad line, with its number, comes from reading everything once more.
-        let .Some(l) = p else { return parse_libsvm(data, cols, one_based)? }
-        count += l.values.len()
+    // The error of the first bad line, with its number, comes from reading everything once more.
+    if move joined(move parts) is .Some(l) { libsvm_dataset(move l, cols)? } else { parse_libsvm(data, cols, one_based)? }
+}
+
+/// [[parse_libsvm]] for a file, which is never in memory as a whole.
+pub fn read_libsvm(path: str, cols: u64 = 0, one_based: bool = false, part: u64 = PART) -> orge.data.Dataset needs { std.tasks.Tasks, std.sys.Fs } fails { orge.Error } {
+    let size = orge.table.Bytes.of(path)?.size
+    let parts = std.tasks.par_map_dynamic([i * part for i in 0..(size + part - 1) / part], 1, { at =>
+        let r: Result<Entries, orge.Error> = try libsvm_part(path, size, at, std.num.min(at + part, size), one_based)
+        r
+    })
+    if move joined(move parts) is .Some(l) { libsvm_dataset(move l, cols)? } else { parse_libsvm(orge.input.read(path)?, cols, one_based)? }
+}
+
+// The lines that start between `from` and `to`.
+priv fn libsvm_part(path: str, size: u64, from: u64, to: u64, one_based: bool) -> Entries needs { std.sys.Fs } fails { orge.Error } {
+    let text = std.bytes.Bytes.with_capacity(to - from + 65536)
+    // With the byte before, so that a line which starts at `from` is seen to do so.
+    let back: u64 = if from > 0 { 1 } else { 0 }
+    append_part(path, from - back, to - from + back, mut text)?
+    let start = if from > 0 { std.bytes.find_byte(text, 0, text.len(), '\n') + 1 } else { 0 }
+    let (at, seen) = (to, text.len() - 1)
+    if start > text.len() - 1 { return Entries {} }
+    // The last line may end later.
+    loop {
+        seen = std.bytes.find_byte(text, seen, text.len(), '\n')
+        if seen < text.len() || at == size { break }
+        let more = std.num.min(size - at, 65536)
+        append_part(path, at, more, mut text)?
+        at += more
+        continue()
     }
-    let all = Entries {}
-    all.values.reserve(count)
-    all.indices.reserve(count)
+    text.truncate(seen)
+    text.push_byte('\n')
+    let end = text.len()
+    text.resize(end + PAD, 0)
+    libsvm_lines(text.into_vec(), start, end, one_based, true)?
+}
+
+// Puts parts one after the other. None if one of them has an error.
+priv fn joined(move parts: Vec<Result<Entries, orge.Error>>) -> Option<Entries> needs { std.tasks.Tasks } {
+    let all: Vec<Entries> = []
+    let (rows, count) = (0u64, 0u64)
     for p in move parts {
-        let .Some(l) = move p else { continue }
-        let before = all.values.len()
-        for i in 1..l.indptr.len() { all.indptr.push(before + l.indptr[i]) }
-        all.labels.append_copy(l.labels)
-        all.weights.append_copy(l.weights)
-        all.qids.append_copy(l.qids)
-        all.indices.append_copy(l.indices)
-        all.values.append_copy(l.values)
-        all.widest = std.num.max(all.widest, l.widest)
+        let .Ok(l) = move p else { return .None }
+        rows += l.indptr.len() - 1
+        count += l.values.len()
+        all.push(move l)
     }
-    libsvm_dataset(move all, cols)?
+    let starts: Vec<u64> = [0]
+    for l in all { starts.push(starts[starts.len() - 1] + l.values.len()) }
+    let out = Entries { indices: Vec.filled<u32>(count, 0), values: Vec.filled<f32>(count, 0.0) }
+    let block: u64 = 524288
+    std.tasks.par_for_chunks_mut(mut out.indices, block, { i, mut to =>
+        for (k, from, at, n) in pieces(starts, i * block, to.len()) { let _ = std.slice.copy_from(mut to[at..at + n], all[k].indices[from..from + n]) }
+    })
+    std.tasks.par_for_chunks_mut(mut out.values, block, { i, mut to =>
+        for (k, from, at, n) in pieces(starts, i * block, to.len()) { let _ = std.slice.copy_from(mut to[at..at + n], all[k].values[from..from + n]) }
+    })
+    out.indptr.reserve(rows)
+    out.labels.reserve(rows)
+    for l in all {
+        let before = out.indptr[out.indptr.len() - 1]
+        for i in 1..l.indptr.len() { out.indptr.push(before + l.indptr[i]) }
+        out.labels.append_copy(l.labels)
+        out.weights.append_copy(l.weights)
+        out.qids.append_copy(l.qids)
+        out.widest = std.num.max(out.widest, l.widest)
+        out.clean = out.clean && l.clean
+    }
+    .Some(out)
+}
+
+// Where the `n` values from `first` on come from: the part, the place there, the place among the `n`, and how many.
+priv fn pieces(starts: Vec<u64>, first: u64, n: u64) -> Vec<(u64, u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64, u64)> = []
+    let (k, at) = (std.slice.partition_point(starts, { s => s <= first }) - 1, 0u64)
+    while at < n {
+        let from = first + at - starts[k]
+        let m = std.num.min(starts[k + 1] - starts[k] - from, n - at)
+        out.push((k, from, at, m))
+        at += m
+        k += 1
+    }
+    out
+}
+
+/// Whether a file can be read in any order. A pipe cannot.
+pub fn in_place(path: str) -> bool needs { std.sys.Fs } {
+    let (_first, size) = read_part(path, 0, 1) catch { _ => return false }
+    size > 0
 }
 
 // ---- Reading a file in batches ----

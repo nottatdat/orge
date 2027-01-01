@@ -680,6 +680,19 @@ priv fn unpack_bits(d: [u8], bits: u64, table: [f32], mut to: [f32]) -> bool {
             i += 8
         }
     }
+    // Two numbers lie in eight bytes, which start anywhere in a byte.
+    if bits > 15 && bits <= 28 {
+        let mask = (1u64 << bits) - 1
+        while i + 8 <= n && i * bits / 8 + 6 * bits / 8 + 8 <= d.len() {
+            let at = i * bits / 8
+            for j in 0..4u64 {
+                let x = std.bytes.load_u64_le(d, at + 2 * j * bits / 8) >> (2 * j * bits & 7)
+                to[i + 2 * j] = entry(table, x, mask, mut good)
+                to[i + 2 * j + 1] = entry(table, x >> bits, mask, mut good)
+            }
+            i += 8
+        }
+    }
     while i < n {
         let k = if bits == 0 { 0 } else { bits_at(d, i * bits, bits) }
         if k < table.len() { to[i] = table[k] } else { good = false }
