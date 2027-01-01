@@ -42,29 +42,31 @@ priv fn shared(m: orge.model.Model, d: orge.data.Dataset, square: bool, approxim
     let (wide, w) = (m.encoder.width() + 1, m.features + 1)
     let origin: Vec<Vec<u32>> = [m.encoder.origin(f.to_u32()) for f in 0..wide - 1]
     origin.push([m.features.to_u32()])
-    let out: Vec<f32> = []
+    let high = if square { wide } else { 1u64 }
+    let cells = if square { w * w } else { w }
+    let out = Vec.filled<f32>(n * k * cells, 0.0f32)
+    // The values with a column for every statistic need much more memory than the result, so they are made for some rows at a time.
+    let room = 16_000_000 / (k * high * wide)
+    let batch = if room < 64 { 64u64 } else { room }
     let from: u64 = 0
     while from < n {
-        let to = if from + 64 < n { from + 64 } else { n }
+        let to = if from + batch < n { from + batch } else { n }
         let rows: Vec<u32> = [r.to_u32() for r in from..to]
         let base = d.meta.base_margin
         let meta = orge.data.Meta { base_margin: if base.len() == 0 { [] } else { std.slice.to_vec(base[from * (base.len() / n)..to * (base.len() / n)]) }, categories: d.meta.categories.clone() }
         let part = orge.data.Dataset { x: d.x.select(rows), meta }
         let full = if square { wide_interactions(m, part, begin, end)? } else { wide_contributions(m, part, approximate, begin, end)? }
-        let high = if square { wide } else { 1u64 }
-        let cells = if square { w * w } else { w }
-        for i in 0..(to - from) * k {
-            let own = Vec.filled<f32>(cells, 0.0f32)
+        let all: [u32] = [0u32]
+        std.tasks.par_for_chunks_mut(mut out[from * k * cells..to * k * cells], cells) { i, mut own =>
             for a in 0..high {
+                let row_of: [u32] = if square { origin[a][..] } else { all }
                 for b in 0..wide {
                     let v = full[(i * high + a) * wide + b]
                     if v == 0.0f32 { continue }
-                    let row_of: Vec<u32> = if square { origin[a].clone() } else { [0u32] }
                     let share = v / (row_of.len() * origin[b].len()).to_f32()
                     for p in row_of { for q in origin[b] { own[p.to_u64() * w + q.to_u64()] += share } }
                 }
             }
-            out.append_copy(own)
         }
         from = to
     }
