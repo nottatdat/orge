@@ -1,0 +1,145 @@
+/// The tops of trees against the plain definition of a tree, with trees and values that training would hardly make.
+namespace orge.tops_tests
+
+priv struct Case {
+    features: u64
+    trees: u64
+    depth: u64
+    // How many thresholds there are to choose from, and how likely a node is a leaf.
+    pool: u64
+    leaf: f64 = 0.15
+    targets: u64 = 1
+    same: bool = false
+    missing: bool = true
+    // Infinite thresholds, and categories.
+    odd: bool = false
+    categories: bool = false
+    weights: bool = false
+}
+
+priv fn threshold(mut r: orge.symmetric.Rng, c: Case) -> f32 {
+    let k = r.next() % c.pool
+    if c.odd && k < 2 { return [std.f32.INFINITY, -std.f32.INFINITY][k] }
+    // Both zeros and numbers next to them, which a subtraction would lose if small numbers counted as 0.
+    if k >= 3 && k < 8 { return [0.0f32, -0.0, 1e-45, -1e-45, 1.1754944e-38][k - 3] }
+    (k.to_f32() - c.pool.to_f32() / 2.0) / 64.0
+}
+
+priv fn split_of(mut r: orge.symmetric.Rng, c: Case) -> orge.tree.Split {
+    let is_cat = c.categories && r.unit() < 0.1
+    // Few features get most of the splits.
+    let feature = (r.unit() * r.unit() * c.features.to_f64()).to_u32()
+    orge.tree.Split { feature, cond: threshold(mut r, c), default_left: r.unit() < 0.5, is_cat, categories: if is_cat { [(r.next() >> 32).to_u32()] } else { [] }, gain: 1.0 }
+}
+
+priv fn tree(mut r: orge.symmetric.Rng, c: Case) -> orge.tree.Tree {
+    let t = orge.tree.Tree.new(c.features, c.targets)
+    let level: Vec<u64> = [0]
+    for d in 0..c.depth {
+        let (below, shared): (Vec<u64>, orge.tree.Split) = ([], split_of(mut r, c))
+        for n in level {
+            if !c.same && d > 0 && r.unit() < c.leaf { continue }
+            let l = t.split(n, if c.same { shared } else { split_of(mut r, c) })
+            below.push(l)
+            below.push(l + 1)
+        }
+        level = below
+    }
+    for n in 0..t.nodes() {
+        t.cover[n] = r.unit().to_f32()
+        if !t.is_leaf(n) { continue }
+        t.cond[n] = r.normal().to_f32()
+        if c.targets > 1 { for k in 0..c.targets { t.leaf_values[n * c.targets + k] = r.normal().to_f32() } }
+    }
+    t
+}
+
+priv fn model(mut r: orge.symmetric.Rng, c: Case) -> orge.model.Model fails { orge.Error } {
+    let p = orge.param.Params {}
+    let m = orge.model.Model.new(p, c.features, c.targets)?
+    for i in 0..c.trees {
+        m.trees.push(tree(mut r, c))
+        m.groups.push(0)
+        m.rounds.push(i + 1)
+        if c.weights { m.tree_weights.push(r.unit().to_f32()) }
+    }
+    m
+}
+
+priv fn check(seed: u64, c: Case) needs { std.tasks.Tasks } fails { orge.Error } {
+    let r = orge.symmetric.Rng { state: seed }
+    let m = model(mut r, c)?
+    let rows: u64 = 333
+    let x: Vec<f32> = []
+    for _i in 0..rows * c.features {
+        // Half of the values are thresholds.
+        let v = if r.unit() < 0.5 { threshold(mut r, c) } else { (r.normal() * c.pool.to_f64() / 200.0).to_f32() }
+        let u = r.unit()
+        x.push(if c.missing && u < 0.1 { std.f32.NAN } else if u > 0.99 { std.f32.INFINITY } else if u > 0.98 { -std.f32.INFINITY } else { v })
+    }
+    let want = Vec.filled<f32>(rows * c.targets, 0.0f32)
+    let base = m.base_margin()?
+    for i in 0..rows { for k in 0..c.targets {
+        let sum = base[k]
+        for t in 0..m.trees.len() {
+            let n = m.trees[t].find_leaf(x[i * c.features..(i + 1) * c.features])
+            sum += m.trees[t].leaf_value(n, k) * m.tree_weight(t)
+        }
+        want[i * c.targets + k] = sum
+    } }
+    let p = orge.predict.Predictor.new(m)?
+    for size in [8u64, 24, 40, 64, 130, 333] {
+        let got = Vec.filled<f32>(rows * c.targets, 0.0f32)
+        let at: u64 = 0
+        while at < rows {
+            let end = std.num.min(at + size, rows)
+            p.margins_of(x[at * c.features..end * c.features], mut got[at * c.targets..end * c.targets])?
+            at = end
+        }
+        for i in 0..got.len() { assert got[i].to_bits() == want[i].to_bits() }
+    }
+}
+
+test "tops agree with the definition of a tree" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        for missing in [false, true] { for odd in [false, true] {
+            for depth in [1u64, 2, 3, 4, 5, 6, 7, 11] { check(seed, Case { features: 5, trees: 30, depth, pool: 60, missing, odd })? }
+            // Thin trees, and trees that are a single leaf.
+            check(seed, Case { features: 5, trees: 40, depth: 30, pool: 60, leaf: 0.5, missing, odd })?
+            check(seed, Case { features: 5, trees: 3, depth: 0, pool: 60, missing, odd })?
+            check(seed, Case { features: 9, trees: 40, depth: 6, pool: 60, categories: true, missing, odd })?
+            check(seed, Case { features: 9, trees: 40, depth: 7, pool: 60, targets: 3, weights: true, missing, odd })?
+        } }
+    }
+}
+
+test "tops of symmetric trees agree with the definition" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        for missing in [false, true] { for depth in [1u64, 2, 6, 8, 9, 11] {
+            check(seed, Case { features: 7, trees: 25, depth, pool: 90, same: true, missing })?
+            check(seed, Case { features: 7, trees: 12, depth, pool: 90, same: true, targets: 2, odd: true, missing, categories: true })?
+        } }
+    }
+}
+
+test "more thresholds or columns than fit into one group of trees" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        // Up to 20000 thresholds for a feature, just as many as fit, and few enough for the short table.
+        for pool in [20000u64, 255, 256, 16, 17, 9] { check(seed, Case { features: 2, trees: 90, depth: 6, pool, leaf: 0.0 })? }
+        check(seed, Case { features: 1500, trees: 120, depth: 6, pool: 500, leaf: 0.0 })?
+    }
+}
+
+test "a prediction for many rows prepares the trees" {
+    provide { std.tasks.PoolTasks, orge.Threads(2) } {
+        let (r, c) = (orge.symmetric.Rng { state: 5 }, Case { features: 6, trees: 20, depth: 7, pool: 70 })
+        let m = model(mut r, c)?
+        let x: Vec<f32> = [threshold(mut r, c) for _i in 0..6 * 4000u64]
+        let all = orge.predict.margins(m, orge.data.Dataset.new(orge.data.Matrix.dense(x.clone(), 4000, 6)?, orge.data.Meta {})?)?
+        for i in 0..4000u64 {
+            let sum = m.base_margin()?[0]
+            for t in m.trees { sum += t.cond[t.find_leaf(x[6 * i..6 * i + 6])] }
+            assert all[i].to_bits() == sum.to_bits()
+        }
+    }
+}

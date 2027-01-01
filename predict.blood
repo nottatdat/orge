@@ -102,7 +102,8 @@ pub fn Forest.add(mut f: Forest, t: orge.tree.Tree, group: u32, weight: f32) {
     f.levels += (if deepest < 16 { deepest } else { 16 }).to_u64() + 1
 }
 
-/// Prepares the trees so that they can be looked at for many rows at once. It takes about as long as 200 rows, so it only pays for more.
+/// Prepares the trees so that they can be looked at for many rows at once. For every tree it takes about as long
+/// as it saves with 1000 to 1500 rows, so it is not for a few rows that come once.
 pub fn Forest.prepare(mut f: Forest) {
     let columns: u64 = 0
     for x in f.nodes { columns = std.num.max(columns, x.column() + 1) }
@@ -474,7 +475,7 @@ pub fn margins(m: orge.model.Model, d: orge.data.Dataset, begin: u64 = 0, end: u
     }
     let (a, b) = tree_range(m, begin, end)?
     let f = Forest.new(m, a, b)
-    if d.x.rows() >= 1024 { f.prepare() }
+    if d.x.rows() >= 1500 * std.tasks.Tasks.width() { f.prepare() }
     if other is .Some(x) { f.add_encoded(m.encoder, m.limit, x, mut out) } else { f.add_encoded(m.encoder, m.limit, d.x, mut out) }
     out
 }
