@@ -70,12 +70,24 @@ Decisions:
 
 ## Data files with named columns
 Written from the formats' own descriptions, not from other readers.
-- **A file is read by columns.** Every column of a row group or record batch is one task, which reads its bytes, unpacks and decodes them to `f32`. After about 32 million
-  values the columns go into the row-major matrix in blocks, also in parallel. Columns that nobody asked for are not read.
+- **A file is read by columns, about 2 million cells at a time** (`table.File.read`). Every column of a row group or record batch is one task, which reads its bytes, unpacks and
+  decodes them to `f32`. Then these strips of columns go into the row-major matrix, also in parallel, and the next cells use the same memory. So the strips stay in the cache
+  that the cores share, and the matrix is almost all the memory that a file takes. Small row groups go together; of large ones, a part of the rows comes at a time, for which
+  `parquet.Cursor` remembers the page and the row; and of row groups with many columns, a part of the columns. Columns that nobody asked for are not read.
+- **Eight columns by eight rows are turned at once** with SIMD (`turn.blood`), which takes half the time of copying value by value. The same step looks for infinite values.
+- **One thread asks for each page of new memory** (`table.touch`). The system hands out memory in pages of 2 MB and clears them; threads that start with the same page at once all clear it.
+- **Files are read with `read_at`, not mapped.** If a mapped file gets shorter, the system ends the program.
 - **Texts get codes in the order of their first use, as in CSV files**, so the same table gives the same model from any format. With a dictionary, each entry is looked up once.
 - **Every encoding ends in one place.** Differences, split bytes and shared beginnings are turned into plain values first, so `table.numbers` is the only conversion, and Arrow uses it too.
 - **A query id is read as three parts of 22 bits**, because an `f32` cannot hold 64 bits.
-- **Quotation marks in CSV** are looked for only where a part of the text could start: a fast search finds the next mark, and most files have none.
+- **CSV is read twice** (`csv.blood`). First, every block of 64 KB counts the line breaks that end a row, 64 bytes at a time, for both cases: that the block starts inside of quotation
+  marks, and that it does not. The number of marks in the blocks before says which case holds. So it is known in which row each part of the text starts, and the second pass reads the parts
+  straight into the matrix, each with its own `read_at`. This takes it that every mark opens or closes a cell or is doubled. Where a text has others, such as `5" pipe`, the parts do
+  not have the rows that were counted, and all is read again with the rows found one after the other. That also happens if there is an error, whose line is then counted.
+- **Most numbers in text are read eight digits at a time** (`io.simple`): up to 19 digits as a whole number, times a power of ten as `f64`. That can be wrong by a few units in the last
+  place of the `f64`, which matters only if it is that close to the middle between two `f32`. These numbers, and everything that is not just digits with a point, go to `std.num.parse_f32_bytes`.
+- **New texts get their codes after each round of parts.** A part knows the texts of the rounds before and numbers others for itself; then these numbers are replaced, in the order of the
+  rows. The first round has 8 parts and each further one twice as many, as most texts come early. A small table with a quick hash finds the known texts; if many hash alike, `std.SecureMap` does.
 - **Files are not trusted.** Counts are checked against the bytes that are there. Three limits stop small files that claim to be huge: 256 cells per byte of the file, 1024 bytes per
   compressed byte, and 256 bytes of different texts per byte, each with some room for small files.
   A hostile file can thus still use some hundred times its size, which real files with long runs may need. `any_size=1` lifts the first limit.

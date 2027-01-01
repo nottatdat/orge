@@ -82,9 +82,7 @@ pub fn Header.of(path: str, delimiter: u8) -> Header needs { std.sys.Fs } fails 
 // Reading the rows. The text is never in memory as a whole. First every block of it says how many rows end there, which tells where the rows of
 // each part start and where they go in the matrix. Then the parts are read into their places.
 
-/// What to do with a column: nothing, or read numbers or texts for a place in the data set. First come the features, then the label, the weight and the query id.
-priv struct Use { slot: u64, text: bool }
-
+/// Where the rows are, and what to do with their cells.
 priv struct Sheet {
     /// The file, or empty if the text is in memory.
     path: str
@@ -94,7 +92,8 @@ priv struct Sheet {
     delimiter: u8
     /// Whether cells may stand in quotation marks.
     quotes: bool
-    /// For each column: its place, [[NOWHERE]], or a place and [[TEXT]].
+    /// For each column its place in the data set, plus [[TEXT]] if it holds texts, or [[NOWHERE]]. The features come first, then the label, the
+    /// weight and the query id.
     uses: Vec<u64>
     names: Vec<str>
     plan: orge.table.Plan
@@ -387,7 +386,7 @@ priv fn plain_cell(d: [u8], at: u64, end: u64, delimiter: u8) -> Option<Cell> {
     .Some(Cell { from: at, to: if last && i > at && d[i - 1] == '\r' { i - 1 } else { i }, next: i + 1, last })
 }
 
-// Reads the whole text. If something is wrong with it, nothing comes back, and [[Sheet.explain]] says what it is.
+// Reads the whole text. If something is wrong with it, nothing comes back, and [[Header.rows]] finds out what it is.
 priv fn Sheet.read(s: Sheet, data: [u8], parts: Parts) -> Option<orge.table.Builder> needs { std.tasks.Tasks, std.sys.Fs } fails { orge.Error } {
     let (cols, rows) = (s.plan.features.len(), parts.rows)
     // Every cell takes a byte, so this many rows cannot be right, and they could need any amount of memory.
@@ -430,7 +429,7 @@ priv fn Sheet.read(s: Sheet, data: [u8], parts: Parts) -> Option<orge.table.Buil
             for t in texts { own[t] = r.fresh[t].added_to(mut b.words[t], bases[t].to_u64())? }
             codes.push(move own)
         }
-                for i in 0..all.len() { for side in 0..orge.table.SIDES {
+        for i in 0..all.len() { for side in 0..orge.table.SIDES {
             if all[i].sides[side].len() == 0 { continue }
             if b.sides[side].len() == 0 { b.sides[side].reserve(rows) }
             if codes[i][cols + side].len() > 0 { settle(codes[i][cols + side], bases[cols + side], mut all[i].sides[side], 0, 1) }

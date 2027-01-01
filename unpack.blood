@@ -11,6 +11,13 @@ pub fn plausible(size: u64, packed: u64) -> bool { size <= std.num.max(67108864,
 /// The original bytes, of which there must be `size`.
 pub fn unpack(codec: Codec, data: [u8], size: u64) -> Vec<u8> fails { orge.Error } {
     let out: Vec<u8> = []
+    unpack_into(codec, data, size, mut out)?
+    out
+}
+
+/// [[unpack]] into memory that is used again.
+pub fn unpack_into(codec: Codec, data: [u8], size: u64, mut out: Vec<u8>) fails { orge.Error } {
+    out.clear()
     match codec {
         .Stored => out.push_bytes(data)
         .Snappy => snappy(data, size, mut out)?
@@ -24,7 +31,6 @@ pub fn unpack(codec: Codec, data: [u8], size: u64) -> Vec<u8> fails { orge.Error
         }
     }
     if out.len() != size { fail orge.error("the compressed data holds ${out.len()} bytes, not $size") }
-    out
 }
 
 /// Appends the content of a Snappy block, which starts with its size.
