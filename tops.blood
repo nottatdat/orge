@@ -1,0 +1,453 @@
+/// The first levels of trees, looked at for 32 rows at once.
+///
+/// A split only needs to know how many of the thresholds of its feature a value reaches. That rank fits into a byte, so one instruction compares 32
+/// rows. Near the root a tree has few nodes, and it is faster to ask all of them and to pick the answers that count than to walk.
+namespace orge.tops
+
+/// The most levels of a tree that are looked at in this way, and of a tree with one question for each level.
+const MOST: u64 = 6
+const MOST_SAME: u64 = 8
+
+// How many columns a question can choose from. Every group of rows is looked at as that many columns, the last of which may belong to other rows, and
+// then no index needs a check.
+const WIDE: u64 = 1024
+
+// Rows that are looked at together.
+const ROWS: u64 = 32
+
+/// The most rows that go through all trees of a group before the next ones do.
+pub const BLOCK: u64 = 128
+
+/// The most ways out of a top. Any part of this length that starts at [[Top.exits]] lies within `exits` and `values`.
+pub const WAYS: u64 = 256
+
+const CUTS: u64 = 255
+
+/// A node as [[add]] sees it: `next` is the left child, which the right one follows, and for a leaf the node itself.
+@derive(Copy)
+pub struct Node { cond: f32, feature: u32, right: bool, next: u32, value: f32 }
+
+// The thresholds of a feature start at `cuts`: 16, filled up with NaN, or if there are `many`, 16 blocks of 16 after the last one of each block. `columns` is where the ranks of its values go: to the
+// first column with a missing value as the lowest rank, to the second one with it as the highest. NONE: no split wants that.
+@derive(Copy)
+priv struct Scale { feature: u32, cuts: u32, many: bool, columns: [u32; 2] }
+
+/// The top of a tree. `same`: all nodes of a level ask the same. Without `levels` there is none.
+@derive(Copy)
+pub struct Top { levels: u32, exits: u32, priv same: bool, priv asks: u32 }
+
+/// The trees `from..to`, of which no feature has more thresholds than fit into a byte.
+pub struct Group {
+    from: u64
+    to: u64
+    // About how many cycles the tops of these trees save for each row.
+    priv gain: u64
+    // And how many their ranks take, without missing values and with them.
+    priv cost: [u64; 2] = [0; 2]
+    priv scales: Vec<Scale> = []
+    priv width: u64
+    priv cuts: Vec<f32> = []
+}
+
+pub struct Tops {
+    trees: Vec<Top> = []
+    groups: Vec<Group> = []
+    // For each node, level by level: the column, and minus the rank of its threshold.
+    priv asks: Vec<u16> = []
+    priv less: Vec<i8> = []
+    /// For each way out the node there, and its value.
+    exits: Vec<u32> = []
+    // Whether every tree ends within its top.
+    priv whole: bool = true
+    values: Vec<f32> = []
+}
+
+/// No trees.
+pub fn Tops.none() -> Tops { Tops {} }
+
+// The thresholds of a feature in ascending order, and the number of its column for each side of missing values.
+priv struct Known { feature: u32, cuts: Vec<f32> = [], columns: [u32; 2] = [NONE; 2] }
+
+const NONE: u32 = 0xffff_ffff
+
+/// Puts trees into groups, one tree after the other.
+pub struct Plan {
+    priv tops: Tops = Tops {}
+    priv known: Vec<Known> = []
+    // Where a feature is in `known`.
+    priv places: Vec<u32>
+    priv columns: u32 = 0
+    priv from: u64 = 0
+    // The nodes of this group's trees.
+    priv nodes: Vec<Node> = []
+    priv gain: u64 = 0
+}
+
+pub fn Plan.new(features: u64) -> Plan { Plan { places: Vec.filled<u32>(features, NONE) } }
+
+// Whether every node of a level has the same split, in a tree whose leaves are all on one level.
+priv fn is_same(nodes: Vec<Node>, depth: u64) -> bool {
+    if depth == 0 || depth > 16 { return false }
+    let level: Vec<u64> = [0]
+    for _d in 0..depth {
+        let (first, below): (Node, Vec<u64>) = (nodes[level[0]], [])
+        for n in level {
+            let x = nodes[n]
+            if x.next.to_u64() == n || x.feature != first.feature || x.cond != first.cond || x.right != first.right { return false }
+            below.push(x.next.to_u64())
+            below.push(x.next.to_u64() + 1)
+        }
+        level = below
+    }
+    for n in level { if nodes[n].next.to_u64() != n { return false } }
+    true
+}
+
+/// Adds the next tree, whose deepest leaf is `depth` levels below the root, node 0. Without `fits` it gets no top. Elsewhere its nodes start at `base`.
+pub fn Plan.add(mut p: Plan, nodes: Vec<Node>, base: u64, depth: u64, fits: bool) {
+    let same = fits && is_same(nodes, depth)
+    let levels = if !fits { 0 } else { std.num.min(depth, if same { MOST_SAME } else { MOST }) }
+    let (level, asked): (Vec<u64>, Vec<Node>) = ([0], [])
+    let used: u64 = 0
+    for _d in 0..levels {
+        // A level of which hardly any node is there is not worth it.
+        let inner: u64 = 0
+        for n in level { if nodes[n].next.to_u64() != n { inner += 1 } }
+        if inner * THIN < level.len() { break }
+        used += 1
+        let below: Vec<u64> = []
+        for i in 0..level.len() {
+            let x = nodes[level[i]]
+            let leaf = x.next.to_u64() == level[i]
+            if !same || i == 0 { asked.push(x) }
+            // Below a leaf everything leads back to it.
+            below.push(x.next.to_u64())
+            below.push(x.next.to_u64() + if leaf { 0 } else { 1 })
+        }
+        level = below
+    }
+    levels = used
+    if !p.learn(asked) {
+        p.close()
+        let _ = p.learn(asked)
+    }
+    p.tops.trees.push(Top { levels: levels.to_u32(), same, asks: (p.tops.asks.len() + p.nodes.len()).to_u32(), exits: p.tops.exits.len().to_u32() })
+    for x in asked { p.nodes.push(x) }
+    if levels == 0 || levels < depth { p.tops.whole = false }
+    p.gain += LEVEL * levels
+    for n in level {
+        p.tops.exits.push((base + n).to_u32())
+        p.tops.values.push(nodes[n].value)
+    }
+}
+
+const THIN: u64 = 4
+
+// About how many cycles one row takes for a level of walking, for the top of a tree, for a rank and for having it with missing values on the right as well, and a block for everything else.
+const LEVEL: u64 = 4
+const TOP: u64 = 3
+const RANK: u64 = 5
+const HIGH: u64 = 2
+const SETUP: u64 = 2000
+
+priv fn is_leaf(x: Node) -> bool { x.cond.is_nan() }
+
+// Takes the thresholds of a tree into the group. False if there is no room.
+priv fn Plan.learn(mut p: Plan, asked: Vec<Node>) -> bool {
+    for x in asked {
+        if is_leaf(x) { continue }
+        let f = x.feature.to_u64()
+        if p.places[f] == NONE {
+            p.places[f] = p.known.len().to_u32()
+            p.known.push(Known { feature: x.feature })
+        }
+        let k = p.places[f].to_u64()
+        let side = if x.right { 1u64 } else { 0u64 }
+        if p.known[k].columns[side] == NONE {
+            if p.columns.to_u64() == WIDE { return false }
+            p.known[k].columns[side] = p.columns
+            p.columns += 1
+        }
+        let at = std.slice.partition_point(p.known[k].cuts[..], { c => c < x.cond })
+        if at < p.known[k].cuts.len() && p.known[k].cuts[at] == x.cond { continue }
+        if p.known[k].cuts.len() == CUTS { return false }
+        p.known[k].cuts.push(x.cond)
+        let i = p.known[k].cuts.len() - 1
+        while i > at {
+            p.known[k].cuts[i] = p.known[k].cuts[i - 1]
+            i -= 1
+        }
+        p.known[k].cuts[at] = x.cond
+    }
+    true
+}
+
+// Ends a group before the next tree.
+priv fn Plan.close(mut p: Plan) {
+    let to = p.tops.trees.len()
+    let g = Group { from: p.from, to, gain: p.gain, width: p.columns.to_u64() }
+    for k in p.known {
+        let (cuts, many) = (g.cuts.len().to_u32(), k.cuts.len() > 16)
+        if many { for b in 0..16u64 { g.cuts.push(if 16 * b + 15 < k.cuts.len() { k.cuts[16 * b + 15] } else { std.f32.NAN }) } }
+        for c in k.cuts { g.cuts.push(c) }
+        for _i in k.cuts.len()..if many { 256 } else { 16 } { g.cuts.push(std.f32.NAN) }
+        g.cost[0] += RANK
+        g.cost[1] += RANK + if k.columns[1] != NONE { HIGH } else { 0 }
+        g.scales.push(Scale { feature: k.feature, cuts, many, columns: k.columns })
+    }
+    for x in p.nodes {
+        if is_leaf(x) {
+            p.tops.asks.push(0)
+            p.tops.less.push(0)
+            continue
+        }
+        let k = p.known[p.places[x.feature.to_u64()].to_u64()]
+        let rank = std.slice.partition_point(k.cuts[..], { c => c < x.cond }) + 1
+        p.tops.asks.push(k.columns[if x.right { 1 } else { 0 }].to_u16())
+        p.tops.less.push((128 - rank.to_i64()).to_i8())
+    }
+    if to > p.from { p.tops.groups.push(g) }
+    for k in p.known { p.places[k.feature.to_u64()] = NONE }
+    p.known.clear()
+    p.nodes.clear()
+    p.columns = 0
+    p.gain = 0
+    p.from = to
+}
+
+pub fn Plan.finish(move p: Plan) -> Tops {
+    p.close()
+    for _i in 0..WAYS {
+        p.tops.exits.push(0)
+        p.tops.values.push(0.0)
+    }
+    p.tops
+}
+
+/// Whether the tops take less time than they save with `n` rows, which are rounded up to 32. `full`: no value is missing.
+pub fn Group.pays(g: Group, n: u64, full: bool) -> bool { g.gain * n > (g.to - g.from) * TOP * ((n + ROWS - 1) / ROWS * ROWS) + g.cost[if full { 0 } else { 1 }] * n + SETUP }
+
+/// Whether `n` rows go through no tree without its top, nor further than that.
+pub fn Tops.suffice(s: Tops, n: u64, full: bool) -> bool {
+    if !s.whole || s.groups.len() == 0 { return false }
+    for g in s.groups { if !g.pays(n, full) { return false } }
+    true
+}
+
+/// How many bytes times 32 [[Group.rank]] needs for `rows` rows.
+pub fn Group.room(g: Group, rows: u64) -> u64 { (rows + ROWS - 1) / ROWS * g.width + WIDE }
+
+// How many of 16 thresholds in ascending order a value reaches.
+@overflow(wrap)
+@inline(always)
+priv fn reached(cuts: [f32], at: u64, v: simd<f32, 8>) -> u32 { (v >= std.simd.f32x8.load_slice(cuts, at)).bitmask().popcount() + (v >= std.simd.f32x8.load_slice(cuts, at + 8)).bitmask().popcount() }
+
+/// The ranks of `n` rows of `cols` values, in groups of 32 rows. `full`: no value is missing.
+@overflow(wrap)
+pub fn Group.rank(g: Group, rows: [f32], cols: u64, n: u64, full: bool, mut out: [[i8; 32]]) {
+    for s in g.scales {
+        let i: u64 = 0
+        while i < n {
+            let (part, at) = (rows[i * cols + s.feature.to_u64()..std.num.min(i + ROWS, n) * cols], i / ROWS * g.width)
+            let (first, second, cuts) = (s.columns[0], s.columns[1], g.cuts[s.cuts.to_u64()..])
+            if full || second == NONE {
+                let ranks: [i8; 32] = [0; 32]
+                rank_low(part, cols, cuts, s.many, mut ranks)
+                if first != NONE { out[at + first.to_u64()] = ranks }
+                if second != NONE { out[at + second.to_u64()] = ranks }
+            } else {
+                let (low, high): ([i8; 32], [i8; 32]) = ([0; 32], [0; 32])
+                rank_both(part, cols, cuts, s.many, mut low, mut high)
+                if first != NONE { out[at + first.to_u64()] = low }
+                out[at + second.to_u64()] = high
+            }
+            i += ROWS
+        }
+    }
+}
+
+// The ranks of every `cols`-th value. A missing value gets the lowest rank without doing anything, because no threshold is below or equal to NaN.
+@overflow(wrap)
+priv fn rank_low(values: [f32], cols: u64, all: [f32], many: bool, mut out: [i8; 32]) {
+    let (at, j) = (0u64, 0u64)
+    if !many {
+        let cuts = all[0..16]
+        while at < values.len() {
+            out[j & 31] = (reached(cuts, 0, std.simd.f32x8.splat(values[at])).to_i32() - 128).to_i8()
+            at += cols
+            j += 1
+        }
+        return
+    }
+    let (ends, cuts) = (all[0..16], all[16..272])
+    while at < values.len() {
+        out[j & 31] = (reached_many(ends, cuts, std.simd.f32x8.splat(values[at])).to_i32() - 128).to_i8()
+        at += cols
+        j += 1
+    }
+}
+
+// The same, and the ranks with a missing value as the highest. This is not a case of the other function because that made both slower.
+@overflow(wrap)
+priv fn rank_both(values: [f32], cols: u64, all: [f32], many: bool, mut low: [i8; 32], mut high: [i8; 32]) {
+    let (at, j) = (0u64, 0u64)
+    while at < values.len() {
+        let x = values[at]
+        let v = std.simd.f32x8.splat(x)
+        let r = if many { reached_many(all[0..16], all[16..272], v) } else { reached(all[0..16], 0, v) }
+        low[j & 31] = (r.to_i32() - 128).to_i8()
+        high[j & 31] = if x.is_nan() { 127 } else { low[j & 31] }
+        at += cols
+        j += 1
+    }
+}
+
+// How many of up to 255 thresholds a value reaches. First the block: how many blocks end with a threshold that it reaches. Then the place in it.
+@overflow(wrap)
+@inline(always)
+priv fn reached_many(ends: [f32], cuts: [f32], v: simd<f32, 8>) -> u32 {
+    let b = reached(ends, 0, v) & 15
+    16 * b + reached(cuts, 16 * b.to_u64(), v)
+}
+
+// A gap is how far a rank is above that of the threshold, as far as a byte can tell. A row goes left if its gap is below 0. Gaps are picked and not
+// answers, because then one comparison for each level is enough.
+
+// The gaps at question `q`.
+@overflow(wrap)
+@inline(always)
+priv fn gap1(x: [[i8; 32]], asks: [u16], less: [i8], q: u64) -> simd<i8, 32> { std.simd.i8x32.sat_add(std.simd.i8x32.from_array(x[(asks[q].to_u64()) & (WIDE - 1)]), std.simd.i8x32.splat(less[q])) }
+
+// The gaps at the one of 2, 4, ... questions from `q` on that each row comes to. The masks say where it went left on the levels above, the highest first.
+@overflow(wrap)
+@inline(always)
+priv fn gap2(x: [[i8; 32]], asks: [u16], less: [i8], q: u64, a: simd<bool, 32>) -> simd<i8, 32> { std.simd.i8x32.select(a, gap1(x, asks, less, q), gap1(x, asks, less, q + 1)) }
+
+@overflow(wrap)
+@inline(always)
+priv fn gap4(x: [[i8; 32]], asks: [u16], less: [i8], q: u64, a: simd<bool, 32>, b: simd<bool, 32>) -> simd<i8, 32> { std.simd.i8x32.select(a, gap2(x, asks, less, q, b), gap2(x, asks, less, q + 2, b)) }
+
+@overflow(wrap)
+@inline(always)
+priv fn gap8(x: [[i8; 32]], asks: [u16], less: [i8], q: u64, a: simd<bool, 32>, b: simd<bool, 32>, c: simd<bool, 32>) -> simd<i8, 32> { std.simd.i8x32.select(a, gap4(x, asks, less, q, b, c), gap4(x, asks, less, q + 4, b, c)) }
+
+@overflow(wrap)
+@inline(always)
+priv fn gap16(x: [[i8; 32]], asks: [u16], less: [i8], q: u64, a: simd<bool, 32>, b: simd<bool, 32>, c: simd<bool, 32>, d: simd<bool, 32>) -> simd<i8, 32> { std.simd.i8x32.select(a, gap8(x, asks, less, q, b, c, d), gap8(x, asks, less, q + 8, b, c, d)) }
+
+@overflow(wrap)
+@inline(always)
+priv fn gap32(x: [[i8; 32]], asks: [u16], less: [i8], q: u64, a: simd<bool, 32>, b: simd<bool, 32>, c: simd<bool, 32>, d: simd<bool, 32>, e: simd<bool, 32>) -> simd<i8, 32> { std.simd.i8x32.select(a, gap16(x, asks, less, q, b, c, d, e), gap16(x, asks, less, q + 16, b, c, d, e)) }
+
+@inline(always)
+priv fn is_left(gap: simd<i8, 32>) -> simd<bool, 32> { gap < std.simd.i8x32.splat(0) }
+
+// One more level: the way so far, and where it went left there.
+@inline(always)
+priv fn on(way: simd<u8, 32>, left: simd<bool, 32>) -> simd<u8, 32> { std.simd.u8x32.wrapping_add(std.simd.u8x32.wrapping_add(way, way), std.simd.u8x32.select(left, std.simd.u8x32.splat(0), std.simd.u8x32.splat(1))) }
+
+// Which way out each row takes. One function for each number of levels, without branches inside, so that the compiler keeps the masks in registers.
+
+@overflow(wrap)
+priv fn top1(ranks: [[i8; 32]], width: u64, n: u64, all_asks: [u16], all_less: [i8], mut out: [u8]) {
+    let (asks, less) = (all_asks[0..1], all_less[0..1])
+    for i in 0..n {
+        let x = ranks[i * width..i * width + WIDE]
+        let a = is_left(gap1(x, asks, less, 0))
+        std.simd.u8x32.store_slice(on(std.simd.u8x32.splat(0), a), mut out, 32 * i)
+    }
+}
+
+@overflow(wrap)
+priv fn top2(ranks: [[i8; 32]], width: u64, n: u64, all_asks: [u16], all_less: [i8], mut out: [u8]) {
+    let (asks, less) = (all_asks[0..3], all_less[0..3])
+    for i in 0..n {
+        let x = ranks[i * width..i * width + WIDE]
+        let a = is_left(gap1(x, asks, less, 0))
+        let b = is_left(gap2(x, asks, less, 1, a))
+        std.simd.u8x32.store_slice(on(on(std.simd.u8x32.splat(0), a), b), mut out, 32 * i)
+    }
+}
+
+@overflow(wrap)
+priv fn top3(ranks: [[i8; 32]], width: u64, n: u64, all_asks: [u16], all_less: [i8], mut out: [u8]) {
+    let (asks, less) = (all_asks[0..7], all_less[0..7])
+    for i in 0..n {
+        let x = ranks[i * width..i * width + WIDE]
+        let a = is_left(gap1(x, asks, less, 0))
+        let b = is_left(gap2(x, asks, less, 1, a))
+        let c = is_left(gap4(x, asks, less, 3, a, b))
+        std.simd.u8x32.store_slice(on(on(on(std.simd.u8x32.splat(0), a), b), c), mut out, 32 * i)
+    }
+}
+
+@overflow(wrap)
+priv fn top4(ranks: [[i8; 32]], width: u64, n: u64, all_asks: [u16], all_less: [i8], mut out: [u8]) {
+    let (asks, less) = (all_asks[0..15], all_less[0..15])
+    for i in 0..n {
+        let x = ranks[i * width..i * width + WIDE]
+        let a = is_left(gap1(x, asks, less, 0))
+        let b = is_left(gap2(x, asks, less, 1, a))
+        let c = is_left(gap4(x, asks, less, 3, a, b))
+        let d = is_left(gap8(x, asks, less, 7, a, b, c))
+        std.simd.u8x32.store_slice(on(on(on(on(std.simd.u8x32.splat(0), a), b), c), d), mut out, 32 * i)
+    }
+}
+
+@overflow(wrap)
+priv fn top5(ranks: [[i8; 32]], width: u64, n: u64, all_asks: [u16], all_less: [i8], mut out: [u8]) {
+    let (asks, less) = (all_asks[0..31], all_less[0..31])
+    for i in 0..n {
+        let x = ranks[i * width..i * width + WIDE]
+        let a = is_left(gap1(x, asks, less, 0))
+        let b = is_left(gap2(x, asks, less, 1, a))
+        let c = is_left(gap4(x, asks, less, 3, a, b))
+        let d = is_left(gap8(x, asks, less, 7, a, b, c))
+        let e = is_left(gap16(x, asks, less, 15, a, b, c, d))
+        std.simd.u8x32.store_slice(on(on(on(on(on(std.simd.u8x32.splat(0), a), b), c), d), e), mut out, 32 * i)
+    }
+}
+
+@overflow(wrap)
+priv fn top6(ranks: [[i8; 32]], width: u64, n: u64, all_asks: [u16], all_less: [i8], mut out: [u8]) {
+    let (asks, less) = (all_asks[0..63], all_less[0..63])
+    for i in 0..n {
+        let x = ranks[i * width..i * width + WIDE]
+        let a = is_left(gap1(x, asks, less, 0))
+        let b = is_left(gap2(x, asks, less, 1, a))
+        let c = is_left(gap4(x, asks, less, 3, a, b))
+        let d = is_left(gap8(x, asks, less, 7, a, b, c))
+        let e = is_left(gap16(x, asks, less, 15, a, b, c, d))
+        let g = is_left(gap32(x, asks, less, 31, a, b, c, d, e))
+        std.simd.u8x32.store_slice(on(on(on(on(on(on(std.simd.u8x32.splat(0), a), b), c), d), e), g), mut out, 32 * i)
+    }
+}
+
+@overflow(wrap)
+priv fn top_same(ranks: [[i8; 32]], width: u64, n: u64, asks: [u16], less: [i8], mut out: [u8]) {
+    for i in 0..n {
+        let x = ranks[i * width..i * width + WIDE]
+        let way = std.simd.u8x32.splat(0)
+        for q in 0..asks.len() { way = on(way, is_left(gap1(x, asks, less, q))) }
+        std.simd.u8x32.store_slice(way, mut out, 32 * i)
+    }
+}
+
+/// The ways out of the top of tree `t` for up to [[BLOCK]] rows with these ranks.
+@overflow(wrap)
+pub fn Tops.ways(s: Tops, g: Group, t: u64, n: u64, ranks: Vec<[i8; 32]>, mut out: [u8]) {
+    let (top, width) = (s.trees[t], g.width)
+    let q = top.asks.to_u64()
+    let count = if top.same { top.levels.to_u64() } else { (1u64 << top.levels) - 1 }
+    let (asks, less) = (s.asks[q..q + count], s.less[q..q + count])
+    let k = (n + ROWS - 1) / ROWS
+    if top.same { return top_same(ranks, width, k, asks, less, mut out) }
+    match top.levels {
+        1 => top1(ranks, width, k, asks, less, mut out)
+        2 => top2(ranks, width, k, asks, less, mut out)
+        3 => top3(ranks, width, k, asks, less, mut out)
+        4 => top4(ranks, width, k, asks, less, mut out)
+        5 => top5(ranks, width, k, asks, less, mut out)
+        _ => top6(ranks, width, k, asks, less, mut out)
+    }
+}

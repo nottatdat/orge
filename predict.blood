@@ -39,13 +39,14 @@ pub struct Forest {
     priv odd: bool
     // About how many levels a row walks in all trees together.
     priv levels: u64
+    priv tops: orge.tops.Tops
 }
 
 /// Packs the trees `from..to` of a model.
 pub fn Forest.new(m: orge.model.Model, from: u64, to: u64) -> Forest {
     let f = Forest {
         nodes: [], roots: [], depths: [], groups: [], weights: [], set_ptr: [0], set_words: [], sets: [], leaf_table: [], has_cat: [],
-        outputs: m.outputs(), features: m.features, odd: false, levels: 0,
+        outputs: m.outputs(), features: m.features, odd: false, levels: 0, tops: orge.tops.Tops.none(),
     }
     for t in from..to { f.add(m.trees[t], m.groups[t], m.tree_weight(t)) }
     f
@@ -99,6 +100,29 @@ pub fn Forest.add(mut f: Forest, t: orge.tree.Tree, group: u32, weight: f32) {
     }
     f.depths.push(deepest)
     f.levels += (if deepest < 16 { deepest } else { 16 }).to_u64() + 1
+}
+
+/// Prepares the trees so that they can be looked at for many rows at once. It takes about as long as 200 rows, so it only pays for more.
+pub fn Forest.prepare(mut f: Forest) {
+    let columns: u64 = 0
+    for x in f.nodes { columns = std.num.max(columns, x.column() + 1) }
+    if columns > 1048576 { return }
+    let p = orge.tops.Plan.new(columns)
+    for t in 0..f.roots.len() {
+        let (from, to) = (f.roots[t].to_u64(), if t + 1 < f.roots.len() { f.roots[t + 1].to_u64() } else { f.nodes.len() })
+        // A threshold that is no number has no rank.
+        let fits = !f.has_cat[t]
+        let nodes: Vec<orge.tops.Node> = Vec.with_capacity(to - from)
+        for n in from..to {
+            let x = f.nodes[n]
+            if x.left.to_u64() != n && x.cond.is_nan() { fits = false }
+            nodes.push(orge.tops.Node { cond: x.cond, feature: x.column().to_u32(), right: x.feature & RIGHT != 0, next: x.left - from.to_u32(), value: x.value * f.weights[t] })
+        }
+        p.add(nodes, from, f.depths[t].to_u64(), fits)
+    }
+    f.tops = p.finish()
+    f.levels = 0
+    for t in 0..f.roots.len() { f.levels += (if f.depths[t] < 16 { f.depths[t] } else { 16 }).to_u64() + 1 - std.num.max(f.tops.trees[t].levels.to_u64(), 1) + 1 }
 }
 
 pub fn Forest.trees(f: Forest) -> u64 { f.roots.len() }
@@ -176,17 +200,23 @@ pub fn complete(xs: [f32]) -> bool {
 
 const BLOCK: u64 = 64
 
+// The rows of a task are a multiple of this, which suits walks as well as tops.
+const GROUP: u64 = 32
+
+// How many rows go through all trees before the next ones do. With tops and not too many columns there can be more: every tree is then fetched less often.
+priv fn Forest.rows_at_once(f: Forest, cols: u64) -> u64 { if f.tops.groups.len() > 0 && (cols <= 256 || f.tops.suffice(orge.tops.BLOCK, false)) { orge.tops.BLOCK } else { BLOCK } }
+
 // Levels to walk, over all rows and trees, from which on other threads help: about 50 microseconds of work. Below it, starting them takes
 // longer than it saves.
 const ALONE: u64 = 50000
 
 // How many rows each task gets. One task runs on the calling thread.
-priv fn Forest.share(f: Forest, rows: u64) -> u64 {
+priv fn Forest.share(f: Forest, rows: u64, most: u64) -> u64 {
     if rows * f.levels < ALONE { return rows }
     let least = ALONE / 4 / f.levels + 1
     let n = if rows / 32 > least { rows / 32 } else { least }
-    let n = (n + LANES - 1) / LANES * LANES
-    if n < BLOCK { n } else { BLOCK }
+    let n = (n + GROUP - 1) / GROUP * GROUP
+    if n < most { n } else { most }
 }
 
 // Rows that are copied one at a time: a matrix, or `cols` values for each row one after the other.
@@ -201,20 +231,21 @@ impl Source for Flat { fn fill(s: Flat, r: u64, mut out: [f32]) { let _ = std.sl
 priv fn Forest.add_wide<S: Source + std.Shareable>(f: Forest, x: S, e: orge.ctr.Encoder, wanted: Vec<bool>, limit: orge.limit.Limit, mut out: [f32]) needs { std.tasks.Tasks } {
     let (k, cols) = (f.outputs, e.width())
     if f.roots.len() == 0 || out.len() == 0 { return }
-    let share = f.share(out.len() / k)
+    let most = f.rows_at_once(cols)
+    let share = f.share(out.len() / k, most)
     std.tasks.par_for_chunks_mut(mut out, share * k) { c, mut margins =>
         let n = margins.len() / k
-        let buffer = Vec.filled<f32>((if n < BLOCK { n } else { BLOCK }) * cols, 0.0f32)
-        let from: u64 = 0
+        let buffer = Vec.filled<f32>((if n < most { n } else { most }) * cols, 0.0f32)
+        let (from, ranks): (u64, Vec<[i8; 32]>) = (0, [])
         while from < n {
-            let to = if from + BLOCK < n { from + BLOCK } else { n }
+            let to = if from + most < n { from + most } else { n }
             for i in from..to {
                 let at = (i - from) * cols
                 x.fill(c * share + i, mut buffer[at..at + e.base])
                 if limit.on() { limit.clean(mut buffer[at..at + e.base]) }
                 e.fill(wanted, mut buffer[at..at + cols])
             }
-            f.block(buffer[0..(to - from) * cols], cols, mut margins[from * k..to * k])
+            f.block(buffer[0..(to - from) * cols], cols, mut margins[from * k..to * k], mut ranks)
             from = to
         }
     }
@@ -227,13 +258,14 @@ pub fn Forest.add_to(f: Forest, x: orge.data.Matrix, mut out: Vec<f32>) needs { 
 pub fn Forest.add_dense(f: Forest, values: [f32], cols: u64, mut out: [f32]) needs { std.tasks.Tasks } {
     let k = f.outputs
     if f.roots.len() == 0 || out.len() == 0 { return }
-    let share = f.share(out.len() / k)
+    let most = f.rows_at_once(cols)
+    let share = f.share(out.len() / k, most)
     std.tasks.par_for_chunks_mut(mut out, share * k) { c, mut margins =>
         let n = margins.len() / k
-        let from: u64 = 0
+        let (from, ranks): (u64, Vec<[i8; 32]>) = (0, [])
         while from < n {
-            let to = if from + BLOCK < n { from + BLOCK } else { n }
-            f.block(values[(c * share + from) * cols..(c * share + to) * cols], cols, mut margins[from * k..to * k])
+            let to = if from + most < n { from + most } else { n }
+            f.block(values[(c * share + from) * cols..(c * share + to) * cols], cols, mut margins[from * k..to * k], mut ranks)
             from = to
         }
     }
@@ -255,33 +287,85 @@ pub fn Forest.add_encoded(f: Forest, e: orge.ctr.Encoder, limit: orge.limit.Limi
     f.add_wide(x, e, f.wanted(e), limit, mut out)
 }
 
-priv fn Forest.block(f: Forest, rows: [f32], cols: u64, mut margins: [f32]) {
+priv fn Forest.block(f: Forest, rows: [f32], cols: u64, mut margins: [f32], mut ranks: Vec<[i8; 32]>) {
     let k = f.outputs
     let n = margins.len() / k
     // The rows after the last full group are too few to share a tree's walk; each goes down many trees at once.
     let whole = n - n % LANES
     if whole > 0 {
         let full = complete(rows[0..whole * cols])
-        let pairs = Vec.filled<f32>(if full || f.odd { 0 } else { 2 * whole * cols }, 0.0f32)
+        let pairs = Vec.filled<f32>(if full || f.odd || f.tops.suffice(whole, full) { 0 } else { 2 * whole * cols }, 0.0f32)
         if pairs.len() > 0 { spread(rows[0..whole * cols], mut pairs) }
-        let at: [u32; 16] = [0; 16]
-        for t in 0..f.roots.len() {
-            let w = f.weights[t]
-            let g = f.groups[t].to_u64()
-            let alone = f.has_cat[t] || (!full && f.odd)
-            let i: u64 = 0
-            while i < whole {
-                if alone { for j in 0..LANES { at[j] = f.walk(f.roots[t], rows[(i + j) * cols..(i + j + 1) * cols]) } } else {
-                    for j in 0..LANES { at[j] = f.roots[t] }
-                    if full { walk_lanes(f.nodes, f.depths[t], rows[i * cols..(i + LANES) * cols], cols, 1, LANES, mut at) }
-                    else { walk_lanes(f.nodes, f.depths[t], pairs[2 * i * cols..2 * (i + LANES) * cols], 2 * cols, 0, LANES, mut at) }
+        if f.tops.groups.len() == 0 { f.walk_trees(0, f.roots.len(), rows, pairs, cols, full, mut margins, whole) }
+        let way = Vec.filled<u8>(whole + 32, 0u8)
+        for g in f.tops.groups {
+            if !g.pays(whole, full) {
+                f.walk_trees(g.from, g.to, rows, pairs, cols, full, mut margins, whole)
+                continue
+            }
+            if ranks.len() < g.room(whole) { ranks = Vec.filled<[i8; 32]>(g.room(whole), [0i8; 32]) }
+            g.rank(rows, cols, whole, full, mut ranks)
+            for t in g.from..g.to {
+                if f.tops.trees[t].levels == 0 || (f.tops.trees[t].levels < f.depths[t] && !full && f.odd) { f.walk_trees(t, t + 1, rows, pairs, cols, full, mut margins, whole) } else {
+                    f.tops.ways(g, t, whole, ranks, mut way)
+                    f.arrive(t, way, rows, pairs, cols, full, mut margins, whole)
                 }
-                for j in 0..LANES { f.credit(at[j], w, g, mut margins[(i + j) * k..(i + j + 1) * k]) }
-                i += LANES
             }
         }
     }
     for i in whole..n { f.add_row(rows[i * cols..(i + 1) * cols], mut margins[i * k..(i + 1) * k]) }
+}
+
+// Adds the output of the trees `from..to` for `n` rows, a multiple of [[LANES]]. `pairs` has the rows as [[spread]] makes them, unless they are `full`.
+priv fn Forest.walk_trees(f: Forest, from: u64, to: u64, rows: [f32], pairs: [f32], cols: u64, full: bool, mut margins: [f32], n: u64) {
+    let (k, at): (u64, [u32; 16]) = (f.outputs, [0; 16])
+    for t in from..to {
+        let w = f.weights[t]
+        let g = f.groups[t].to_u64()
+        let alone = f.has_cat[t] || (!full && f.odd)
+        let i: u64 = 0
+        while i < n {
+            if alone { for j in 0..LANES { at[j] = f.walk(f.roots[t], rows[(i + j) * cols..(i + j + 1) * cols]) } } else {
+                for j in 0..LANES { at[j] = f.roots[t] }
+                if full { walk_lanes(f.nodes, f.depths[t], rows[i * cols..(i + LANES) * cols], cols, 1, LANES, mut at) }
+                else { walk_lanes(f.nodes, f.depths[t], pairs[2 * i * cols..2 * (i + LANES) * cols], 2 * cols, 0, LANES, mut at) }
+            }
+            for j in 0..LANES { f.credit(at[j], w, g, mut margins[(i + j) * k..(i + j + 1) * k]) }
+            i += LANES
+        }
+    }
+}
+
+// Takes rows from the ways out of the top of a tree to the leaves, and adds their values.
+@overflow(wrap)
+priv fn Forest.arrive(f: Forest, t: u64, all_ways: [u8], rows: [f32], pairs: [f32], cols: u64, full: bool, mut margins: [f32], n: u64) {
+    let (top, k, g) = (f.tops.trees[t], f.outputs, f.groups[t].to_u64())
+    let (e, left) = (top.exits.to_u64(), f.depths[t] - top.levels)
+    if left == 0 && f.leaf_table.len() == 0 {
+        let values = f.tops.values[e..e + orge.tops.WAYS]
+        if k > 1 {
+            for i in 0..n { margins[i * k + g] += values[all_ways[i].to_u64()] }
+            return
+        }
+        let i: u64 = 0
+        while i < n {
+            let found: [f32; 8] = [0.0; 8]
+            let way = all_ways[i..i + 8]
+            for j in 0..8u64 { found[j] = values[way[j].to_u64()] }
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(margins, i) + std.simd.f32x8.from_array(found), mut margins, i)
+            i += 8
+        }
+        return
+    }
+    let exits = f.tops.exits[e..e + orge.tops.WAYS]
+    let (at, i): ([u32; 16], u64) = ([0; 16], 0)
+    while i < n {
+        let way = all_ways[i..i + 8]
+        for j in 0..LANES { at[j] = exits[way[j].to_u64()] }
+        if left > 0 { if full { walk_lanes(f.nodes, left, rows[i * cols..(i + LANES) * cols], cols, 1, LANES, mut at) } else { walk_lanes(f.nodes, left, pairs[2 * i * cols..2 * (i + LANES) * cols], 2 * cols, 0, LANES, mut at) } }
+        for j in 0..LANES { f.credit(at[j], f.weights[t], g, mut margins[(i + j) * k..(i + j + 1) * k]) }
+        i += LANES
+    }
 }
 
 @inline(always)
@@ -390,6 +474,7 @@ pub fn margins(m: orge.model.Model, d: orge.data.Dataset, begin: u64 = 0, end: u
     }
     let (a, b) = tree_range(m, begin, end)?
     let f = Forest.new(m, a, b)
+    if d.x.rows() >= 1024 { f.prepare() }
     if other is .Some(x) { f.add_encoded(m.encoder, m.limit, x, mut out) } else { f.add_encoded(m.encoder, m.limit, d.x, mut out) }
     out
 }
@@ -416,6 +501,7 @@ pub fn Predictor.new(m: orge.model.Model, begin: u64 = 0, end: u64 = 0) -> Predi
     if m.booster == .GbLinear { fail orge.error("a predictor needs a tree model") }
     let (a, b) = tree_range(m, begin, end)?
     let forest = Forest.new(m, a, b)
+    forest.prepare()
     let wanted = forest.wanted(m.encoder)
     Predictor { forest, base: m.base_margin()?, objective: m.objective.clone(), wanted, encoder: m.encoder.clone(), names: m.feature_names.clone(), categories: m.categories.clone(), limit: m.limit.clone() }
 }
