@@ -40,6 +40,8 @@ pub struct Top { levels: u32, exits: u32, priv same: bool, priv asks: u32 }
 pub struct Group {
     from: u64
     to: u64
+    // Whether every tree ends within its top.
+    priv whole: bool
     // About how many cycles the tops of these trees save for each row.
     priv gain: u64
     // And how many their ranks take, without missing values and with them.
@@ -57,8 +59,6 @@ pub struct Tops {
     priv less: Vec<i8> = []
     /// For each way out the node there, and its value.
     exits: Vec<u32> = []
-    // Whether every tree ends within its top.
-    priv whole: bool = true
     values: Vec<f32> = []
 }
 
@@ -81,6 +81,7 @@ pub struct Plan {
     // The nodes of this group's trees.
     priv nodes: Vec<Node> = []
     priv gain: u64 = 0
+    priv whole: bool = true
 }
 
 pub fn Plan.new(features: u64) -> Plan { Plan { places: Vec.filled<u32>(features, NONE) } }
@@ -133,7 +134,7 @@ pub fn Plan.add(mut p: Plan, nodes: Vec<Node>, base: u64, depth: u64, fits: bool
     }
     p.tops.trees.push(Top { levels: levels.to_u32(), same, asks: (p.tops.asks.len() + p.nodes.len()).to_u32(), exits: p.tops.exits.len().to_u32() })
     for x in asked { p.nodes.push(x) }
-    if levels == 0 || levels < depth { p.tops.whole = false }
+    if levels == 0 || levels < depth { p.whole = false }
     p.gain += LEVEL * levels
     for n in level {
         p.tops.exits.push((base + n).to_u32())
@@ -185,7 +186,7 @@ priv fn Plan.learn(mut p: Plan, asked: Vec<Node>) -> bool {
 // Ends a group before the next tree.
 priv fn Plan.close(mut p: Plan) {
     let to = p.tops.trees.len()
-    let g = Group { from: p.from, to, gain: p.gain, width: p.columns.to_u64() }
+    let g = Group { from: p.from, to, whole: p.whole, gain: p.gain, width: p.columns.to_u64() }
     for k in p.known {
         let (cuts, many) = (g.cuts.len().to_u32(), k.cuts.len() > 16)
         if many { for b in 0..16u64 { g.cuts.push(if 16 * b + 15 < k.cuts.len() { k.cuts[16 * b + 15] } else { std.f32.NAN }) } }
@@ -212,6 +213,7 @@ priv fn Plan.close(mut p: Plan) {
     p.nodes.clear()
     p.columns = 0
     p.gain = 0
+    p.whole = true
     p.from = to
 }
 
@@ -225,12 +227,12 @@ pub fn Plan.finish(move p: Plan) -> Tops {
 }
 
 /// Whether the tops take less time than they save with `n` rows, which are rounded up to 32. `full`: no value is missing.
-pub fn Group.pays(g: Group, n: u64, full: bool) -> bool { g.gain * n > (g.to - g.from) * TOP * ((n + ROWS - 1) / ROWS * ROWS) + g.cost[if full { 0 } else { 1 }] * n + SETUP }
+pub fn Group.pays(g: Group, n: u64, full: bool) -> bool { (g.whole || n >= ROWS / 2) && g.gain * n > (g.to - g.from) * TOP * ((n + ROWS - 1) / ROWS * ROWS) + g.cost[if full { 0 } else { 1 }] * n + SETUP }
 
 /// Whether `n` rows go through no tree without its top, nor further than that.
 pub fn Tops.suffice(s: Tops, n: u64, full: bool) -> bool {
-    if !s.whole || s.groups.len() == 0 { return false }
-    for g in s.groups { if !g.pays(n, full) { return false } }
+    if s.groups.len() == 0 { return false }
+    for g in s.groups { if !g.whole || !g.pays(n, full) { return false } }
     true
 }
 
