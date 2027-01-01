@@ -105,8 +105,8 @@ const TEXT: u64 = 0x1_0000_0000
 
 /// How much text the rows of a part have, about.
 const PART: u64 = 524288
-/// Rows are counted for this much text at a time.
-const BLOCK: u64 = 65536
+/// Rows are counted for a part of this many bytes at a time. It is a multiple of 64 for any size of parts.
+priv fn block_of(part: u64) -> u64 { std.num.max(part / 512, 1) * 64 }
 /// Zeros after a text, so that reading many bytes at once needs no care.
 const PAD: u64 = 64
 
@@ -155,8 +155,8 @@ priv fn Ends.next(mut e: Ends, d: [u8], at: u64, quotes: bool) -> (u64, u64) {
 }
 
 // The text of some blocks with two bytes before it, where it starts in there, and its end. The last line gets a line break if it has none.
-priv fn Sheet.blocks(s: Sheet, data: [u8], from: u64, to: u64) -> (std.bytes.Bytes, u64, u64) needs { std.sys.Fs } fails { orge.Error } {
-    let (at, end) = (s.from + from * BLOCK, std.num.min(s.from + to * BLOCK, s.size))
+priv fn Sheet.blocks(s: Sheet, data: [u8], block: u64, from: u64, to: u64) -> (std.bytes.Bytes, u64, u64) needs { std.sys.Fs } fails { orge.Error } {
+    let (at, end) = (s.from + from * block, std.num.min(s.from + to * block, s.size))
     let back = if from == 0 { 0u64 } else { 2 }
     let d = s.text(data, at - back, end)?
     let n = end - at + back
@@ -173,13 +173,13 @@ priv fn Sheet.blocks(s: Sheet, data: [u8], from: u64, to: u64) -> (std.bytes.Byt
 @derive(Copy)
 priv struct Count { outside: u64 = 0, inside: u64 = 0, odd: bool = false }
 
-priv fn Sheet.count(s: Sheet, data: [u8], from: u64, to: u64) -> Vec<Count> needs { std.sys.Fs } fails { orge.Error } {
-    let (text, at, end) = s.blocks(data, from, to)?
+priv fn Sheet.count(s: Sheet, data: [u8], block: u64, from: u64, to: u64) -> Vec<Count> needs { std.sys.Fs } fails { orge.Error } {
+    let (text, at, end) = s.blocks(data, block, from, to)?
     let d: [u8] = text
     let out: Vec<Count> = []
     while at < end {
         // A line break that was added belongs to the last block.
-        let stop = if out.len() + 1 == to - from { end } else { at + BLOCK }
+        let stop = if out.len() + 1 == to - from { end } else { at + block }
         let (e, c) = (Ends.before(d, at), Count {})
         while at < stop {
             let (x, y) = e.next(d, at, s.quotes)
@@ -194,8 +194,8 @@ priv fn Sheet.count(s: Sheet, data: [u8], from: u64, to: u64) -> Vec<Count> need
 }
 
 // Where the row after the `n`-th end of a row in block `b` starts.
-priv fn Sheet.skip(s: Sheet, data: [u8], b: u64, inside: bool, n: u64) -> u64 needs { std.sys.Fs } fails { orge.Error } {
-    let (text, start, end) = s.blocks(data, b, b + 1)?
+priv fn Sheet.skip(s: Sheet, data: [u8], block: u64, b: u64, inside: bool, n: u64) -> u64 needs { std.sys.Fs } fails { orge.Error } {
+    let (text, start, end) = s.blocks(data, block, b, b + 1)?
     let d: [u8] = text
     let (at, left, e) = (start, n, Ends.before(d, start))
     while at < end {
@@ -203,7 +203,7 @@ priv fn Sheet.skip(s: Sheet, data: [u8], b: u64, inside: bool, n: u64) -> u64 ne
         let ends = if inside { y } else { x }
         if ends.popcount() >= left {
             for _i in 1..left { ends = ends & (ends - 1) }
-            return s.from + b * BLOCK + at - start + ends.trailing_zeros() + 1
+            return s.from + b * block + at - start + ends.trailing_zeros() + 1
         }
         left -= ends.popcount()
         at += 64
@@ -220,10 +220,11 @@ priv fn Sheet.each(s: Sheet, rows: u64, part: u64) -> u64 { std.num.max(std.num.
 // Finds the parts, if all quotation marks open or close a cell or are doubled. This is not checked here, but follows from the parts: if the first
 // one ends where the second one starts, the second one starts at a row, and so on. None if the text ends inside of marks.
 priv fn Sheet.divide(s: Sheet, data: [u8], part: u64) -> Option<Parts> needs { std.tasks.Tasks, std.sys.Fs } fails { orge.Error } {
-    let blocks = (s.size - s.from + BLOCK - 1) / BLOCK
+    let block = block_of(part)
+    let blocks = (s.size - s.from + block - 1) / block
     let many: u64 = 16
     let counted = std.tasks.par_map_dynamic([i for i in 0..(blocks + many - 1) / many], 1, { i =>
-        let r: Result<Vec<Count>, orge.Error> = .Ok(s.count(data, i * many, std.num.min((i + 1) * many, blocks)) catch { e => return Result<Vec<Count>, orge.Error>.Err(e) })
+        let r: Result<Vec<Count>, orge.Error> = .Ok(s.count(data, block, i * many, std.num.min((i + 1) * many, blocks)) catch { e => return Result<Vec<Count>, orge.Error>.Err(e) })
         r
     })
     let (before, inside): (Vec<u64>, Vec<bool>) = ([], [])
@@ -242,7 +243,7 @@ priv fn Sheet.divide(s: Sheet, data: [u8], part: u64) -> Option<Parts> needs { s
     let found = std.tasks.par_map_dynamic([i * each for i in 1..std.num.max((rows + each - 1) / each, 1)], 1, { row =>
         // The last block with fewer rows before it.
         let b = std.slice.partition_point(before, { x => x < row }) - 1
-        let r: Result<u64, orge.Error> = .Ok(s.skip(data, b, inside[b], row - before[b]) catch { e => return Result<u64, orge.Error>.Err(e) })
+        let r: Result<u64, orge.Error> = .Ok(s.skip(data, block, b, inside[b], row - before[b]) catch { e => return Result<u64, orge.Error>.Err(e) })
         r
     })
     let starts: Vec<u64> = [s.from]
@@ -392,7 +393,7 @@ priv fn Sheet.read(s: Sheet, data: [u8], parts: Parts) -> Option<orge.table.Buil
     // Every cell takes a byte, so this many rows cannot be right, and they could need any amount of memory.
     if rows > (s.size - s.from + 1) / s.uses.len() || cols == 0 { return .None }
     let b = orge.table.Builder.new(rows, s.plan.clone())
-    for u in s.uses { if u >= TEXT && u != NOWHERE { b.text[u - TEXT] = true } }
+    for u in s.uses { if u >= TEXT && u != NOWHERE && s.size > s.from { b.text[u - TEXT] = true } }
     orge.table.touch(mut b.values, 0, rows * cols)
     let texts = [u - TEXT for u in s.uses if u >= TEXT && u != NOWHERE]
     let count = if rows == 0 { 0 } else { parts.starts.len() - 1 }
@@ -540,7 +541,7 @@ priv fn eight(x: u64) -> u64 {
     ((y & 0x0000_ffff_0000_ffff) * 42949672960001) >> 32
 }
 
-/// Reads a number such as -12.5 at `at` if it has at most 19 digits that count, and sets `next` behind it. Otherwise the result is NaN and `next`
+/// Reads a number such as -12.5 at `at` if it has at most 15 digits before the point and 19 in all, and sets `next` behind it. Otherwise the result is NaN and `next`
 /// stays as it is. There must be [[PAD]] bytes after `at`.
 ///
 /// The result is the nearest `f32`, as from [[std.num.parse_f32_bytes]]. The digits as an `f64` times a power of ten is wrong by less than 4 units

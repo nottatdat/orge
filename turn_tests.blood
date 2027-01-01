@@ -1,0 +1,30 @@
+namespace orge.table
+
+test "columns become rows" {
+    for count in 1..26u64 {
+        for n in [1u64, 7, 8, 9, 31, 64] {
+            // The rows 5 to 5 + n of the data set, in strips that start at other places, and the columns 2 to 2 + count of a wider matrix.
+            let slots: Vec<Slot> = []
+            for c in 0..count {
+                let extra = c % 3
+                slots.push(Slot { piece: Piece { part: 0, from: 10 + extra, to: 10 + extra + n, row: 5 }, strip: Strip { values: [(1000 * c + i).to_f32() for i in 0..n + extra], first: 10, names: Names.new() } })
+            }
+            let cols = count + 3
+            let out = Vec.filled<f32>(n * cols, -1.0)
+            assert !turn(slots, 5, n, mut out, 2, cols)
+            for r in 0..n { for c in 0..cols {
+                let want = if c < 2 || c >= 2 + count { -1.0f32 } else { (1000 * (c - 2) + r + (c - 2) % 3).to_f32() }
+                assert out[r * cols + c] == want
+            } }
+            // One infinite value anywhere is found; missing values are not infinite.
+            for v in [std.f32.INFINITY, -std.f32.INFINITY, std.f32.NAN] {
+                let (c, r) = ((7 * n) % count, (5 * count) % n)
+                let old = slots[c].strip.values[r + c % 3]
+                slots[c].strip.values[r + c % 3] = v
+                assert turn(slots, 5, n, mut out, 2, cols) == v.is_infinite()
+                assert any_infinite(out) == v.is_infinite()
+                slots[c].strip.values[r + c % 3] = old
+            }
+        }
+    }
+}

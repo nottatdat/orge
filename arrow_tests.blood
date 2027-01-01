@@ -18,6 +18,6 @@ pub fn samples() -> Vec<Vec<u8>> {
 
 test "Arrow files and streams" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        for file in samples() { orge.parquet.check_sample(file, "green tea from Thai Nguyen")? }
+        for file in samples() { for some in [1u64, 20, 50, 1000] { orge.parquet.check_sample(file, "green tea from Thai Nguyen", some)? } }
     }
 }

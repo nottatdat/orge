@@ -24,14 +24,14 @@ pub fn samples() -> Vec<Vec<u8>> {
     out
 }
 
-priv fn dataset(move data: Vec<u8>, roles: orge.table.Roles) -> orge.data.Dataset needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
+priv fn dataset(move data: Vec<u8>, roles: orge.table.Roles, some: u64 = 1048576) -> orge.data.Dataset needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
     let f = orge.table.File.open(orge.table.Bytes { size: data.len(), data })?
-    f.read(roles.plan(f.fields())?, 0, f.parts())?
+    f.read(roles.plan(f.fields())?, 0, f.parts(), some)?
 }
 
-/// Whether a file has what is described above. `long` is the longest text.
-pub fn check_sample(file: Vec<u8>, long: str) needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
-    let d = dataset(file.clone(), orge.table.Roles { label: "b" })?
+/// Whether a file has what is described above, if it is read about `some` cells at a time. `long` is the longest text.
+pub fn check_sample(file: Vec<u8>, long: str, some: u64 = 1048576) needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
+    let d = dataset(file.clone(), orge.table.Roles { label: "b" }, some)?
     assert d.x.rows() == 24 && d.meta.feature_names == ["i", "d", "t"]
     let words: Vec<str> = []
     for i in 0..24u64 {
@@ -54,6 +54,46 @@ pub fn check_sample(file: Vec<u8>, long: str) needs { std.sys.Fs, std.tasks.Task
 
 test "encodings, codecs and kinds of pages" {
     provide { std.sys.Host, std.tasks.PoolTasks } { for file in samples() { check_sample(file, "green tea")? } }
+}
+
+test "row groups in pieces of any size" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { for file in samples() { for some in 1..100u64 { check_sample(file, "green tea", some)? } } }
+}
+
+test "packed numbers of any width" (seed: u64) {
+    let r = orge.num.Mt19937.new(seed.to_u32())
+    let d = [r.next().to_u8() for _i in 0..400]
+    for bits in 1..24u64 {
+        let (size, n) = (1u64 << std.num.min(bits, 18), 8 * d.len() / bits)
+        let table = [(3 * i).to_f32() for i in 0..size]
+        for count in [0u64, 1, 7, 8, 9, 50, n] {
+            let count = std.num.min(count, n)
+            let out = Vec.filled<f32>(count, -1.0)
+            let good = true
+            for i in 0..count { if bits_at(d, i * bits, bits) >= size { good = false } }
+            assert unpack_bits(d, bits, table, mut out) == good
+            for i in 0..count {
+                let k = bits_at(d, i * bits, bits)
+                // Bit by bit.
+                let slow: u64 = 0
+                for b in 0..bits { slow = slow | (((d[(i * bits + b) / 8] >> ((i * bits + b) % 8).to_u8()) & 1).to_u64() << b) }
+                assert k == slow && (k >= size || out[i] == (3 * k).to_f32())
+            }
+        }
+    }
+}
+
+test "levels tell which values are there" {
+    // One run of three that are there, eight packed ones (bits 0 to 7: 1, 0, 1, 1, 0, 0, 0, 1), and a run of nulls.
+    let mask: Vec<u8> = []
+    assert levels([6u8, 1, 3, 0b1000_1101, 200, 1, 0], 1, 1, 20, mut mask)? == 7
+    assert mask[..20] == [1u8, 1, 1, 1, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    // The bits that are too many in the last group do not count.
+    assert levels([3u8, 0xff], 1, 1, 5, mut mask)? == 5
+    // Two bits for each: 3 is there, all others are nulls at some level.
+    assert levels([3u8, 0b1101_0011, 0b0011_1000], 2, 3, 8, mut mask)? == 3
+    assert mask[..8] == [1u8, 0, 0, 1, 0, 0, 1, 0]
+    for (d, bits, top) in [([6u8, 2, 0], 1u64, 1u64), ([6, 3, 0], 2, 2), ([3, 0xff, 0xff], 2, 2), ([2, 1, 6], 1, 1), ([2, 1, 19], 1, 1)] { assert (levels(d[..], bits, top, 9, mut mask) catch { _ => 99u64 }) == 99 }
 }
 
 priv fn said(file: Vec<u8>, roles: orge.table.Roles) -> str needs { std.sys.Fs, std.tasks.Tasks } {

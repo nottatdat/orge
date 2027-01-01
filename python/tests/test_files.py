@@ -1,5 +1,6 @@
 """Data from files, and files with bins."""
 
+import os
 import threading
 
 import numpy as np
@@ -148,6 +149,90 @@ def test_parquet_and_arrow(parts, tmp_path):
         orge.Dataset(tmp_path / "t.parquet", enable_categorical=False)
     with pytest.raises(ValueError, match="holds no text"):
         orge.Dataset(tmp_path / "t.parquet", cat_features=["q"])
+
+
+@pytest.fixture(scope="module")
+def large():
+    """Enough rows for several parts in every kind of file."""
+    r = np.random.RandomState(7)
+    X = r.normal(size=(60000, 9)).astype("f4")
+    X[:, 1], X[:, 2] = r.randint(-5, 5, 60000), X[:, 2].round(2)
+    X[r.rand(60000, 9) < 0.05] = np.nan
+    return X, r.randint(0, 2, 60000).astype("f4")
+
+
+def same(d, want, folder):
+    """Whether two data sets hold the same bytes."""
+    d.save(folder / "got.orgedata")
+    want.save(folder / "want.orgedata")
+    return (folder / "got.orgedata").read_bytes() == (folder / "want.orgedata").read_bytes()
+
+
+def test_files_in_parts(large, tmp_path):
+    X, y = large
+    for name, type_ in (("four", "f4"), ("eight", "f8")):
+        np.save(tmp_path / f"{name}.npy", X.astype(type_))
+        assert same(orge.Dataset(tmp_path / f"{name}.npy", y), orge.Dataset(X, y), tmp_path)
+    np.save(tmp_path / "columns.npy", np.asfortranarray(X))
+    assert same(orge.Dataset(tmp_path / "columns.npy", y), orge.Dataset(X, y), tmp_path)
+    text = [["" if v != v else repr(v) for v in row] for row in np.column_stack([y, X]).tolist()]
+    (tmp_path / "plain.csv").write_text("\n".join(",".join(row) for row in text))
+    assert same(orge.Dataset(tmp_path / "plain.csv", label=0), orge.Dataset(X, y), tmp_path)
+    (tmp_path / "x.svm").write_text("\n".join(" ".join([row[0]] + [f"{k}:{v}" for k, v in enumerate(row[1:]) if v]) for row in text) + "\n")
+    ours, theirs = (orge.train(P, d, 3) for d in (orge.Dataset(tmp_path / "x.svm"), orge.Dataset(X, y)))
+    assert ours.save_raw() == theirs.save_raw()
+    # Texts with line breaks and delimiters in every row, whose marks say where the rows end, and then texts with a mark inside.
+    for word in (lambda i: f'"{i % 7},\n""{i % 3}"""', lambda i: f'5" {i % 7}'):
+        rows = "\r\n".join(",".join([row[0], word(i)] + row[1:]) for i, row in enumerate(text))
+        (tmp_path / "named.csv").write_text("y,t," + ",".join("abcdefghi") + "\r\n" + rows, newline="")
+        assert same(orge.Dataset(tmp_path / "named.csv", label="y", ignore=["t"], header=True), orge.Dataset(X, y, feature_names=list("abcdefghi")), tmp_path)
+        d = orge.Dataset(tmp_path / "named.csv", label="y", header=True, cat_features=["t"])
+        assert d.shape == (60000, 10) and d.feature_types[0] == "c" and np.array_equal(d.label, y)
+    with open(tmp_path / "named.csv", "a") as f:
+        f.write("\n1,2\n")
+    with pytest.raises(orge.OrgeError, match="line 60002: there are 2 cells, the first line has 11"):
+        orge.Dataset(tmp_path / "named.csv", label="y", header=True, cat_features=["t"])
+
+
+def test_large_row_groups(large, tmp_path):
+    pa, pq = pytest.importorskip("pyarrow"), pytest.importorskip("pyarrow.parquet")
+    feather = pytest.importorskip("pyarrow.feather")
+    X, y = large
+    # So many columns that not all of them are read at once.
+    wide, names = np.column_stack([X + k for k in range(20)]), [f"f{k}" for k in range(180)]
+    table = pa.table({**{n: wide[:, k] for k, n in enumerate(names)}, "y": y})
+    pq.write_table(table, tmp_path / "wide.parquet", row_group_size=50000, compression="zstd")
+    feather.write_feather(table, tmp_path / "wide.arrow", compression="lz4")
+    for name in ("wide.parquet", "wide.arrow"):
+        assert same(orge.Dataset(tmp_path / name, label="y"), orge.Dataset(wide, y, feature_names=names), tmp_path)
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/fd"), reason="needs paths for pipes")
+@pytest.mark.parametrize("ending", [".csv", ".npy", ".svm"])
+def test_pipes(parts, tmp_path, ending):
+    X, y = np.nan_to_num(parts[0]), parts[1]
+    file, pipe = tmp_path / f"file{ending}", tmp_path / f"pipe{ending}"
+    if ending == ".npy":
+        np.save(file, X)
+    elif ending == ".csv":
+        np.savetxt(file, X, delimiter=",", fmt="%.9g")
+    else:
+        file.write_text("".join("0 " + " ".join(f"{k}:{v!r}" for k, v in enumerate(row)) + "\n" for row in X.tolist()))
+    out, into = os.pipe()
+    pipe.symlink_to(f"/proc/self/fd/{out}")
+
+    def write():
+        with open(into, "wb") as f:
+            f.write(file.read_bytes())
+
+    writer = threading.Thread(target=write)
+    writer.start()
+    got = orge.Dataset(pipe, **({} if ending == ".svm" else {"label": y}))
+    writer.join()
+    os.close(out)
+    if ending == ".svm":
+        got.set_info(label=y)
+    assert got.shape == X.shape and orge.train(P, got, 3).save_raw() == orge.train(P, orge.Dataset(X, y), 3).save_raw()
 
 
 def test_labels_with_several_columns(parts, tmp_path):

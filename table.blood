@@ -556,8 +556,8 @@ priv fn File.round(f: File, mut b: Builder, mut slots: Vec<Slot>, pieces: Vec<Pi
     b.take(mut slots.slice_mut(0, used), each, places, text)?
 }
 
-/// Reads the columns of the plan from the parts `from` to `to` of the file.
-pub fn File.read(f: File, plan: Plan, from: u64, to: u64) -> orge.data.Dataset needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
+/// Reads the columns of the plan from the parts `from` to `to` of the file, about `some` cells at a time.
+pub fn File.read(f: File, plan: Plan, from: u64, to: u64, some: u64 = CELLS) -> orge.data.Dataset needs { std.sys.Fs, std.tasks.Tasks } fails { orge.Error } {
     let cols = plan.features.len()
     let fields = f.fields()
     // What to read of each part: the column, its place, and the part of its values.
@@ -586,7 +586,7 @@ pub fn File.read(f: File, plan: Plan, from: u64, to: u64) -> orge.data.Dataset n
         // Small parts go together.
         let pieces: Vec<Piece> = []
         let cells: u64 = 0
-        while g < to && (pieces.len() == 0 || cells + f.rows(g) * each <= CELLS) {
+        while g < to && (pieces.len() == 0 || cells + f.rows(g) * each <= some) {
             let n = f.rows(g)
             if n > 0 { pieces.push(Piece { part: g, from: 0, to: n, row }) }
             cells += n * each
@@ -595,17 +595,17 @@ pub fn File.read(f: File, plan: Plan, from: u64, to: u64) -> orge.data.Dataset n
         }
         if pieces.len() == 0 { continue }
         touch(mut b.values, pieces[0].row * cols, row * cols)
-        if pieces.len() > 1 || cells <= CELLS + CELLS / 2 {
+        if pieces.len() > 1 || cells <= some + some / 2 {
             f.round(mut b, mut slots, pieces, 0, wanted, places, text, dictionaries)?
             continue
         }
         // Of a large part some columns at a time. If it is long as well, they come in pieces, always with the same slots, which know how far they are.
         let (whole, cut) = (pieces[0], f is .Parquet(_))
-        let wide = std.num.max(CELLS / if cut { std.num.min(whole.to, 262144) } else { whole.to }, 16)
+        let wide = std.num.max(some / if cut { std.num.min(whole.to, 262144) } else { whole.to }, 16)
         let k: u64 = 0
         while k < each {
             let m = if each - k < wide + wide / 2 { each - k } else { wide }
-            let (most, a) = (std.num.max(CELLS / m, 1024), 0u64)
+            let (most, a) = (std.num.max(some / m, 1), 0u64)
             while a < whole.to {
                 let z = if cut && whole.to - a > most + most / 2 { a + most } else { whole.to }
                 f.round(mut b, mut slots, [Piece { part: whole.part, from: a, to: z, row: whole.row + a }], k, wanted[k..k + m], places, text, dictionaries)?

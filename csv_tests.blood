@@ -37,3 +37,101 @@ test "errors in CSV with names" {
         }
     }
 }
+
+// The number as the quick way reads it, and where it ends, with `tail` after it.
+priv fn quickly(text: str, tail: str) -> (f32, u64) {
+    let d = std.bytes.of_str("$text$tail")
+    for _i in 0..PAD { d.push(0) }
+    let next: u64 = 0
+    let v = simple(d[..], 0, mut next)
+    (v, next)
+}
+
+test "the quick way to read numbers gives what the library does" (seed: u64) {
+    let r = orge.num.Mt19937.new(seed.to_u32() + 9)
+    let quick: u64 = 0
+    for i in 0..4000u64 {
+        let text = if r.next() % 3 == 0 { "-" } else { "" }
+        let whole = 1 + r.next() % if i % 3 == 0 { 20 } else { 4 }
+        for _k in 0..whole { text.push("${r.next() % 10}") }
+        if r.next() % 5 > 0 {
+            text.push(".")
+            for _k in 0..r.next() % if i % 2 == 0 { 22 } else { 7 } { text.push("${r.next() % 10}") }
+        }
+        // The middle between two numbers, and its neighbours.
+        if i % 4 == 0 {
+            let bits = (r.next() & 0x7f_ffff) | ((118 + r.next() % 30) << 23)
+            let middle = (std.f32.from_bits(bits).to_f64() + std.f32.from_bits(bits + 1).to_f64()) / 2.0
+            text = "$middle"
+            if r.next() % 2 == 0 { text.push("${r.next() % 10}") }
+        }
+        for tail in [",", "\n", "\r\n"] {
+            let (v, next) = quickly(text, tail)
+            if next == 0 { continue }
+            quick += 1
+            let want = std.num.parse_f32_bytes(std.bytes.of_str(text)[..next])?
+            assert next == text.len() && v.to_bits() == want.to_bits()
+        }
+    }
+    assert quick > 6000
+    for (text, bits) in [("-0", 0x8000_0000u32), ("0.000", 0), ("-0.0", 0x8000_0000), ("7", 0x40e0_0000), ("0.1", 0x3dcc_cccd), ("12345678.25", 0x4b3c_614e), ("999999999999999", 0x5863_5fa9), ("0.0000000000000000001", 0x1fec_1e4a)] {
+        let (v, next) = quickly(text, ",")
+        assert next == text.len() && v.to_bits() == bits
+    }
+    // Everything else is for the library, which also knows what is no number, and so are middles between two numbers.
+    for text in ["", "-", ".5", "5.", "+1", "x", "-.5", "123456789012345678901", "0.12345678901234567890123", "--1", "12345678.5"] { assert quickly(text, ",").1 == 0 }
+}
+
+// Rows with everything that may stand in a cell, and what is in them.
+priv fn many(mut r: orge.num.Mt19937, n: u64, literal: bool) -> str {
+    let text = "a,t,\"b \",y\n"
+    for i in 0..n {
+        let word = match r.next() % 8 {
+            0 => "\"x,\ny\""
+            1 => "\"say \"\"hi\"\"\""
+            2 => ""
+            3 => if literal { "6\" nail" } else { "nail" }
+            _ => "w${r.next() % 40}"
+        }
+        text.push("${r.next() % 1000}.${r.next() % 1000},$word,${if r.next() % 9 == 0 { "\"-1e-3\"" } else if r.next() % 5 == 0 { "" } else { "${r.next()}" }},${i % 2}")
+        text.push(match r.next() % 7 { 0 => "\r\n"
+            1 => "\n\r\n\n"
+            _ => "\n" })
+    }
+    text
+}
+
+test "parts of any size give the same rows" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks, orge.Threads(3) } {
+        let r = orge.num.Mt19937.new(seed.to_u32() + 3)
+        for i in 0..30u64 {
+            let text = many(mut r, 1 + (r.next() % 200).to_u64(), i % 3 == 0)
+            let whole = rows(text, [1], orge.table.Roles { label: "y" }, 1u64 << 40)?.to_bytes()?
+            for part in [1u64, 64, 700, 1025, 5000] { assert rows(text, [1], orge.table.Roles { label: "y" }, part)?.to_bytes()? == whole }
+        }
+    }
+}
+
+test "codes of texts that only some parts have" {
+    provide { std.sys.Host, std.tasks.PoolTasks, orge.Threads(3) } {
+        // The first parts see few texts, and later ones many new ones, some of them in two parts at once.
+        let text = "t,y\n"
+        let want: Vec<u64> = []
+        for i in 0..3000u64 {
+            let k = if i < 1000 { i % 3 } else { 3 + (i * i) % 701 }
+            want.push(k)
+            text.push("text$k,$i\n")
+        }
+        let d = rows(text, [0], orge.table.Roles { label: "y" }, 100)?
+        let .Strings(w) = d.meta.categories.columns[0] else { fail orge.error("no texts") }
+        let seen: u64 = 0
+        for i in 0..3000u64 {
+            let code = d.x.at(i, 0).to_u64()
+            assert w[code] == "text${want[i]}" && d.meta.labels[i] == i.to_f32()
+            // New codes come in the order of the rows.
+            assert code <= seen
+            if code == seen { seen += 1 }
+        }
+        assert seen == w.len()
+    }
+}
